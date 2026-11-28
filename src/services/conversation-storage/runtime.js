@@ -11,6 +11,7 @@ const { readFanCurrent } = require("../fan-data-authority-service");
 const { readCapacity, assertCapacity } = require("./capacity");
 const { collectConversationGarbage } = require("./garbage-collection");
 const { financialPublicationPendingSql } = require("../earnings-coverage-service");
+const { unsupportedLedgerCurrencySql } = require("../usd-money-read-authority");
 let singleton;
 const READS = new Set([
   "lookupReceipt",
@@ -111,9 +112,12 @@ class ConversationRuntime {
       this.core,
       `SELECT s.stage,s.snapshot,s."publishedRevision",b."netCents",b.payments,p.generation,p."activeGeneration",p."creatorId",p."throughAt",
       ${financialPublicationPendingSql('s."creatorId"')} AS publishing,
+      ${unsupportedLedgerCurrencySql('s."creatorId"', 'p."activeGeneration"')} AS "unsupportedCurrency",
       EXISTS(SELECT 1 FROM "FanLtvChange" x WHERE x."creatorId"=s."creatorId") dirty,
       EXISTS(SELECT 1 FROM "FanLtvReceipt" x WHERE x."creatorId"=s."creatorId" AND x."nextDueAt"<=now()) due
-      FROM "FanLtvState" s LEFT JOIN LATERAL (
+      FROM "FanLtvState" s JOIN "CreatorAccount" account ON account.id=s."creatorId"
+        AND account."agencyId"=s."agencyId" AND account."deletedAt" IS NULL
+      LEFT JOIN LATERAL (
         SELECT v."netCents",v.payments FROM "FanLtvPublishedBalance" v
         WHERE v."creatorId"=s."creatorId" AND v."fanId"=$3 AND v.revision<=s."publishedRevision"
         ORDER BY v.revision DESC LIMIT 1
@@ -124,7 +128,14 @@ class ConversationRuntime {
       ctx.creatorId,
       fanId
     );
-    const available = Boolean(row?.snapshot?.version === 1 && Number(row.publishedRevision) > 0);
+    const published = Boolean(row?.snapshot?.version === 1 && Number(row.publishedRevision) > 0);
+    const unsupportedCurrency = row?.unsupportedCurrency === true;
+    const historyComplete = published && row.snapshot.historyComplete === true && row.snapshot.ranges?.all?.attributionComplete === true;
+    // A saved balance is useful even while history is partial. Absence is not
+    // a zero unless the published history and its fan attribution are complete.
+    // Explicit zero balances after refunds remain known saved observations.
+    const knownBalance = row?.netCents != null && row?.payments != null;
+    const available = published && !unsupportedCurrency && (knownBalance || historyComplete);
     const current = Boolean(
       row &&
         !row.publishing &&
@@ -140,12 +151,12 @@ class ConversationRuntime {
       available,
       pending: available && !current,
       source: "financial-ledger",
-      netCents: available ? Number(row.netCents || 0) : null,
-      payments: available ? Number(row.payments || 0) : null,
-      historyComplete:
-        available && row.snapshot?.historyComplete === true && row.snapshot?.ranges?.all?.attributionComplete === true,
+      netCents: available ? Number(row.netCents ?? 0) : null,
+      payments: available ? Number(row.payments ?? 0) : null,
+      historyComplete: available && historyComplete,
       asOf: row?.snapshot?.asOf || null,
-      reason: current ? null : "PROJECTION_UPDATING",
+      reason: unsupportedCurrency ? "UNSUPPORTED_CURRENCY" : !published || !current ? "PROJECTION_UPDATING"
+        : !available ? row.snapshot?.ranges?.all?.attributionComplete === false ? "ATTRIBUTION_INCOMPLETE" : "HISTORY_INCOMPLETE" : null,
     };
   }
   async automationState(ctx, input) {
