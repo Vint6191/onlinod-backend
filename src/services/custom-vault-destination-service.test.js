@@ -11,7 +11,7 @@ function fakeDb(initial = null, currentMember = null) {
   const canonicalMember = currentMember || member;
   const db = {
     auditLog: { create: async ({ data }) => { assert.equal(data.agencyId, 'agency-1'); return { id: 'audit-1', ...data }; } },
-    $executeRawUnsafe: async (sql) => { assert.match(String(sql), /pg_advisory_xact_lock/); return 0; },
+    $executeRawUnsafe: async (sql) => { if (sql === "SET CONSTRAINTS ALL IMMEDIATE") return 0; assert.match(String(sql), /pg_advisory_xact_lock/); return 0; },
     // Production Custom management writes now join the Agency lifecycle fence before
     // the member/scope fence. Keep this fake production-shaped instead of bypassing
     // the new lock-order authority.

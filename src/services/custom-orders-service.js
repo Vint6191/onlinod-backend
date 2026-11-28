@@ -94,7 +94,7 @@ function normalizeDuration(value, { allowNull = true } = {}) {
     throw fail("CUSTOM_ORDER_DURATION_REQUIRED", "durationMinutes is required");
   }
   const numeric = Number(value);
-  if (!Number.isFinite(numeric) || numeric <= 0 || numeric > 1440) throw fail("CUSTOM_ORDER_DURATION_INVALID", "durationMinutes must be between 1 and 1440");
+  if (!Number.isFinite(numeric) || numeric < 1 || numeric > 1440) throw fail("CUSTOM_ORDER_DURATION_INVALID", "durationMinutes must be between 1 and 1440");
   return Math.round(numeric);
 }
 function moneyToCents(value, fallback = 0) {
@@ -323,6 +323,9 @@ function normalizeCreateInput(input = {}) {
     mediaIds: type === "CONTENT" ? "" : requestedMediaIds, priceCents: normalizePriceCents(input, 0), paidAmountCents: normalizePaidAmountCents(input, 0),
     reminderConfig: input.reminderConfig === undefined ? null : normalizeReminderOverride(type, input.reminderConfig),
   };
+  if (data.physicalStatus === "COMPLETED") {
+    throw fail("CUSTOM_ORDER_PHYSICAL_INITIAL_STATUS_INVALID", "New physical orders must start unfinished; complete the order through its status transition");
+  }
   return data;
 }
 
@@ -432,35 +435,47 @@ async function getCustomOrder({ agencyId, member, orderId, now = new Date(), db 
 
 function buildUpdateData(current, input = {}, now = new Date()) {
   require("./usd-money-contract").requireUsdCurrency(input.currency, { allowMissing: true });
-  const patch = {}; const nextType = input.type === undefined ? normalizeType(current.type || "CONTENT") : normalizeType(input.type);
+  const patch = {}; const currentType = normalizeType(current.type || "CONTENT");
+  const nextType = input.type === undefined ? currentType : normalizeType(input.type);
+  const typeChanged = nextType !== currentType;
   if (input.scenario !== undefined) patch.scenario = required(input.scenario, "scenario", MAX_SCENARIO);
   if (input.internalNote !== undefined) patch.internalNote = optional(input.internalNote, MAX_NOTE, "internalNote");
   if (input.type !== undefined) patch.type = nextType;
   if (nextType === "CONTENT") {
-    if (input.contentKind !== undefined || input.type !== undefined) patch.contentKind = normalizeContentKind(input.contentKind ?? current.contentKind ?? "BOTH");
-    if (input.dueAt !== undefined || input.type !== undefined) patch.dueAt = parseIso(input.dueAt ?? (input.type === undefined ? current.dueAt : null), "dueAt");
-    if (input.type !== undefined) { patch.scheduledAt = null; patch.durationMinutes = null; patch.physicalStatus = null; patch.physicalStatusChangedAt = null; }
+    if (input.contentKind !== undefined || typeChanged) patch.contentKind = normalizeContentKind(input.contentKind ?? "BOTH");
+    // Omitted PATCH fields preserve their value. An explicit null clears an
+    // optional value; merely repeating the type must not rewrite task history.
+    if (input.dueAt !== undefined || typeChanged) patch.dueAt = parseIso(input.dueAt, "dueAt");
+    if (typeChanged) { patch.scheduledAt = null; patch.durationMinutes = null; patch.physicalStatus = null; patch.physicalStatusChangedAt = null; }
   } else if (nextType === "CALL") {
-    if (input.scheduledAt !== undefined || input.type !== undefined) patch.scheduledAt = parseIso(input.scheduledAt ?? current.scheduledAt, "scheduledAt", { allowNull: false });
-    if (input.durationMinutes !== undefined || input.type !== undefined) patch.durationMinutes = normalizeDuration(input.durationMinutes ?? current.durationMinutes);
-    if (input.type !== undefined) { patch.contentKind = null; patch.dueAt = null; patch.physicalStatus = null; patch.physicalStatusChangedAt = null; }
+    if (input.scheduledAt !== undefined || typeChanged) patch.scheduledAt = parseIso(input.scheduledAt, "scheduledAt", { allowNull: false });
+    if (input.durationMinutes !== undefined || typeChanged) patch.durationMinutes = normalizeDuration(input.durationMinutes);
+    if (typeChanged) { patch.contentKind = null; patch.dueAt = null; patch.physicalStatus = null; patch.physicalStatusChangedAt = null; }
   } else {
-    if (input.physicalStatus !== undefined || input.type !== undefined) {
-      const nextPhysicalStatus = normalizePhysicalStatus(input.physicalStatus ?? current.physicalStatus ?? "WAITING");
+    if (input.physicalStatus !== undefined || typeChanged) {
+      const nextPhysicalStatus = normalizePhysicalStatus(input.physicalStatus ?? (typeChanged ? "WAITING" : current.physicalStatus) ?? "WAITING");
       patch.physicalStatus = nextPhysicalStatus;
-      if (input.type !== undefined || nextPhysicalStatus !== normalizePhysicalStatus(current.physicalStatus || "WAITING")) patch.physicalStatusChangedAt = new Date(now);
+      if (typeChanged || nextPhysicalStatus !== normalizePhysicalStatus(current.physicalStatus || "WAITING")) patch.physicalStatusChangedAt = new Date(now);
     }
-    if (input.type !== undefined) { patch.contentKind = null; patch.dueAt = null; patch.scheduledAt = null; patch.durationMinutes = null; }
+    if (typeChanged) { patch.contentKind = null; patch.dueAt = null; patch.scheduledAt = null; patch.durationMinutes = null; }
   }
   if (input.mediaIds !== undefined) patch.mediaIds = mediaIdsString(input.mediaIds);
   if (input.price !== undefined || input.priceCents !== undefined) patch.priceCents = normalizePriceCents(input, current.priceCents || 0);
   if (input.paidAmount !== undefined || input.paidAmountCents !== undefined) patch.paidAmountCents = normalizePaidAmountCents(input, current.paidAmountCents || 0);
   if (input.acceptedAt !== undefined) patch.acceptedAt = parseIso(input.acceptedAt, "acceptedAt");
   if (input.reminderConfig !== undefined) patch.reminderConfig = input.reminderConfig === null ? null : normalizeReminderOverride(nextType, input.reminderConfig);
+  else if (typeChanged) patch.reminderConfig = null;
 
   let nextStatus = input.status === undefined ? normalizeStatus(current.status) : normalizeStatus(input.status);
   const nextPhysical = patch.physicalStatus ?? current.physicalStatus;
-  if (nextType === "PHYSICAL" && nextPhysical === "COMPLETED") nextStatus = "COMPLETED";
+  if (nextType === "PHYSICAL" && nextPhysical === "COMPLETED") {
+    if (input.physicalStatus !== undefined && input.status !== undefined && nextStatus !== "COMPLETED") {
+      throw fail("CUSTOM_ORDER_STATUS_CONFLICT", "Physical completion conflicts with the requested order status");
+    }
+    // A legacy inconsistent PENDING/COMPLETED row must remain cancellable.
+    // Never reinterpret an explicit cancellation as successful fulfillment.
+    if (nextStatus !== "CANCELLED") nextStatus = "COMPLETED";
+  }
   if (input.status !== undefined || nextStatus !== normalizeStatus(current.status)) patch.status = nextStatus;
   if (nextStatus === "COMPLETED") {
     if (normalizeStatus(current.status) !== "COMPLETED" || !current.completedAt) patch.completedAt = new Date(now);
@@ -483,6 +498,15 @@ function sameInstant(left, right) {
   const ams = a && Number.isFinite(a.getTime()) ? a.getTime() : null;
   const bms = b && Number.isFinite(b.getTime()) ? b.getTime() : null;
   return ams === bms;
+}
+
+function nextOrderRevision(current, now) {
+  const previous = new Date(current.updatedAt).getTime();
+  if (!Number.isFinite(previous)) throw fail("CUSTOM_ORDER_REVISION_REQUIRED", "Custom order revision is unavailable", 500);
+  // The timestamp is also the concurrency token used by Telegram begin and
+  // reminder projection. Wall-clock milliseconds alone can repeat (or regress
+  // after another authority's +1 fence) and allow two stale PATCHes to commit.
+  return new Date(Math.max(new Date(now).getTime(), previous + 1));
 }
 
 function modelInstructionVisibleEditRequested(current, input = {}) {
@@ -529,7 +553,7 @@ function assertTelegramModelInstructionEditCompatibility(current, input = {}, { 
       const next = parseIso(input.scheduledAt, "scheduledAt", { allowNull: false });
       if (!sameInstant(next, current.scheduledAt)) changed.push("scheduledAt");
     }
-    if (input.durationMinutes !== undefined && normalizeDuration(input.durationMinutes) !== Number(current.durationMinutes)) changed.push("durationMinutes");
+    if (input.durationMinutes !== undefined && normalizeDuration(input.durationMinutes) !== normalizeDuration(current.durationMinutes)) changed.push("durationMinutes");
   }
   if (changed.length) {
     throw fail("CUSTOM_ORDER_TELEGRAM_TASK_FIELDS_IMMUTABLE", `Model-visible Telegram task fields cannot change after the Telegram external commit has started: ${changed.join(", ")}`, 409);
@@ -589,7 +613,7 @@ async function updateCustomOrder({ agencyId, member, orderId, input, now = new D
       await assertCustomManagementCreatorAccess({
         agencyId, actorMember: member, creatorId: current.creatorId, permissionKey: null, db: tx,
       });
-      const changed = await tx.customOrder.updateMany({ where: { id: current.id, agencyId, status: currentStatus, updatedAt: current.updatedAt }, data: { paidAmountCents } });
+      const changed = await tx.customOrder.updateMany({ where: { id: current.id, agencyId, status: currentStatus, updatedAt: current.updatedAt }, data: { paidAmountCents, updatedAt: nextOrderRevision(current, now) } });
       if (Number(changed?.count || 0) !== 1) throw fail("CUSTOM_ORDER_CONFLICT", "Custom order changed while this payment update was being applied; refresh and try again", 409);
       const row = await tx.customOrder.findFirst({ where: { id: current.id, agencyId }, include: ORDER_INCLUDE });
       if (!row) throw fail("CUSTOM_ORDER_NOT_FOUND", "Custom order not found after payment update", 404);
@@ -603,9 +627,9 @@ async function updateCustomOrder({ agencyId, member, orderId, input, now = new D
 
   const patch = buildUpdateData(current, input || {}, now);
   const prospective = { ...current, ...patch };
-  const reminderTimingChanged = input?.reminderConfig !== undefined || input?.type !== undefined || input?.status !== undefined
-    || (normalizeType(prospective.type || "CONTENT") === "CALL" && input?.scheduledAt !== undefined)
-    || (normalizeType(prospective.type || "CONTENT") === "PHYSICAL" && input?.physicalStatus !== undefined);
+  const reminderTimingChanged = input?.reminderConfig !== undefined || requestedType !== currentType || prospective.status !== currentStatus
+    || (normalizeType(prospective.type || "CONTENT") === "CALL" && !sameInstant(prospective.scheduledAt, current.scheduledAt))
+    || (normalizeType(prospective.type || "CONTENT") === "PHYSICAL" && prospective.physicalStatus !== current.physicalStatus);
   const applyPendingUpdate = async (tx) => {
     // A PENDING CustomOrder is live business work. Serialize every mutation that can
     // terminalize/retarget it with Agency/Creator retirement before taking the order
@@ -646,7 +670,7 @@ async function updateCustomOrder({ agencyId, member, orderId, input, now = new D
         );
       }
     }
-    const changed = await tx.customOrder.updateMany({ where: { id: current.id, agencyId, status: "PENDING", updatedAt: current.updatedAt }, data: patch });
+    const changed = await tx.customOrder.updateMany({ where: { id: current.id, agencyId, status: "PENDING", updatedAt: current.updatedAt }, data: { ...patch, updatedAt: nextOrderRevision(current, now) } });
     if (Number(changed?.count || 0) !== 1) throw fail("CUSTOM_ORDER_CONFLICT", "Custom order changed while this update was being applied; refresh and try again", 409);
     let row = await tx.customOrder.findFirst({ where: { id: current.id, agencyId }, include: ORDER_INCLUDE });
     if (!row) throw fail("CUSTOM_ORDER_NOT_FOUND", "Custom order not found after update", 404);

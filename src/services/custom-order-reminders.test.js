@@ -11,6 +11,8 @@ const {
   desiredReminderSchedule,
   synchronizeReminderDomainWork,
   reminderWorkObjectId,
+  readWorkspaceReminderPolicy,
+  reprojectCustomReminderSchedule,
 } = require("./custom-order-reminders");
 
 const root = path.join(__dirname, "..", "..");
@@ -152,4 +154,36 @@ test("reminder schedule revision supersedes old work without losing the replacem
   assert.equal(newRow.state, "READY");
   assert.equal(newRow.parentObjectId, order.id);
   assert.equal(new Date(newRow.availableAt).toISOString(), second.at.toISOString());
+});
+
+test("missing reminder settings use defaults while failed reads never enable fallback reminders", async () => {
+  const missing = await readWorkspaceReminderPolicy({ agencyId: "agency-1", db: {
+    workspaceSetting: { async findUnique() { return null; } },
+  } });
+  assert.equal(missing.content.enabled, true);
+  const failure = Object.assign(new Error("temporary policy read failure"), { code: "P1001" });
+  await assert.rejects(() => readWorkspaceReminderPolicy({ agencyId: "agency-1", db: {
+    workspaceSetting: { async findUnique() { throw failure; } },
+  } }), (error) => error === failure);
+});
+
+test("reminder reprojection leaves the current schedule untouched when policy storage is unavailable", async () => {
+  const { commitDatabaseFixture } = require("../../scripts/test-support/commit-database-fixture");
+  const failure = Object.assign(new Error("policy unavailable"), { code: "P1001" });
+  const order = { id: "custom-1", agencyId: "agency-1", creatorId: "creator-1", status: "PENDING", type: "PHYSICAL",
+    physicalStatus: "WAITING", updatedAt: new Date("2026-11-28T10:00:00Z"), nextReminderAt: null };
+  let orderWrites = 0;
+  const db = commitDatabaseFixture({
+    customOrder: {
+      async findFirst() { return structuredClone(order); },
+      async updateMany() { orderWrites += 1; return { count: 1 }; },
+    },
+    workspaceSetting: { async findUnique() { throw failure; } },
+    async $executeRawUnsafe() { return 1; },
+    async $transaction(work) { return work({ ...this, $transaction: undefined }); },
+  });
+  await assert.rejects(() => reprojectCustomReminderSchedule({ agencyId: order.agencyId, orderId: order.id,
+    now: new Date("2026-11-28T11:00:00Z"), db }), (error) => error === failure);
+  assert.equal(orderWrites, 0);
+  assert.equal(order.nextReminderAt, null);
 });

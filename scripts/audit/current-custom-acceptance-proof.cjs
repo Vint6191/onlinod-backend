@@ -97,7 +97,11 @@ async function main() {
   await bundleReady;
   desktopModules = require(bundle);
   ({ e2e, ManagementCommandTransport } = desktopModules);
-  const f = await load("./scripts/test-support/admin-sql-runtime.cjs").createAdminSqlRuntime({
+  const nativePostgres = process.env.ONLINOD_CUSTOM_NATIVE_POSTGRES === "1";
+  const createRuntime = nativePostgres
+    ? load("./scripts/test-support/custom-chain220-native-runtime.cjs").createNativeCustomRuntime
+    : load("./scripts/test-support/admin-sql-runtime.cjs").createAdminSqlRuntime;
+  const f = await createRuntime({
     runtimePath: process.env.ONLINOD_SQL_PROOF_RUNTIME,
     // A killed TCP client can remain in pglite-socket 0.2.11's handler set.
     // Leave bounded reconnect capacity; only one Backend is alive at a time
@@ -108,6 +112,13 @@ async function main() {
     log = "",
     exit;
   try {
+    // Production installation includes separately managed online indexes. The
+    // migration-only PGlite fixture must install them before real server startup.
+    if (!nativePostgres) await load("./scripts/database/analytics-traffic-indexes").ensureIndexes(f.db, { create: true });
+    results.nativePostgres = nativePostgres;
+    results.engine = nativePostgres ? "Native PostgreSQL + actual server.js/Prisma + current Desktop modules" : results.engine;
+    if (nativePostgres) results.limitations = results.limitations.filter(text => !text.startsWith("Single physical SQL session"));
+    if (nativePostgres) results.postgresVersion = f.version;
     await load("./src/services/admin-operator-bootstrap-service").bootstrapAdmin({
       db: f.db,
       commandId: crypto.randomUUID(),

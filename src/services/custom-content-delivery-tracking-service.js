@@ -11,6 +11,7 @@ const { lockAutomationWriteCommitFence } = require("./automation-write-commit-fe
 const { FAILURE_CATEGORIES } = require("./automation-failure-taxonomy");
 const { isProviderStatusProvenNoEffect, isProviderStatusProvenSuccess } = require("./provider-http-outcome-proof");
 const { createCustomDeliveryReceipt } = require("./custom-delivery-receipt-authority-service");
+const { uniqueDeliveryMessageIds } = require("./custom-delivery-message-history");
 
 function fail(code, message, status = 400) { return Object.assign(new Error(message), { code, status }); }
 function object(value) { return value && typeof value === "object" && !Array.isArray(value) ? value : {}; }
@@ -84,9 +85,9 @@ async function findExplicitSubmission(client, agencyId, customOrderId) {
 }
 
 async function discoverSubmission(client, { agencyId, creatorId, dialogId, sentMediaIds }) {
-  // Fast path for durable Team telemetry: CreatorMediaAsset already carries the
-  // typed CUSTOM provenance. Ordinary PPV/media sends therefore cost one
-  // indexed creator+media lookup and never scan a creator's review history.
+  // A complete typed asset projection resolves the approved source immediately.
+  // It is a derived view: a missing/rebuilt asset must not consume a proven
+  // outgoing event as NO_MATCH while its canonical submission still exists.
   if (client.creatorMediaAsset?.findMany) {
     const assets = await client.creatorMediaAsset.findMany({
       where: {
@@ -107,36 +108,51 @@ async function discoverSubmission(client, { agencyId, creatorId, dialogId, sentM
       if (!byOrder.has(orderId)) byOrder.set(orderId, new Set());
       byOrder.get(orderId).add(mediaId);
     }
+    const projectedMediaIds = new Set([...byOrder.values()].flatMap((ids) => [...ids]));
+    const completeProjection = uniqueIds(sentMediaIds).every((mediaId) => projectedMediaIds.has(mediaId));
     const ranked = [...byOrder.entries()]
       .map(([orderId, ids]) => ({ orderId, matched: ids.size }))
       .sort((a, b) => b.matched - a.matched || a.orderId.localeCompare(b.orderId));
-    if (!ranked.length) return { row: null, ambiguous: false };
-    if (ranked.length > 1 && ranked[0].matched === ranked[1].matched) return { row: null, ambiguous: true };
-    const row = await findExplicitSubmission(client, agencyId, ranked[0].orderId);
-    return { row: row && eligibleSubmission(row, creatorId, dialogId) ? row : null, ambiguous: false };
+    if (completeProjection && ranked.length > 1 && ranked[0].matched === ranked[1].matched) return { row: null, ambiguous: true };
+    if (completeProjection && ranked.length) {
+      const row = await findExplicitSubmission(client, agencyId, ranked[0].orderId);
+      if (row && eligibleSubmission(row, creatorId, dialogId) && intersection(sentMediaIds, row.ofMediaIds).length) {
+        return { row, ambiguous: false };
+      }
+    }
   }
 
-  // Compatibility path for isolated unit fakes / older service adapters. Real
-  // production Prisma always uses the typed CreatorMediaAsset fast path above.
-  const rows = await client.customContentSubmission.findMany({
-    where: {
-      agencyId, creatorId, reviewStatus: "APPROVED", reviewedAt: { not: null }, customOrderId: { not: null },
-      customOrder: {
-        is: {
-          creatorId, dialogId, type: "CONTENT",
-          OR: [{ status: "PENDING" }, { fanDeliveredAt: { not: null } }],
+  // Exact fallback is constrained to this fan conversation and these media ids,
+  // never a creator's first N reviewed submissions. Historical approved source
+  // facts remain eligible after cancellation/completion so late external proof
+  // is preserved without reopening the order's business lifecycle.
+  const scored = [];
+  let afterId = null;
+  for (;;) {
+    const rows = await client.customContentSubmission.findMany({
+      where: {
+        agencyId, creatorId, reviewStatus: "APPROVED", reviewedAt: { not: null }, customOrderId: { not: null },
+        ofMediaIds: { hasSome: uniqueIds(sentMediaIds) },
+        ...(afterId ? { id: { gt: afterId } } : {}),
+        customOrder: {
+          is: { creatorId, dialogId, type: "CONTENT" },
         },
       },
-    },
-    include: TRACK_INCLUDE,
-    orderBy: [{ reviewedAt: "asc" }, { id: "asc" }],
-    take: 100,
-  });
-  const scored = rows
-    .filter((row) => eligibleSubmission(row, creatorId, dialogId))
-    .map((row) => ({ row, matched: intersection(sentMediaIds, row.ofMediaIds) }))
-    .filter((item) => item.matched.length > 0)
-    .sort((a, b) => b.matched.length - a.matched.length);
+      include: TRACK_INCLUDE,
+      orderBy: { id: "asc" },
+      take: 100,
+    });
+    for (const row of rows) {
+      if (!eligibleSubmission(row, creatorId, dialogId)) continue;
+      const matched = intersection(sentMediaIds, row.ofMediaIds);
+      if (matched.length) scored.push({ row, matched });
+    }
+    if (rows.length < 100) break;
+    const next = clean(rows[rows.length - 1]?.id, 180);
+    if (!next || (afterId && next <= afterId)) throw fail("CUSTOM_DELIVERY_DISCOVERY_STALLED", "Custom delivery source discovery did not advance", 503);
+    afterId = next;
+  }
+  scored.sort((a, b) => b.matched.length - a.matched.length);
   if (!scored.length) return { row: null, ambiguous: false };
   if (scored.length > 1 && scored[0].matched.length === scored[1].matched.length) return { row: null, ambiguous: true };
   return { row: scored[0].row, ambiguous: false };
@@ -234,7 +250,7 @@ async function recordCustomDeliverySendInClient({
   // never select or resurrect a Custom.
   const effectiveOverrideReason = guardMatchesOrder ? (clean(guard?.overrideReason, 500) || null) : (clean(overrideReason, 500) || null);
   const effectiveDuplicateOverride = guardMatchesOrder ? guard?.duplicateOverride === true : duplicateOverride === true;
-  const existingMessageIds = uniqueIds(order.deliveryMessageIds);
+  const existingMessageIds = uniqueDeliveryMessageIds(order.deliveryMessageIds);
   const existingDeliveredIds = uniqueIds(order.deliverySentMediaIds);
   const alreadyRecorded = existingMessageIds.includes(message);
   const previousOffered = nonNegativeInt(order.deliveryOfferedCents, 0);
@@ -244,11 +260,15 @@ async function recordCustomDeliverySendInClient({
   const duplicateMediaIds = matchedMediaIds.filter((id) => existingDeliveredIds.includes(id));
   const newMediaIds = matchedMediaIds.filter((id) => !existingDeliveredIds.includes(id));
 
-  if (alreadyRecorded) {
+  const receipt = await loadExistingDeliveryReceipt(client, { agencyId, creatorId: creator, messageId: message });
+  if (receipt && (String(receipt.customOrderId) !== String(order.id)
+      || String(receipt.submissionId) !== String(submission.id) || String(receipt.dialogId) !== dialog)) {
+    throw fail("CUSTOM_DELIVERY_RECEIPT_CONFLICT", "Provider message identity is already bound to another Custom delivery", 409);
+  }
+  if (alreadyRecorded || receipt) {
     // New-format deliveries have a typed receipt with the original send-time facts.
     // Replays must not silently recompute price/duplicate/completion semantics from a
     // later aggregate state (for example after a second partial send completed the order).
-    const receipt = await loadExistingDeliveryReceipt(client, { agencyId, creatorId: creator, messageId: message });
     return idempotentDeliveryProjection({
       receipt, order, submission, messageId: message, deliveredMediaIds: existingDeliveredIds,
       fallbackExpectedPriceCents: expectedPriceCents, fallbackActualPriceCents: actualPriceCents, fallbackPaymentStatus: payment.paymentStatus,
@@ -256,7 +276,7 @@ async function recordCustomDeliverySendInClient({
   }
 
   const nextDeliveredIds = uniqueIds([...existingDeliveredIds, ...newMediaIds]);
-  const nextMessageIds = uniqueIds([...existingMessageIds, message]);
+  const nextMessageIds = uniqueDeliveryMessageIds([...existingMessageIds, message]);
   const complete = allDelivered(approvedMediaIds, nextDeliveredIds);
   const sentAt = dateValue(occurredAt);
   const effectiveFanDeliveredAt = complete ? (order.fanDeliveredAt ? new Date(order.fanDeliveredAt) : sentAt) : null;
@@ -277,7 +297,7 @@ async function recordCustomDeliverySendInClient({
     // Concurrent/manual telemetry replay: reload once. If this message already
     // won the race, treat it as an idempotent success rather than duplicating it.
     const fresh = await client.customOrder.findFirst({ where: { id: order.id, agencyId } });
-    if (fresh && uniqueIds(fresh.deliveryMessageIds).includes(message)) {
+    if (fresh && uniqueDeliveryMessageIds(fresh.deliveryMessageIds).includes(message)) {
       const receipt = await loadExistingDeliveryReceipt(client, { agencyId, creatorId: creator, messageId: message });
       return idempotentDeliveryProjection({
         receipt, order: fresh, submission, messageId: message, deliveredMediaIds: fresh.deliverySentMediaIds,

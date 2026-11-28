@@ -13,6 +13,7 @@ const {
   mediaIdsArray,
   normalizeCreateInput,
   paymentSnapshot,
+  resolveOrAbortCustomCreate,
   serializeOrder,
   updateCustomOrder,
 } = require(process.env.ONLINOD_AUDIT_SOURCE_ROOT ? require("node:path").join(process.env.ONLINOD_AUDIT_SOURCE_ROOT, "src/services/custom-orders-service.js") : "./custom-orders-service");
@@ -45,6 +46,7 @@ function fakeDb(seed = {}) {
   const relayWrites = (seed.relayWrites || []).map(clone);
   const accounts = (seed.accounts || [{ id: "tg-1", agencyId: "agency-1", runtimeClaimedByDeviceId: null, runtimeClaimToken: null, runtimeClaimUntil: null }]).map(clone);
   const deliveryIntents = [];
+  const createReceipts = (seed.createReceipts || []).map(clone);
   let seq = 0;
 
   const include = (row) => row ? {
@@ -87,6 +89,10 @@ function fakeDb(seed = {}) {
       const before = new Date(where.scheduledAt.lt).getTime();
       if (!Number.isFinite(scheduled) || !Number.isFinite(before) || scheduled >= before) return false;
     }
+    if (where.scheduledAt?.gt !== undefined) {
+      const scheduled = row.scheduledAt ? new Date(row.scheduledAt).getTime() : NaN;
+      if (!Number.isFinite(scheduled) || scheduled <= new Date(where.scheduledAt.gt).getTime()) return false;
+    }
     if (where.scheduledAt?.gte !== undefined) {
       const scheduled = row.scheduledAt ? new Date(row.scheduledAt).getTime() : NaN;
       const floor = new Date(where.scheduledAt.gte).getTime();
@@ -101,7 +107,15 @@ function fakeDb(seed = {}) {
   }
 
   return {
-    _rows: rows, _contentSubmissions: contentSubmissions, _relayWrites: relayWrites, _deliveryIntents: deliveryIntents,
+    _rows: rows, _contentSubmissions: contentSubmissions, _relayWrites: relayWrites, _deliveryIntents: deliveryIntents, _createReceipts: createReceipts,
+    managementCommandReceipt: {
+      async findUnique({ where }) { return clone(createReceipts.find((row) => row.id === where.id) || null); },
+      async create({ data }) {
+        if (createReceipts.some((row) => row.id === data.id)) throw Object.assign(new Error("duplicate receipt"), { code: "P2002" });
+        createReceipts.push(clone(data));
+        return clone(data);
+      },
+    },
     agency: {
       async findFirst({ where }) { return where.id === "agency-1" ? { id: "agency-1", deletedAt: null, status: "ACTIVE" } : null; },
       async findUnique({ where }) { return where.id === "agency-1" ? { id: "agency-1", deletedAt: null, status: "ACTIVE" } : null; },
@@ -227,18 +241,18 @@ function fakeDb(seed = {}) {
         const row = rows.find((item) => matches(item, where)
           && (where.updatedAt === undefined || new Date(item.updatedAt).getTime() === new Date(where.updatedAt).getTime()));
         if (!row) return { count: 0 };
-        Object.assign(row, clone(data), { updatedAt: new Date("2026-08-17T20:01:00.000Z") });
+        Object.assign(row, clone(data), { updatedAt: data.updatedAt ? new Date(data.updatedAt) : new Date(seed.writeNow || "2026-08-17T20:01:00.000Z") });
         return { count: 1 };
       },
       async update({ where, data }) {
         const row = rows.find((item) => item.id === where.id);
         if (!row) throw new Error("not found");
-        Object.assign(row, clone(data), { updatedAt: new Date("2026-08-17T20:01:00.000Z") });
+        Object.assign(row, clone(data), { updatedAt: data.updatedAt ? new Date(data.updatedAt) : new Date(seed.writeNow || "2026-08-17T20:01:00.000Z") });
         return include(row);
       },
       async findMany({ where, select, take = 10000, skip = 0 }) {
         const found = rows.filter((row) => matches(row, where)).slice(skip, skip + take);
-        if (select) return found.map((row) => ({ status: row.status, dueAt: row.dueAt }));
+        if (select) return found.map((row) => Object.fromEntries(Object.keys(select).filter((key) => select[key]).map((key) => [key, clone(row[key])])));
         return found.map(include);
       },
       async count({ where }) { return rows.filter((row) => matches(row, where)).length; },
@@ -839,4 +853,154 @@ test("D5 create-intent readback refreshes the order after acquiring creator auth
   db.creatorAccount.findFirst=async args=>{db._rows[0].status="CANCELLED";db._rows[0].cancelledAt=new Date();db._rows[0].cancelReason="Concurrent cancellation";return creatorRead(args);};
   const result=await require("./custom-orders-service").getCustomOrderByClientMutationId({agencyId:"agency-1",member,clientMutationId:input.clientMutationId,db});
   assert.equal(result.order.id,first.order.id);assert.equal(result.order.status,"CANCELLED");
+});
+
+function lifecycleOrder(overrides = {}) {
+  return {
+    id: "order-lifecycle", agencyId: "agency-1", creatorId: "creator-1", dialogId: "422", createdByMemberId: "member-1",
+    scenario: "Custom instructions", internalNote: null, type: "CONTENT", contentKind: "VIDEO", status: "PENDING",
+    dueAt: new Date("2026-11-30T10:00:00Z"), scheduledAt: null, durationMinutes: null, physicalStatus: null,
+    physicalStatusChangedAt: null, priceCents: 10000, paidAmountCents: 2000, mediaIds: "", reminderConfig: null,
+    telegramTaskMessageId: null, telegramReferenceMessageIds: [], nextReminderAt: null, lastReminderAt: null,
+    createdAt: new Date("2026-11-28T10:00:00Z"), updatedAt: new Date("2026-11-28T10:00:00Z"),
+    completedAt: null, cancelledAt: null, cancelReason: null, ...overrides,
+  };
+}
+
+test("Custom PATCH preserves omitted dates and accepts an explicit precommit deadline removal", async () => {
+  const original = lifecycleOrder();
+  const db = commitDatabaseFixture(fakeDb({ orders: [original] }));
+  const saved = await updateCustomOrder({ agencyId: "agency-1", member, orderId: original.id,
+    input: { type: "CONTENT", internalNote: "Updated note" }, db });
+  assert.equal(saved.order.dueAt, original.dueAt.toISOString(), "repeating the current type must preserve an omitted deadline");
+  const cleared = await updateCustomOrder({ agencyId: "agency-1", member, orderId: original.id, input: { dueAt: null }, db });
+  assert.equal(cleared.order.dueAt, null, "explicit null must remove an optional deadline");
+  assert.equal(cleared.order.internalNote, "Updated note");
+});
+
+test("repeating CONTENT type cannot silently erase a provider-committed model deadline", async () => {
+  const original = lifecycleOrder({ telegramTaskMessageId: 501, deliveredAt: new Date("2026-11-28T10:01:00Z") });
+  const db = commitDatabaseFixture(fakeDb({ orders: [original] }));
+  const saved = await updateCustomOrder({ agencyId: "agency-1", member, orderId: original.id,
+    input: { type: "CONTENT", internalNote: "Private note", paidAmountCents: 3000 }, db });
+  assert.equal(saved.order.dueAt, original.dueAt.toISOString());
+  assert.equal(saved.order.paidAmountCents, 3000);
+  await assert.rejects(() => updateCustomOrder({ agencyId: "agency-1", member, orderId: original.id,
+    input: { dueAt: null }, db }), (error) => error.code === "CUSTOM_ORDER_TELEGRAM_TASK_FIELDS_IMMUTABLE");
+  assert.equal(db._rows[0].dueAt.toISOString(), original.dueAt.toISOString());
+});
+
+test("repeating PHYSICAL type preserves status age and does not restart the reminder interval", async () => {
+  const original = lifecycleOrder({ type: "PHYSICAL", contentKind: null, dueAt: null, physicalStatus: "SHIPPED",
+    physicalStatusChangedAt: new Date("2026-11-27T10:00:00Z"), telegramTaskMessageId: 501,
+    deliveredAt: new Date("2026-11-28T10:00:00Z"), reminderConfig: { enabled: true, repeatEveryMinutes: 1440 },
+    nextReminderAt: new Date("2026-11-29T10:00:00Z") });
+  const db = commitDatabaseFixture(fakeDb({ orders: [original] }));
+  const saved = await updateCustomOrder({ agencyId: "agency-1", member, orderId: original.id,
+    input: { type: "PHYSICAL", internalNote: "Tracking checked" }, now: new Date("2026-11-28T12:00:00Z"), db });
+  assert.equal(saved.order.physicalStatusChangedAt, original.physicalStatusChangedAt.toISOString());
+  assert.equal(saved.order.nextReminderAt, original.nextReminderAt.toISOString());
+});
+
+test("CALL PATCH distinguishes clearing optional duration from deleting the required scheduled time", async () => {
+  const original = lifecycleOrder({ type: "CALL", contentKind: null, dueAt: null,
+    scheduledAt: new Date("2026-11-30T10:00:00Z"), durationMinutes: 30 });
+  const db = commitDatabaseFixture(fakeDb({ orders: [original] }));
+  const saved = await updateCustomOrder({ agencyId: "agency-1", member, orderId: original.id, input: { durationMinutes: null }, db });
+  assert.equal(saved.order.durationMinutes, null);
+  await assert.rejects(() => updateCustomOrder({ agencyId: "agency-1", member, orderId: original.id,
+    input: { scheduledAt: null }, db }), (error) => error.code === "CUSTOM_ORDER_SCHEDULEDAT_REQUIRED");
+  assert.equal(db._rows[0].scheduledAt.toISOString(), original.scheduledAt.toISOString());
+});
+
+test("changing Custom type does not reuse the former type's enabled reminder override", async () => {
+  const original = lifecycleOrder({ reminderConfig: { enabled: true, firstAfterMinutes: 30, repeatEveryMinutes: 60 } });
+  const db = commitDatabaseFixture(fakeDb({ orders: [original] }));
+  const saved = await updateCustomOrder({ agencyId: "agency-1", member, orderId: original.id,
+    input: { type: "CALL", scheduledAt: "2026-11-30T10:00:00Z", durationMinutes: 30 }, db });
+  assert.equal(saved.order.reminderConfig, null);
+  assert.equal(saved.order.dueAt, null);
+  assert.equal(saved.order.nextReminderAt, null);
+  const explicit = buildUpdateData(original, { type: "PHYSICAL", reminderConfig: { enabled: true, repeatEveryMinutes: 90 } });
+  assert.deepEqual(explicit.reminderConfig, { enabled: true, repeatEveryMinutes: 90 });
+});
+
+test("CALL duration below one minute cannot round into a stored zero-minute call", () => {
+  for (const durationMinutes of [0.1, 0.49, 0.9]) {
+    assert.throws(() => normalizeCreateInput(withCreateIntent({ creatorId: "creator-1", dialogId: "422",
+      scenario: "call", type: "CALL", scheduledAt: "2026-11-30T10:00:00Z", durationMinutes })),
+    (error) => error.code === "CUSTOM_ORDER_DURATION_INVALID");
+  }
+});
+
+for (const status of ["PENDING", "COMPLETED"]) {
+  test(`two ${status} payment edits admitted at one millisecond cannot both overwrite the same revision`, async () => {
+    const revision = new Date("2026-11-28T10:00:00.000Z");
+    const original = lifecycleOrder({ status, updatedAt: revision, ...(status === "COMPLETED" ? { completedAt: revision } : {}) });
+    const db = commitDatabaseFixture(fakeDb({ orders: [original], writeNow: revision }));
+    const results = await Promise.allSettled([3000, 4000].map((paidAmountCents) => updateCustomOrder({
+      agencyId: "agency-1", member, orderId: original.id, input: { paidAmountCents }, now: revision, db,
+    })));
+    assert.equal(results.filter((result) => result.status === "fulfilled").length, 1);
+    const rejected = results.find((result) => result.status === "rejected");
+    assert.equal(rejected.reason.code, "CUSTOM_ORDER_CONFLICT");
+    const accepted = results.find((result) => result.status === "fulfilled").value.order;
+    assert.equal(db._rows[0].paidAmountCents, accepted.paidAmountCents);
+    assert.ok(new Date(accepted.updatedAt).getTime() > revision.getTime());
+  });
+}
+
+test("create resolution returns the committed order after a lost response without re-planning provider work", async () => {
+  const db = commitDatabaseFixture(fakeDb());
+  const input = withCreateIntent({ creatorId: "creator-1", dialogId: "422", scenario: "Lost response" });
+  const created = await createCustomOrder({ agencyId: "agency-1", member, input, db });
+  const originalProviderWork = clone(db._deliveryIntents);
+  const resolved = await resolveOrAbortCustomCreate({ agencyId: "agency-1", member, input, db });
+  assert.equal(resolved.state, "COMMITTED");
+  assert.equal(resolved.order.id, created.order.id);
+  assert.equal(db._rows.length, 1);
+  assert.deepEqual(db._deliveryIntents, originalProviderWork);
+  assert.equal(db._createReceipts.length, 0);
+});
+
+test("durable aborted create rejects a delayed POST and cannot be rebound to another dialog", async () => {
+  const db = commitDatabaseFixture(fakeDb());
+  const input = withCreateIntent({ creatorId: "creator-1", dialogId: "422", scenario: "Delayed original request" });
+  const first = await resolveOrAbortCustomCreate({ agencyId: "agency-1", member, input, db });
+  const retry = await resolveOrAbortCustomCreate({ agencyId: "agency-1", member, input, db });
+  assert.equal(first.state, "ABORTED");
+  assert.equal(retry.state, "ABORTED");
+  assert.equal(db._createReceipts.length, 1);
+  await assert.rejects(() => createCustomOrder({ agencyId: "agency-1", member, input, db }),
+    (error) => error.code === "CUSTOM_ORDER_CREATE_ABORTED");
+  await assert.rejects(() => resolveOrAbortCustomCreate({ agencyId: "agency-1", member, input: { ...input, dialogId: "other" }, db }),
+    (error) => error.code === "CUSTOM_ORDER_CLIENT_MUTATION_CONFLICT");
+  assert.equal(db._rows.length, 0);
+  assert.equal(db._deliveryIntents.length, 0);
+  assert.equal(db._createReceipts.length, 1);
+});
+
+test("PHYSICAL creation cannot leave a completed fulfillment inside an unfinished new order", async () => {
+  const db = commitDatabaseFixture(fakeDb());
+  await assert.rejects(() => createCustomOrder({ agencyId: "agency-1", member, db,
+    input: withCreateIntent({ creatorId: "creator-1", dialogId: "422", scenario: "Postcard", type: "PHYSICAL", physicalStatus: "COMPLETED" }),
+  }), (error) => error.code === "CUSTOM_ORDER_PHYSICAL_INITIAL_STATUS_INVALID");
+  assert.equal(db._rows.length, 0);
+  assert.equal(db._deliveryIntents.length, 0);
+});
+
+test("conflicting physical completion and cancellation cannot silently complete the order", async () => {
+  const original = lifecycleOrder({ type: "PHYSICAL", contentKind: null, dueAt: null, physicalStatus: "SHIPPED" });
+  const db = commitDatabaseFixture(fakeDb({ orders: [original] }));
+  await assert.rejects(() => updateCustomOrder({ agencyId: "agency-1", member, orderId: original.id, db,
+    input: { status: "CANCELLED", physicalStatus: "COMPLETED", cancelReason: "Fan cancelled" },
+  }), (error) => error.code === "CUSTOM_ORDER_STATUS_CONFLICT");
+  assert.equal(db._rows[0].status, "PENDING");
+  assert.equal(db._rows[0].physicalStatus, "SHIPPED");
+  // Legacy inconsistent rows must still have a deliberate cancellation path.
+  db._rows[0].physicalStatus = "COMPLETED";
+  const cancelled = await updateCustomOrder({ agencyId: "agency-1", member, orderId: original.id, db,
+    input: { status: "CANCELLED", cancelReason: "Resolve legacy state" } });
+  assert.equal(cancelled.order.status, "CANCELLED");
+  assert.equal(cancelled.order.completedAt, null);
 });

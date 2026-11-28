@@ -385,7 +385,10 @@ function taskText(order) {
 }
 
 async function readWorkspaceReminderPolicy({ agencyId, db }) {
-  const row = await db.workspaceSetting.findUnique({ where: { agencyId_key: { agencyId, key: SETTINGS_KEY } } }).catch(() => null);
+  // A missing setting has documented defaults. A failed read is unknown policy:
+  // using those defaults would turn explicitly disabled CONTENT reminders on.
+  // Preserve the error so the enclosing projection/dispatch cannot commit work.
+  const row = await db.workspaceSetting.findUnique({ where: { agencyId_key: { agencyId, key: SETTINGS_KEY } } });
   return normalizeTelegramCustomReminders(row?.value);
 }
 

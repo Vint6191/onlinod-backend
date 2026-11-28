@@ -7,6 +7,7 @@ const { isCompleteSubmission, uniqueMediaIds } = require("./custom-content-libra
 const { paymentSnapshot } = require("./custom-orders-service");
 const { resolveCustomMediaProvenance, classifyProgrammaticCustomMediaProvenance } = require("./custom-media-provenance-authority-service");
 const { hasCurrentVaultSettlement, customAssetMatchesPipelineProjection, derivePipelineStage } = require("./custom-content-pipeline-authority-service");
+const { uniqueDeliveryMessageIds } = require("./custom-delivery-message-history");
 
 const CUSTOM_DELIVERY_OVERDUE_MS = 2 * 60 * 60 * 1000;
 const READY_SCAN_BATCH = 200;
@@ -161,7 +162,7 @@ function serializeDelivery(row, assets, nowInput = new Date()) {
     approvedMediaCount: approvedMediaIds.length,
     deliveredMediaIds,
     deliveredMediaCount: deliveredMediaIds.filter((id) => approvedMediaIds.includes(id)).length,
-    deliveryMessageIds: uniqueMediaIds(order.deliveryMessageIds),
+    deliveryMessageIds: uniqueDeliveryMessageIds(order.deliveryMessageIds),
     deliveryOfferedCents,
     readyAt: readyAtDate.toISOString(),
     overdueAt: overdueAtDate.toISOString(),

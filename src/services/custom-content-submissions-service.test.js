@@ -184,7 +184,7 @@ function fakeDb(seed = {}) {
   }
 
   return {
-    $executeRawUnsafe: async (sql) => { assert.match(String(sql), /pg_advisory_xact_lock/); return 0; },
+    $executeRawUnsafe: async (sql) => { if (sql === "SET CONSTRAINTS ALL IMMEDIATE") return 0; assert.match(String(sql), /pg_advisory_xact_lock/); return 0; },
     _orders: orders,
     _submissions: submissions,
     _mediaAssets: mediaAssets,
@@ -819,7 +819,7 @@ test("relay reservation binds canonical CUSTOM_RELAY_SEND payload to the full Te
     locked = true;
     return [{ id }];
   };
-  db.$executeRawUnsafe = async (sql) => { assert.match(String(sql), /pg_advisory_xact_lock/); return 0; };
+  db.$executeRawUnsafe = async (sql) => { if (sql === "SET CONSTRAINTS ALL IMMEDIATE") return 0; assert.match(String(sql), /pg_advisory_xact_lock/); return 0; };
   let captured = null;
   const result = await reserveCustomContentSubmissionRelayWrite({
     agencyId: "agency-1", member, deviceId: "device-1", submissionId: "source-bound",

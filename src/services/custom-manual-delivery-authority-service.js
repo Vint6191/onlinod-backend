@@ -5,6 +5,7 @@ const prisma = require("../prisma");
 const { uniqueMediaIds } = require("./custom-content-library-service");
 const { loadAssets, isReady, preflightCustomManualSend } = require("./custom-content-delivery-service");
 const { paymentSnapshot } = require("./custom-orders-service");
+const { uniqueDeliveryMessageIds } = require("./custom-delivery-message-history");
 const {
   reserveProgrammaticWrite,
   startProgrammaticWrite,
@@ -24,7 +25,7 @@ function nonNegativeInt(value) {
 }
 function sortedIds(values) { return uniqueMediaIds(values).slice().sort((a, b) => String(a).localeCompare(String(b))); }
 function stableHash(value) { return crypto.createHash("sha256").update(JSON.stringify(value)).digest("hex"); }
-function deliveryPhase(order) { return uniqueMediaIds(order?.deliveryMessageIds).length; }
+function deliveryPhase(order) { return uniqueDeliveryMessageIds(order?.deliveryMessageIds).length; }
 function expectedDeliveryPrice(order) {
   const payment = paymentSnapshot(order?.priceCents, order?.paidAmountCents);
   return Math.max(payment.remainingAmountCents - nonNegativeInt(order?.deliveryOfferedCents), 0);
@@ -32,7 +33,7 @@ function expectedDeliveryPrice(order) {
 
 function commitPayloadFromPreflight({ item, attemptedMediaIds, actualPriceCents, overrideReason, duplicateOverride, priceMismatchOverride, networkRequestId, actorMemberId, actorUserId }) {
   const mediaIds = sortedIds(attemptedMediaIds);
-  const deliveryPhaseNumber = uniqueMediaIds(item?.deliveryMessageIds).length;
+  const deliveryPhaseNumber = deliveryPhase(item);
   return {
     contractVersion: 1,
     customOrderId: clean(item?.customOrderId, 180),

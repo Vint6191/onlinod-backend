@@ -515,3 +515,103 @@ test("replayed CUSTOM_MANUAL_V1 Team proof is idempotent only for the same remot
     (error) => error?.code === "CUSTOM_DELIVERY_WRITE_RESULT_CONFLICT",
   );
 });
+
+test("confirmed outgoing recovers from canonical submission when the derived media asset is missing", async () => {
+  const { order, db, submission, receipts } = fixture();
+  db.creatorMediaAsset.findMany = async () => [];
+  let fallbackWhere;
+  db.customContentSubmission.findMany = async ({ where }) => {
+    fallbackWhere = where;
+    return where.ofMediaIds?.hasSome?.some((id) => submission.ofMediaIds.includes(id)) ? [submission] : [];
+  };
+  const result = await projectCustomDeliveryFromTeamEvent({
+    agencyId: "agency-1", memberId: "member-1", userId: "user-1", creatorId: "creator-1", dialogId: "777", messageId: "m-missing-asset",
+    eventKind: "MESSAGE_SEND_CONFIRMED", actionSource: "MANUAL", lifecycle: "CONFIRMED", priceCents: 2000,
+    extra: { mediaIds: ["9001", "9002"] }, ts: new Date("2026-08-22T10:20:00Z"),
+  }, { db: commitDatabaseFixture(db) });
+  assert.equal(result.matched, true, "a derived asset gap must not consume the durable outgoing proof as NO_MATCH");
+  assert.equal(order.status, "COMPLETED");
+  assert.equal(receipts.length, 1);
+  assert.equal(fallbackWhere.agencyId, "agency-1");
+  assert.equal(fallbackWhere.creatorId, "creator-1");
+  assert.deepEqual(fallbackWhere.ofMediaIds.hasSome, ["9001", "9002"]);
+  assert.equal(fallbackWhere.customOrder.is.dialogId, "777", "fallback is bounded to the exact fan conversation");
+});
+
+test("delivery history beyond 200 messages keeps advancing and replaying exactly once", async () => {
+  const { order, db, receipts } = fixture();
+  order.deliverySentMediaIds = ["9001"];
+  order.deliveryMessageIds = Array.from({ length: 200 }, (_, i) => `historical-${i + 1}`);
+  const input = {
+    agencyId: "agency-1", creatorId: "creator-1", dialogId: "777", customOrderId: "custom-1",
+    messageId: "message-201", mediaIds: ["9001"], priceCents: 100,
+    duplicateOverride: true, enforceAccess: false, db: commitDatabaseFixture(db),
+  };
+  const first = await recordCustomDeliverySend(input);
+  assert.equal(first.idempotent, false);
+  assert.equal(order.deliveryMessageIds.length, 201, "per-message media limits must not truncate cumulative provider message identities");
+  assert.equal(order.deliveryMessageIds.at(-1), "message-201");
+  const replay = await recordCustomDeliverySend(input);
+  assert.equal(replay.idempotent, true);
+  assert.equal(order.deliveryOfferedCents, 100);
+  assert.equal(receipts.length, 1);
+});
+
+test("durable receipt remains replay authority when legacy aggregate omitted its message id", async () => {
+  const { order, db, receipts } = fixture();
+  const input = {
+    agencyId: "agency-1", creatorId: "creator-1", dialogId: "777", customOrderId: "custom-1",
+    messageId: "legacy-truncated-message", mediaIds: ["9001"], priceCents: 1500, enforceAccess: false, db: commitDatabaseFixture(db),
+  };
+  await recordCustomDeliverySend(input);
+  order.deliveryMessageIds = [];
+  const replay = await recordCustomDeliverySend(input);
+  assert.equal(replay.idempotent, true);
+  assert.equal(replay.receiptId, receipts[0].id);
+  assert.equal(order.deliveryOfferedCents, 1500, "canonical replay must never add the historical offered amount again");
+  assert.equal(receipts.length, 1);
+});
+
+test("canonical delivery fallback rejects unapproved or unrelated media even with absent asset projections", async () => {
+  const { order, db, submission, receipts } = fixture();
+  db.creatorMediaAsset.findMany = async () => [];
+  const input = { agencyId: "agency-1", creatorId: "creator-1", dialogId: "777", messageId: "m-unrelated", mediaIds: ["not-custom"], priceCents: 2000, enforceAccess: false, db: commitDatabaseFixture(db) };
+  assert.equal((await recordCustomDeliverySend(input)).matched, false);
+  submission.reviewStatus = "WAITING_REVIEW";
+  assert.equal((await recordCustomDeliverySend({ ...input, mediaIds: ["9001", "9002"] })).matched, false);
+  assert.equal(order.status, "PENDING");
+  assert.equal(order.deliveryOfferedCents, 0);
+  assert.equal(receipts.length, 0);
+});
+
+test("canonical fallback records late confirmed media after cancellation without reopening the order", async () => {
+  const { order, db, receipts } = fixture();
+  order.status = "CANCELLED";
+  db.creatorMediaAsset.findMany = async () => [];
+  const recorded = await recordCustomDeliverySend({
+    agencyId: "agency-1", creatorId: "creator-1", dialogId: "777", messageId: "m-cancelled-late",
+    mediaIds: ["9001", "9002"], priceCents: 2000, occurredAt: "2026-11-28T20:00:00Z", enforceAccess: false, db: commitDatabaseFixture(db),
+  });
+  assert.equal(recorded.complete, true);
+  assert.equal(order.status, "CANCELLED");
+  assert.equal(order.fanDeliveredAt.toISOString(), "2026-11-28T20:00:00.000Z");
+  assert.equal(order.completedAt, null);
+  assert.equal(receipts.length, 1);
+});
+
+test("partial asset projection cannot choose one of two canonical Custom orders in a mixed outgoing", async () => {
+  const { order, db, submission, receipts } = fixture();
+  const secondOrder = { ...order, id: "custom-2" };
+  const secondSubmission = { ...submission, id: "sub-2", customOrderId: secondOrder.id, ofMediaIds: ["8001"], customOrder: secondOrder };
+  db.creatorMediaAsset.findMany = async () => [{ mediaId: "9001", customOrderId: "custom-1" }];
+  db.customContentSubmission.findMany = async () => [submission, secondSubmission];
+  const result = await recordCustomDeliverySend({
+    agencyId: "agency-1", creatorId: "creator-1", dialogId: "777", messageId: "mixed-customs",
+    mediaIds: ["9001", "8001"], priceCents: 2000, enforceAccess: false, db: commitDatabaseFixture(db),
+  });
+  assert.equal(result.matched, false);
+  assert.equal(result.reason, "AMBIGUOUS_CUSTOM");
+  assert.deepEqual(order.deliveryMessageIds, []);
+  assert.equal(order.deliveryOfferedCents, 0);
+  assert.equal(receipts.length, 0);
+});

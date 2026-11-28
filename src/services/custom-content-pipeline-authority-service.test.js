@@ -148,7 +148,7 @@ function profileDb({ folder = "vault-a", recipient = "relay_a", relayRows = [] }
     relayRows: relayRows.map((row) => structuredClone(row)),
   };
   const db = {
-    $executeRawUnsafe: async (sql) => { assert.match(String(sql), /pg_advisory_xact_lock/); return 0; },
+    $executeRawUnsafe: async (sql) => { if (sql === "SET CONSTRAINTS ALL IMMEDIATE") return 0; assert.match(String(sql), /pg_advisory_xact_lock/); return 0; },
     creatorAccount: { findFirst: async () => ({ ...state.creator }) },
     workspaceSetting: { findUnique: async () => state.recipient == null ? null : { value: state.recipient } },
     automationDelivery: {
@@ -173,6 +173,7 @@ function profileDb({ folder = "vault-a", recipient = "relay_a", relayRows = [] }
 
 test("execution-default advisory fence serializes first pin/default publication for the same Agency", async () => {
   let locked = false;
+  let constraintsFlushed = 0;
   const waiters = [];
   const acquire = () => new Promise((resolve) => {
     const grant = () => { locked = true; resolve(); };
@@ -187,7 +188,17 @@ test("execution-default advisory fence serializes first pin/default publication 
     $transaction: async (work) => {
       let ownsLock = false;
       const tx = {
-        $executeRawUnsafe: async () => { await acquire(); ownsLock = true; return 0; },
+        $executeRawUnsafe: async (sql) => {
+          // The commit kernel flushes deferred constraints while the transaction
+          // still owns its advisory lock; that statement does not acquire a lock.
+          if (sql === "SET CONSTRAINTS ALL IMMEDIATE") {
+            assert.equal(ownsLock, true);
+            constraintsFlushed += 1;
+            return 0;
+          }
+          assert.match(String(sql), /pg_advisory_xact_lock/);
+          await acquire(); ownsLock = true; return 0;
+        },
       };
       try { return await work(tx); }
       finally { if (ownsLock) release(); }
@@ -214,6 +225,7 @@ test("execution-default advisory fence serializes first pin/default publication 
   releaseFirst();
   await Promise.all([first, second]);
   assert.deepEqual(entered, ["first-start", "first-end", "second-start", "second-end"]);
+  assert.equal(constraintsFlushed, 2);
 });
 
 test("execution profile pins Vault destination/relay recipient once and current defaults cannot retarget in-flight content", async () => {

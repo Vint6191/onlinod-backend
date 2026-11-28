@@ -1,5 +1,5 @@
 {
-  "version": "nod_current_v43_automation_execution_receipts",
+  "version": "nod_current_v44_custom_delivery_message_history",
   "migrations": [
     {
       "migration": "20261014000000_notification_source_ledger",
@@ -192,6 +192,10 @@
     {
       "migration": "20261128110000_automation_execution_receipts",
       "checksum": "f675b93295d16529c0d871c18b8cab2a26badde75fa734ebcffe4b500e9a3415"
+    },
+    {
+      "migration": "20261128120000_custom_delivery_message_history",
+      "checksum": "3cb2fc32b80ba923bffa1c9541c7af0b8ff60ecfdac0f5ddb3ccc4a590ea09a9"
     }
   ],
   "extension": {

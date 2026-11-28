@@ -3,6 +3,7 @@ const assert = require("node:assert/strict"),
   path = require("node:path"),
   crypto = require("node:crypto"),
   fs = require("node:fs");
+const { CUSTOM_UPLOAD_RECOVERY_TIMEOUT_MS, runCustomUploadRecoveryPass } = require("./custom-upload-recovery220.cjs");
 exports.runCustoms = async function runCustoms(f) {
   const {
     modules,
@@ -417,6 +418,8 @@ exports.runCustoms = async function runCustoms(f) {
       (p) => p.startsWith("/api/programmatic-of-writes/") && p.endsWith("/complete")
     );
     const relayRecoveryStartedAt = Date.now();
+    const relayRecoveryTransientEvents = [];
+    results.relayRecoveryTransientEvents = relayRecoveryTransientEvents;
     const upload = await custom.runSubmissionUploadPass();
     results.upload = upload;
     assert.equal(relays.length, 1);
@@ -431,12 +434,16 @@ exports.runCustoms = async function runCustoms(f) {
           publish();
           lastRuntimeRefresh = Date.now();
         }
-        await custom.runSubmissionUploadPass();
+        await runCustomUploadRecoveryPass({
+          runPass: () => custom.runSubmissionUploadPass(),
+          transientEvents: relayRecoveryTransientEvents,
+          startedAt: relayRecoveryStartedAt,
+        });
         reviewed = await must("GET", "/api/custom-orders/review-queue");
         return reviewed.items.some((x) => x.customOrderId === order.id);
       },
       "confirmed relay projection recovery after the real retry delay",
-      110000,
+      CUSTOM_UPLOAD_RECOVERY_TIMEOUT_MS,
       1000
     );
     assert.equal(relays.length, 1);
@@ -445,6 +452,8 @@ exports.runCustoms = async function runCustoms(f) {
       elapsedMs: Date.now() - relayRecoveryStartedAt,
       physicalRelayCalls: relays.length,
       retryClockAltered: false,
+      timeoutMs: CUSTOM_UPLOAD_RECOVERY_TIMEOUT_MS,
+      transientCount: relayRecoveryTransientEvents.length,
     };
     results.reviewQueue = reviewed;
     const item = reviewed.items.find((x) => x.customOrderId === order.id);

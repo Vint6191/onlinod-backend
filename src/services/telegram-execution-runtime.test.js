@@ -47,7 +47,8 @@ function makeDb({ sourceSubmissions = [], deliveryIntents = [], customOrders = [
     if (where.id && typeof where.id === "string" && row.id !== where.id) return false;
     if (where.id?.in && !where.id.in.includes(row.id)) return false;
     if (where.agencyId && row.agencyId !== where.agencyId) return false;
-    if (where.lifecycleState && row.lifecycleState !== where.lifecycleState) return false;
+    if (typeof where.lifecycleState === "string" && row.lifecycleState !== where.lifecycleState) return false;
+    if (where.lifecycleState?.in && !where.lifecycleState.in.includes(row.lifecycleState)) return false;
     if (where.runtimeLeaseUserId !== undefined && row.runtimeLeaseUserId !== where.runtimeLeaseUserId) return false;
     if (where.runtimeLeaseMemberId !== undefined && row.runtimeLeaseMemberId !== where.runtimeLeaseMemberId) return false;
     if (where.runtimeLeaseAccessEpoch !== undefined && row.runtimeLeaseAccessEpoch !== where.runtimeLeaseAccessEpoch) return false;
@@ -440,11 +441,14 @@ test("RETIRING runtime can be reclaimed only by the same signed owner and draine
   const afterExpiry = new Date(start.getTime() + RUNTIME_LEASE_MS + 1);
   const other = await claimTelegramExecutionRuntimes({ agencyId: "agency-1", member: chatterA, deviceId: "device-b", accountId: "tg-1", limit: 1, now: afterExpiry, db }).catch((error) => error);
   assert.equal(other?.code, "TELEGRAM_EXECUTION_ACCOUNT_FORBIDDEN", "retirement must never transfer drain ownership to another Desktop");
-  const resumed = await claimTelegramExecutionRuntimes({ agencyId: "agency-1", member: chatterA, deviceId: "device-a", accountId: "tg-1", limit: 1, now: afterExpiry, db });
+  const updateRequired = await claimTelegramExecutionRuntimes({ agencyId: "agency-1", member: chatterA, deviceId: "device-a", accountId: "tg-1", limit: 1, now: afterExpiry, db });
+  assert.deepEqual(updateRequired.leases, [], "old clients cannot resume a provenance handoff");
+  assert.deepEqual(updateRequired.updateRequiredAccounts, ["tg-1"]);
+  const resumed = await claimTelegramExecutionRuntimes({ agencyId: "agency-1", member: chatterA, deviceId: "device-a", accountId: "tg-1", limit: 1, handoffVersion: 1, now: afterExpiry, db });
   assert.equal(resumed.leases.length, 1);
   assert.equal(resumed.leases[0].retiring, true);
   assert.equal(resumed.leases[0].claimToken, lease.claimToken);
-  const released = await releaseTelegramExecutionRuntime({ agencyId: "agency-1", member: chatterA, accountId: "tg-1", deviceId: "device-a", claimToken: lease.claimToken, drained: true, now: new Date(afterExpiry.getTime() + 1000), db });
+  const released = await releaseTelegramExecutionRuntime({ agencyId: "agency-1", member: chatterA, accountId: "tg-1", deviceId: "device-a", claimToken: lease.claimToken, drained: true, handoffVersion: 1, now: new Date(afterExpiry.getTime() + 1000), db });
   assert.equal(released.retirementDrained, true);
   assert.equal(db._accounts[0].runtimeClaimedByDeviceId, null);
   assert.ok(db._accounts[0].retirementDrainCompletedAt instanceof Date);
@@ -483,8 +487,14 @@ test("undrained ACTIVE runtime survives loss of normal eligibility only as same-
   }).catch((error) => error);
   assert.equal(other?.code, "TELEGRAM_EXECUTION_ACCOUNT_FORBIDDEN", "undrained local durability must never transfer to another Desktop");
 
-  const resumed = await claimTelegramExecutionRuntimes({
+  const updateRequired = await claimTelegramExecutionRuntimes({
     agencyId: "agency-1", member: chatterA, deviceId: "device-a", accountId: "tg-1", limit: 1,
+    now: new Date(start.getTime() + RUNTIME_LEASE_MS + 2_000), db,
+  });
+  assert.deepEqual(updateRequired.leases, [], "drain-only replay requires the current handoff protocol");
+  assert.deepEqual(updateRequired.updateRequiredAccounts, ["tg-1"]);
+  const resumed = await claimTelegramExecutionRuntimes({
+    agencyId: "agency-1", member: chatterA, deviceId: "device-a", accountId: "tg-1", limit: 1, handoffVersion: 1,
     now: new Date(start.getTime() + RUNTIME_LEASE_MS + 2_000), db,
   });
   assert.equal(resumed.leases.length, 1);
@@ -496,7 +506,7 @@ test("undrained ACTIVE runtime survives loss of normal eligibility only as same-
 
   const replay = await assertTelegramInboundRuntimeLease({
     agencyId: "agency-1", member: chatterA, accountId: "tg-1", deviceId: "device-a", claimToken: token,
-    now: new Date(start.getTime() + RUNTIME_LEASE_MS + 2_001), db,
+    handoffVersion: 1, now: new Date(start.getTime() + RUNTIME_LEASE_MS + 2_001), db,
   });
   assert.equal(replay.inboundEligible, false);
   assert.equal(replay.durableReplayEligible, true);
@@ -510,7 +520,7 @@ test("undrained ACTIVE runtime survives loss of normal eligibility only as same-
 
   const drained = await releaseTelegramExecutionRuntime({
     agencyId: "agency-1", member: chatterA, accountId: "tg-1", deviceId: "device-a", claimToken: token,
-    drained: true, now: new Date(start.getTime() + RUNTIME_LEASE_MS + 3_000), db,
+    drained: true, handoffVersion: 1, now: new Date(start.getTime() + RUNTIME_LEASE_MS + 3_000), db,
   });
   assert.equal(drained.drained, true);
   assert.equal(db._accounts[0].runtimeDrainedGeneration, 1);
