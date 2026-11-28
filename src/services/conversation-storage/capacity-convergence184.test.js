@@ -41,11 +41,11 @@ test("server CRM reads scoped canonical identity without copying it into CRM", a
 test("campaign pages batch identities outside the CRM transaction and fence concurrent changes", async () => {
   let inTransaction = false, head = 10n, calls = 0, changeDuringRead = false;
   const db = { $executeRawUnsafe: async () => 1, $queryRawUnsafe: async sql => {
-    if (sql.includes("FROM crm_profile")) return Array.from({ length: 100 }, (_, i) => ({ fan_id: String(i + 1), profile: {}, revision: 1, manual_fields: [], field_versions: {}, updated_at: new Date() }));
+    if (sql.includes("FROM crm_profile")) return Array.from({ length: 64 }, (_, i) => ({ fan_id: String(i + 1), profile: {}, profile_bytes: 2, revision: 1, manual_fields: [], field_versions: {}, updated_at: new Date() }));
     return [{ scope_id: "scope", agency_id: "agency", platform_creator_id: "model", revision: 3n }];
   }, $transaction: async fn => { inTransaction = true; try { return await fn(db); } finally { inTransaction = false; } } };
   const crm = new CrmRepository(db, {}, { revision: async () => head, read: async (_ctx, ids) => {
-    calls++; assert.equal(inTransaction, false); assert.equal(ids.length, 100);
+    calls++; assert.equal(inTransaction, false); assert.equal(ids.length, 64);
     if (changeDuringRead) head++;
     return ids.map(id => ({ onlyFansUserId: id, platformIdentity: { username: `fan${id}` } }));
   } });

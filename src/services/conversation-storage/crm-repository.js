@@ -4,6 +4,10 @@ const defaults = require("./crm-profile-default.json");
 const editLimits = require("../../contracts/crm-edit-limits.json");
 const personaLimits = require("../../contracts/creator-ai-profile-limits.json");
 const MANUAL = new Set(defaults.manualFields);
+// Match the Desktop campaign reader's bounded page contract. A profile that is
+// valid for that consumer must not become unreadable only in server storage.
+const CAMPAIGN_PAGE_SIZE = 64;
+const CAMPAIGN_ROW_BYTES = 32 * 1024;
 const FORBIDDEN = new Set([
   "analysis",
   "analysisStatus",
@@ -361,10 +365,22 @@ class CrmRepository {
         const expected = c.integer(input.baseRevision, 0);
         c.check(input.baseRevision !== undefined, "CRM_EXPECTED_REVISION_REQUIRED", 409);
         if (expected > Number(before.revision)) return { rejected: { code: "CRM_EDIT_CONFLICT" } };
-        if (input.fieldBaseRevisions !== undefined) c.check(input.fieldBaseRevisions && typeof input.fieldBaseRevisions === "object"
-          && !Array.isArray(input.fieldBaseRevisions) && Object.keys(input.fieldBaseRevisions).every(key => Object.hasOwn(patch, key)), "CRM_FIELD_BASE_INVALID", 400);
+        const fieldBases = {};
+        if (input.fieldBaseRevisions !== undefined) {
+          c.check(input.fieldBaseRevisions && typeof input.fieldBaseRevisions === "object"
+            && !Array.isArray(input.fieldBaseRevisions), "CRM_FIELD_BASE_INVALID", 400);
+          for (const [inputKey, value] of Object.entries(input.fieldBaseRevisions)) {
+            // Legacy aliases and their field revisions describe the same edit.
+            // Keep the original map in the command hash for existing receipts;
+            // normalize only the CAS comparison, rejecting contradictory bases.
+            const key = inputKey === "fanName" ? "preferredName" : inputKey === "fanUsername" ? "manualAlias" : inputKey;
+            c.check(Object.hasOwn(patch, key) && Number.isSafeInteger(value) && value >= 0 && value <= Number(before.revision)
+              && (!Object.hasOwn(fieldBases, key) || fieldBases[key] === value), "CRM_FIELD_BASE_INVALID", 400);
+            fieldBases[key] = value;
+          }
+        }
         for (const key of Object.keys(patch)) {
-          const fieldExpected = input.fieldBaseRevisions?.[key] ?? expected;
+          const fieldExpected = fieldBases[key] ?? expected;
           c.check(Number.isSafeInteger(fieldExpected) && fieldExpected >= 0 && fieldExpected <= Number(before.revision), "CRM_FIELD_BASE_INVALID", 400);
           if (Number(before.field_versions[key] || 0) > fieldExpected) return { rejected: { code: "CRM_EDIT_CONFLICT" } };
         }
@@ -438,6 +454,14 @@ class CrmRepository {
     const before = await this.ensure(ctx, fanId, tx);
     const values = cleanPatch(patch);
     for (const key of before.manual_fields) delete values[key];
+    // A range is one manual fact even when the operator specified only one end.
+    // Combining the other AI end with it could invert the range and reject all
+    // unrelated analysis fields. Keep the existing pair without inventing a
+    // missing bound or changing the operator's amount.
+    if (before.manual_fields.includes("budgetMin") || before.manual_fields.includes("budgetMax")) {
+      delete values.budgetMin;
+      delete values.budgetMax;
+    }
     delete values.notesManual;
     delete values.platformUsername;
     delete values.platformDisplayName;
@@ -562,13 +586,22 @@ class CrmRepository {
       const projection = fields.flatMap((key) => ["'" + key + "'", "profile->'" + key + "'"]).join(",");
       const records = await c.rows(
         tx,
-        `SELECT fan_id,revision,manual_fields,field_versions,updated_at,jsonb_build_object(${projection}) profile FROM crm_profile WHERE scope_id=$1 AND fan_id>$2 ORDER BY fan_id LIMIT 101`,
+        `SELECT fan_id,revision,manual_fields,field_versions,updated_at,
+          CASE WHEN octet_length(projected.value::text)<=$3 THEN projected.value END AS profile,
+          octet_length(projected.value::text) AS profile_bytes
+        FROM crm_profile CROSS JOIN LATERAL (SELECT jsonb_build_object(${projection}) AS value) projected
+        WHERE scope_id=$1 AND fan_id>$2 ORDER BY fan_id LIMIT $4`,
         ctx.scopeId,
-        input.afterDialogId || ""
+        input.afterDialogId || "",
+        CAMPAIGN_ROW_BYTES,
+        CAMPAIGN_PAGE_SIZE + 1
       );
-      const more = records.length > 100;
-      records.length = Math.min(100, records.length);
+      const more = records.length > CAMPAIGN_PAGE_SIZE;
+      // The look-ahead row only proves continuation. Its size is checked when
+      // it belongs to the next page, so it cannot invalidate this valid page.
+      records.length = Math.min(CAMPAIGN_PAGE_SIZE, records.length);
       for (const row of records) {
+        c.check(Number(row.profile_bytes) <= CAMPAIGN_ROW_BYTES, "CAMPAIGN_PROFILE_TOO_LARGE", 413);
         row.profile = Object.fromEntries(Object.entries(row.profile).filter(([, v]) => v !== null));
       }
       const result = {
@@ -582,7 +615,7 @@ class CrmRepository {
         revision,
         nextDialogId: more ? records.at(-1).fan_id : null,
       };
-      for (const row of result.rows) c.bounded(row, 16384);
+      for (const row of result.rows) c.check(Buffer.byteLength(JSON.stringify(row)) <= CAMPAIGN_ROW_BYTES, "CAMPAIGN_PROFILE_TOO_LARGE", 413);
       c.bounded(result, 2097152);
       return result;
     });
@@ -590,7 +623,10 @@ class CrmRepository {
     // The monotone source head fences identities as well as manual CRM edits.
     const identities = await this.identities(ctx, page.rows.map(row => row.fanId));
     c.check(await this.identityRevision(ctx) === identityRevision, "CAMPAIGN_SOURCE_CHANGED");
-    for (const row of page.rows) row.profile = currentIdentity(row.profile, identities.get(row.fanId));
+    for (const row of page.rows) {
+      row.profile = currentIdentity(row.profile, identities.get(row.fanId));
+      c.check(Buffer.byteLength(JSON.stringify(row)) <= CAMPAIGN_ROW_BYTES, "CAMPAIGN_PROFILE_TOO_LARGE", 413);
+    }
     c.bounded(page, 2097152);
     return page;
   }

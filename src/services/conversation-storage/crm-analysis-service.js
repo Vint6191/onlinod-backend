@@ -2,25 +2,39 @@
 const c = require("./common");
 const { validateCrmFinalResult, validateCrmHistoryResult } = require("./contracts/crm-validator.cjs");
 const { REPLY_PROJECTION, replyMessages, boundedProjection } = require("./ai-context-policy");
+const CURRENT_PROMPT_VERSION = "crm-paged-v4";
+function providerConfiguration(model, promptVersion) {
+  return { endpoint: "http://127.0.0.1:11434/api/generate", model, timeoutMs: 600000,
+    format: "json", promptVersion, temperature: 0.1, topP: 0.9, contextSize: 16384,
+    ...(["crm-paged-v3", "crm-paged-v4"].includes(promptVersion) ? { budgetPolicy: "bounded-v1" } : {}) };
+}
+function configurationRevision(model, promptVersion) {
+  return require("node:crypto").createHash("sha256")
+    .update(JSON.stringify(["ollama-generate-v1", providerConfiguration(model, promptVersion)])).digest("hex");
+}
 function config(value) {
   c.bounded(value, 4096);
   c.check(
     value && !Array.isArray(value) && Object.keys(value).length === 5 &&
       value.provider === "ollama" &&
       value.schemaVersion === "crm-final-v1" &&
-      ["crm-paged-v1", "crm-paged-v2", "crm-paged-v3"].includes(value.promptVersion),
+      ["crm-paged-v1", "crm-paged-v2", "crm-paged-v3", "crm-paged-v4"].includes(value.promptVersion),
     "ANALYSIS_CONFIG_NOT_SUPPORTED",
     400
   );
   for (const k of ["provider", "model", "configRevision", "promptVersion", "schemaVersion"]) c.text(value[k], 512);
   c.check(value.model.trim() === value.model && value.model.length <= 240, "ANALYSIS_CONFIG_NOT_SUPPORTED", 400);
-  const provider = { endpoint: "http://127.0.0.1:11434/api/generate", model: value.model, timeoutMs: 600000,
-    format: "json", promptVersion: value.promptVersion, temperature: 0.1, topP: 0.9, contextSize: 16384,
-    ...(value.promptVersion === "crm-paged-v3" ? { budgetPolicy: "bounded-v1" } : {}) };
-  const revision = require("node:crypto").createHash("sha256")
-    .update(JSON.stringify(["ollama-generate-v1", provider])).digest("hex");
+  const revision = configurationRevision(value.model, value.promptVersion);
   c.check(value.configRevision === revision, "ANALYSIS_CONFIG_NOT_SUPPORTED", 400);
   return value;
+}
+function upgradeConfig(value) {
+  if (!["crm-paged-v1", "crm-paged-v2", "crm-paged-v3"].includes(value?.promptVersion)) return value;
+  // Only a recognized historical configuration may evolve. Unsupported stored
+  // options retain their existing recovery path; never guess a replacement.
+  try { config(value); } catch { return value; }
+  return { ...value, promptVersion: CURRENT_PROMPT_VERSION,
+    configRevision: configurationRevision(value.model, CURRENT_PROMPT_VERSION) };
 }
 class CrmAnalysisService {
   constructor(crm, history, relay) {
@@ -139,19 +153,21 @@ class CrmAnalysisService {
         fanId
       );
       if (current && current.state !== "DONE") return;
+      const resolved = upgradeConfig(current?.config || value);
       if (
         current &&
         profile.accepted_input?.epoch === profile.history_epoch &&
-        profile.accepted_input?.revision === Number(profile.history_revision)
+        profile.accepted_input?.revision === Number(profile.history_revision) &&
+        c.hash(resolved) === c.hash(current.config)
       )
         return;
       await c.exec(
         tx,
         `INSERT INTO crm_analysis_work(scope_id,fan_id,config) VALUES($1,$2,$3::jsonb) ON CONFLICT(scope_id,fan_id)
-        DO UPDATE SET generation=crm_analysis_work.generation+1,state='READY',next_run_at=now(),last_error=''`,
+        DO UPDATE SET generation=crm_analysis_work.generation+1,config=EXCLUDED.config,state='READY',next_run_at=now(),last_error=''`,
         ctx.scopeId,
         fanId,
-        JSON.stringify(current?.config || value)
+        JSON.stringify(resolved)
       );
       await this.publish(ctx, fanId, tx);
     });
@@ -165,6 +181,7 @@ class CrmAnalysisService {
       { kind: "analysis.request", fanId, config: input.config, force: input.force === true },
       async (tx) => {
         await this.crm.ensure(ctx, fanId, tx);
+        const resolved = upgradeConfig(input.config);
         const old = await c.one(
           tx,
           "SELECT * FROM crm_analysis_work WHERE scope_id=$1 AND fan_id=$2",
@@ -174,18 +191,23 @@ class CrmAnalysisService {
         const coalesce =
           old &&
           ["READY", "RUNNING"].includes(old.state) &&
-          c.hash(old.config) === c.hash(input.config) &&
+          c.hash(old.config) === c.hash(resolved) &&
           !input.force;
         const generation = Number(old?.generation || 0) + (coalesce ? 0 : 1);
         await c.exec(
           tx,
           `INSERT INTO crm_analysis_work(scope_id,fan_id,generation,config,lane,allow_prefix) VALUES($1,$2,$3,$4::jsonb,$5,$6)
-      ON CONFLICT(scope_id,fan_id) DO UPDATE SET generation=EXCLUDED.generation,config=EXCLUDED.config,lane=EXCLUDED.lane,allow_prefix=EXCLUDED.allow_prefix,
-      state=CASE WHEN crm_analysis_work.state='RUNNING' THEN 'RUNNING' ELSE 'READY' END,next_run_at=CASE WHEN $7 THEN crm_analysis_work.next_run_at ELSE now() END,last_error='',failures=0`,
+      ON CONFLICT(scope_id,fan_id) DO UPDATE SET generation=EXCLUDED.generation,config=EXCLUDED.config,
+      lane=CASE WHEN $7 THEN crm_analysis_work.lane ELSE EXCLUDED.lane END,
+      allow_prefix=CASE WHEN $7 THEN crm_analysis_work.allow_prefix ELSE EXCLUDED.allow_prefix END,
+      state=CASE WHEN crm_analysis_work.state='RUNNING' THEN 'RUNNING' ELSE 'READY' END,
+      next_run_at=CASE WHEN $7 THEN crm_analysis_work.next_run_at ELSE now() END,
+      last_error=CASE WHEN $7 THEN crm_analysis_work.last_error ELSE '' END,
+      failures=CASE WHEN $7 THEN crm_analysis_work.failures ELSE 0 END`,
           ctx.scopeId,
           fanId,
           generation,
-          JSON.stringify(input.config),
+          JSON.stringify(resolved),
           input.force ? 1 : 0,
           !input.force,
           Boolean(coalesce)
@@ -263,6 +285,16 @@ class CrmAnalysisService {
       );
       if (!work || !["READY", "RUNNING"].includes(work.state) || new Date(work.next_run_at).getTime() > Date.now())
         return { run: null };
+      const resolved = upgradeConfig(work.config);
+      if (c.hash(resolved) !== c.hash(work.config)) {
+        // Old receipts and run checkpoints stay immutable. A new generation
+        // prevents an old final or evidence prefix from certifying the new policy.
+        work.generation = Number(work.generation) + 1;
+        work.config = resolved;
+        work.allow_prefix = false;
+        await c.exec(tx, "UPDATE crm_analysis_work SET generation=$3,config=$4::jsonb,allow_prefix=false WHERE scope_id=$1 AND fan_id=$2",
+          ctx.scopeId, fanId, work.generation, JSON.stringify(resolved));
+      }
       const previous = work.active_run_id
         ? await c.one(tx, "SELECT * FROM crm_analysis_run WHERE run_id=$1", work.active_run_id)
         : null;
@@ -558,13 +590,14 @@ class CrmAnalysisService {
         !superseded && head.history_epoch === row.input.epoch && Number(head.history_revision) > row.input.revision;
       await c.exec(
         tx,
-        "UPDATE crm_analysis_work SET state=$3,generation=generation+$4,active_run_id=NULL,next_run_at=now(),last_error='',failures=0 WHERE scope_id=$1 AND fan_id=$2 AND generation=$5 AND active_run_id=$6",
+        "UPDATE crm_analysis_work SET state=$3,generation=generation+$4,active_run_id=NULL,next_run_at=now(),last_error='',failures=0,lane=CASE WHEN $7 THEN lane ELSE 0 END,allow_prefix=CASE WHEN $7 THEN allow_prefix ELSE true END WHERE scope_id=$1 AND fan_id=$2 AND generation=$5 AND active_run_id=$6",
         ctx.scopeId,
         row.fan_id,
         superseded || appended ? "READY" : "DONE",
         appended ? 1 : 0,
         work.generation,
-        row.run_id
+        row.run_id,
+        superseded
       );
       await this.publish(ctx, row.fan_id, tx);
       return receipt;
@@ -639,7 +672,8 @@ class CrmAnalysisService {
     const records = await c.rows(
       this.db,
       `SELECT p.fan_id FROM crm_profile p LEFT JOIN crm_analysis_work w USING(scope_id,fan_id)
-      WHERE p.scope_id=$1 AND p.fan_id>$2 AND p.history_revision>0 AND (p.accepted_input IS NULL OR p.accepted_input->>'epoch' IS DISTINCT FROM p.history_epoch OR (p.accepted_input->>'revision')::bigint<p.history_revision)
+      WHERE p.scope_id=$1 AND p.fan_id>$2 AND p.history_revision>0 AND (p.accepted_input IS NULL OR p.accepted_input->>'epoch' IS DISTINCT FROM p.history_epoch OR (p.accepted_input->>'revision')::bigint<p.history_revision
+        OR w.config->>'promptVersion' IN ('crm-paged-v1','crm-paged-v2','crm-paged-v3'))
       AND (w.fan_id IS NULL OR w.state='DONE') ORDER BY p.fan_id LIMIT $3`,
       ctx.scopeId,
       cursor,
@@ -878,4 +912,4 @@ class CrmAnalysisService {
     });
   }
 }
-module.exports = { CrmAnalysisService, config };
+module.exports = { CrmAnalysisService, config, upgradeConfig };

@@ -1524,8 +1524,8 @@ function normalizeCrmAnalysis(raw) {
     ...fetishTaxonomy.negations
   ])];
   const uncategorized = [...new Set(fetishTaxonomy.uncategorized)];
-  const budgetMinRaw = Number(sales.budget_min ?? sales.budgetMin);
-  const budgetMaxRaw = Number(sales.budget_max ?? sales.budgetMax);
+  const budgetMinRaw = sales.budget_min ?? sales.budgetMin;
+  const budgetMaxRaw = sales.budget_max ?? sales.budgetMax;
   const strategy = {
     recommendedTone: dynamic.recommendedTone || normalizeTone(strategyRaw.recommended_tone ?? strategyRaw.recommendedTone),
     salesTrigger: cleanCrmString(strategyRaw.sales_trigger ?? strategyRaw.salesTrigger, 600),
@@ -1542,35 +1542,35 @@ function normalizeCrmAnalysis(raw) {
     },
     strategy
   };
-  if (name) patch.inferredPersonalName = name;
-  if (preferredAddress) patch.preferredAddress = preferredAddress;
-  if (age) patch.fanAge = age;
-  if (country) patch.fanCountry = country;
-  if (city && city !== country) patch.fanCity = city;
-  if (location) patch.fanLocation = location;
-  if (language) patch.fanLanguage = language;
-  if (nativeLanguage) patch.nativeLanguage = nativeLanguage;
-  if (chatLanguage) patch.chatLanguage = chatLanguage;
-  if (timezone) patch.fanTimezone = timezone;
-  if (profession) patch.fanProfession = profession;
-  if (dynamic.recommendedTone) patch.preferredTone = dynamic.recommendedTone;
+  patch.inferredPersonalName = name;
+  patch.preferredAddress = preferredAddress;
+  patch.fanAge = age;
+  patch.fanCountry = country;
+  patch.fanCity = city && city !== country ? city : "";
+  patch.fanLocation = location;
+  patch.fanLanguage = language;
+  patch.nativeLanguage = nativeLanguage;
+  patch.chatLanguage = chatLanguage;
+  patch.fanTimezone = timezone;
+  patch.fanProfession = profession;
+  patch.preferredTone = dynamic.recommendedTone;
   const summary = cleanCrmString(strategy.summary || raw.summary, 5e3);
-  if (summary) patch.summary = summary;
-  if (notesAuto.length) patch.notesAuto = notesAuto;
-  if (fetishTaxonomy.tags.length) patch.fetishes = fetishTaxonomy.tags;
-  if (contentTags.length) patch.contentPreferences = contentTags;
-  if (triggerTags.length) patch.turnOnTriggers = triggerTags;
-  if (requestedTags.length) patch.requestedContent = requestedTags;
-  if (boundaries.length) patch.boundaries = boundaries;
-  if (negations.length) patch.negations = negations;
+  patch.summary = summary;
+  patch.notesAuto = notesAuto;
+  patch.fetishes = fetishTaxonomy.tags;
+  patch.contentPreferences = contentTags;
+  patch.turnOnTriggers = triggerTags;
+  patch.requestedContent = requestedTags;
+  patch.boundaries = boundaries;
+  patch.negations = negations;
   patch.uncategorized = uncategorized;
-  if (evidence.length) patch.evidence = evidence;
-  if (Number.isFinite(budgetMinRaw) && budgetMinRaw >= 0) patch.budgetMin = budgetMinRaw;
-  if (Number.isFinite(budgetMaxRaw) && budgetMaxRaw >= 0) patch.budgetMax = budgetMaxRaw;
+  patch.evidence = evidence;
+  patch.budgetMin = typeof budgetMinRaw === "number" && Number.isFinite(budgetMinRaw) && budgetMinRaw >= 0 ? budgetMinRaw : null;
+  patch.budgetMax = typeof budgetMaxRaw === "number" && Number.isFinite(budgetMaxRaw) && budgetMaxRaw >= 0 ? budgetMaxRaw : null;
   const priceResistance = cleanCrmString(sales.price_resistance ?? sales.priceResistance, 160);
-  if (priceResistance && !/^unknown$/i.test(priceResistance)) patch.priceResistance = priceResistance;
+  patch.priceResistance = priceResistance && !/^unknown$/i.test(priceResistance) ? priceResistance : "";
   const replies = normalizeReplies(raw.reply_suggestions ?? raw.replySuggestions);
-  if (replies.length) patch.replySuggestions = replies;
+  patch.replySuggestions = replies;
   return patch;
 }
 
@@ -1724,12 +1724,12 @@ function validateAnalysisConfig(config) {
 }
 function validateCrmHistoryResult(value, config) {
   validateAnalysisConfig(config);
-  if (config.promptVersion === "crm-paged-v3") dialogDbPayloadBytes(value, 4096, "ANALYSIS_RESULT_BUDGET_EXCEEDED");
+  if (["crm-paged-v3", "crm-paged-v4"].includes(config.promptVersion)) dialogDbPayloadBytes(value, 4096, "ANALYSIS_RESULT_BUDGET_EXCEEDED");
   validate(value, true);
 }
 function validateCrmFinalResult(value, config) {
   validateAnalysisConfig(config);
-  if (config.promptVersion === "crm-paged-v3") dialogDbPayloadBytes(value, 4096, "ANALYSIS_RESULT_BUDGET_EXCEEDED");
+  if (["crm-paged-v3", "crm-paged-v4"].includes(config.promptVersion)) dialogDbPayloadBytes(value, 4096, "ANALYSIS_RESULT_BUDGET_EXCEEDED");
   const raw = validate(value, false);
   const patch = normalizeCrmAnalysis(raw), sales = raw.sales;
   patch.budgetMin = sales.budget_min;
