@@ -366,7 +366,7 @@ async function claimTelegramExecutionRuntimes({ agencyId, member, deviceId, acco
   return { ok: true, leases, updateRequiredAccounts, serverNow: now.toISOString(), leaseMs: RUNTIME_LEASE_MS };
 }
 
-async function assertTelegramRuntimeLease({ agencyId, member, accountId, deviceId, claimToken, allowProvenanceDrain = false, now = new Date(), db }) {
+async function assertTelegramRuntimeLease({ agencyId, member, accountId, deviceId, claimToken, allowProvenanceDrain = false, accountLock = "shared", now = new Date(), db }) {
   const normalizedAccountId = clean(accountId);
   const normalizedDeviceId = clean(deviceId);
   const normalizedToken = clean(claimToken, 180);
@@ -404,7 +404,12 @@ async function assertTelegramRuntimeLease({ agencyId, member, accountId, deviceI
   if (!anchor) throw fail("TELEGRAM_EXECUTION_ACCOUNT_FORBIDDEN", "This member has no creator access through this Telegram account", 403);
   if (!provenanceHandoff) await assertExecutionAccessFence({ db, agencyId, creatorId: anchor.anchorCreatorId,
     userId: member?.userId, memberId: member?.id, accessEpoch: member?.accessEpoch, lock: true });
-  if (typeof db.$queryRawUnsafe === "function") await db.$queryRawUnsafe('SELECT "id" FROM "AgencyTelegramMtprotoAccount" WHERE "agencyId"=$1 AND "id"=$2 FOR SHARE', agencyId, normalizedAccountId);
+  if (typeof db.$queryRawUnsafe === "function") {
+    const sql = accountLock === "exclusive"
+      ? 'SELECT "id" FROM "AgencyTelegramMtprotoAccount" WHERE "agencyId"=$1 AND "id"=$2 FOR UPDATE'
+      : 'SELECT "id" FROM "AgencyTelegramMtprotoAccount" WHERE "agencyId"=$1 AND "id"=$2 FOR SHARE';
+    await db.$queryRawUnsafe(sql, agencyId, normalizedAccountId);
+  }
   account = await db.agencyTelegramMtprotoAccount.findFirst({ where: { agencyId, id: normalizedAccountId }, select: RUNTIME_AUTHORITY_SELECT });
   if (!account) throw fail("TELEGRAM_EXECUTION_LEASE_INVALID", "Telegram runtime disappeared before admission", 409);
   lifecycleState = telegramLifecycleState(account);
@@ -460,35 +465,36 @@ async function releaseTelegramExecutionRuntime({ agencyId, member, accountId, de
   const normalizedAccountId = clean(accountId);
   const normalizedDeviceId = clean(deviceId);
   const normalizedToken = clean(claimToken, 180);
-  const runtime = await assertTelegramRuntimeLease({ agencyId, member, accountId: normalizedAccountId, deviceId: normalizedDeviceId, claimToken: normalizedToken, allowProvenanceDrain: Number(handoffVersion) === 1, now, db });
-  const lifecycle = await db.agencyTelegramMtprotoAccount.findFirst({
-    where: { id: normalizedAccountId, agencyId },
-    select: { id: true, lifecycleState: true },
+  return runDbTransaction(db, async (tx) => {
+    // Keep the live member and exact generation fenced until the release commits.
+    // Take UPDATE directly: concurrent releases must not both hold SHARE and then
+    // deadlock while upgrading it for the same account mutation.
+    const runtime = await assertTelegramRuntimeLease({ agencyId, member, accountId: normalizedAccountId, deviceId: normalizedDeviceId, claimToken: normalizedToken, allowProvenanceDrain: Number(handoffVersion) === 1, accountLock: "exclusive", now, db: tx });
+    const retiring = isRetiringTelegramAccount(runtime.account);
+    const generation = Math.max(0, Number(runtime.account?.runtimeClaimGeneration) || 0);
+    const drainedRelease = drained === true;
+    const changed = await tx.agencyTelegramMtprotoAccount.updateMany({
+      where: { id: normalizedAccountId, agencyId, runtimeClaimedByDeviceId: normalizedDeviceId, runtimeClaimToken: normalizedToken, runtimeClaimGeneration: generation },
+      data: drainedRelease
+        ? {
+            runtimeClaimedByDeviceId: null,
+            runtimeClaimToken: null,
+            runtimeClaimUntil: null,
+            runtimeLeaseUserId: null,
+            runtimeLeaseMemberId: null,
+            runtimeLeaseAccessEpoch: null,
+            runtimeLeaseCreatorId: null,
+            runtimeDrainedGeneration: generation,
+            ...(retiring ? { retirementDrainCompletedAt: now } : {}),
+          }
+        : {
+            // Ordinary shutdown/scope release is NOT a durable outbox proof. Keep the signed
+            // owner identity and generation so only this Desktop can resume an undrained lease.
+            runtimeClaimUntil: null,
+          },
+    });
+    return { ok: true, released: Number(changed?.count || 0) === 1, retirementDrained: retiring && drainedRelease, drained: drainedRelease, anchorCreatorId: runtime.anchorCreatorId };
   });
-  const retiring = isRetiringTelegramAccount(lifecycle);
-  const generation = Math.max(0, Number(runtime.account?.runtimeClaimGeneration) || 0);
-  const drainedRelease = drained === true;
-  const changed = await db.agencyTelegramMtprotoAccount.updateMany({
-    where: { id: normalizedAccountId, agencyId, runtimeClaimedByDeviceId: normalizedDeviceId, runtimeClaimToken: normalizedToken, runtimeClaimGeneration: generation },
-    data: drainedRelease
-      ? {
-          runtimeClaimedByDeviceId: null,
-          runtimeClaimToken: null,
-          runtimeClaimUntil: null,
-          runtimeLeaseUserId: null,
-          runtimeLeaseMemberId: null,
-          runtimeLeaseAccessEpoch: null,
-          runtimeLeaseCreatorId: null,
-          runtimeDrainedGeneration: generation,
-          ...(retiring ? { retirementDrainCompletedAt: now } : {}),
-        }
-      : {
-          // Ordinary shutdown/scope release is NOT a durable outbox proof. Keep the signed
-          // owner identity and generation so only this Desktop can resume an undrained lease.
-          runtimeClaimUntil: null,
-        },
-  });
-  return { ok: true, released: Number(changed?.count || 0) === 1, retirementDrained: retiring && drainedRelease, drained: drainedRelease, anchorCreatorId: runtime.anchorCreatorId };
 }
 
 module.exports = {

@@ -727,48 +727,50 @@ async function ingestTelegramInboundEvent({ agencyId, member, accountId, deviceI
   } catch { creatorId = null; customOrderId = null; threadResolutionType = null; threadAnchorIntentId = null; resolutionAuthority = null; }
 
   const id = eventId({ agencyId, accountId: normalizedAccountId, senderTelegramUserId: sender, messageId: inboundMessageId });
-  let row = await client.telegramInboundEvent.findFirst({ where: { id } });
-  if (!row) {
-    const persistObservation = async (tx) => {
-      let agencyRetired = false;
-      let creatorRetired = false;
-      if (hasMedia === true) {
-        const agencyLifecycle = await lockAgencyPipelineLifecycle({ db: tx, agencyId, allowDeleted: true });
-        agencyRetired = agencyLifecycle?.deletedAt != null;
-      }
-      // A media-bearing provider observation that already resolves to a creator is durable
-      // Custom-pipeline work before CustomContentSubmission exists. Serialize its creation with
-      // creator retirement so the removal blocker cannot pass and then be followed by invisible
-      // work. If retirement won first, preserve the provider fact but route it directly to the
-      // manager exception lane instead of pretending the retired creator can accept new work.
-      if (creatorId && hasMedia === true) {
+  const existingHint = await client.telegramInboundEvent.findFirst({ where: { id }, select: { id: true } });
+  const mediaObservation = hasMedia === true;
+  const row = await runDbTransaction(client, async (tx) => {
+    // Correlation above is only a hint. Keep the current member and runtime fenced
+    // through durable acceptance, including duplicate acknowledgements. Lifecycle
+    // locks for media precede member/account locks; business routing is revalidated
+    // by the backend-owned projector before a provider fact can become Custom work.
+    let agencyRetired = false;
+    let creatorRetired = false;
+    if (!existingHint && mediaObservation) {
+      const agencyLifecycle = await lockAgencyPipelineLifecycle({ db: tx, agencyId, allowDeleted: true });
+      agencyRetired = agencyLifecycle?.deletedAt != null;
+      if (creatorId) {
         const lifecycle = await lockCreatorPipelineLifecycle({ db: tx, agencyId, creatorId, allowDeleted: true });
         creatorRetired = lifecycle?.deletedAt != null;
       }
-      const terminalIntakeReason = agencyRetired
-        ? "AGENCY_RETIRED_DURING_INTAKE"
-        : creatorRetired
-          ? "CREATOR_RETIRED_DURING_INTAKE"
-          : null;
-      try {
-        return await tx.telegramInboundEvent.create({ data: {
-          id, agencyId, accountId: normalizedAccountId, creatorId, customOrderId, senderTelegramUserId: sender, messageId: inboundMessageId,
-          replyToMessageId: replyId, groupedId: clean(groupedId, 180) || null, hasMedia: hasMedia === true, text: clean(text, 4000) || null,
-          sentAt: observedAt, observedAt: now,
-          projectionState: terminalIntakeReason ? "REVIEW_REQUIRED" : "PENDING",
-          projectionReason: terminalIntakeReason,
-          projectedAt: terminalIntakeReason ? now : null,
-          intakeAuthority: "PROVIDER_OBSERVATION", threadResolutionType, threadAnchorIntentId, resolutionAuthority,
-        } });
-      } catch (error) {
-        if (String(error?.code || "") !== "P2002") throw error;
-        return tx.telegramInboundEvent.findFirst({ where: { id } });
-      }
-    };
-    row = hasMedia === true
-      ? await runDbTransaction(client, persistObservation)
-      : await persistObservation(client);
-  }
+    }
+    await assertTelegramInboundRuntimeLease({ agencyId, member, accountId: normalizedAccountId, deviceId, claimToken, handoffVersion, accountLock: "exclusive", now, db: tx });
+
+    // One account lock serializes all inbound creators/replies for this generation.
+    // Find after acquiring it so concurrent retries never need to recover a P2002
+    // inside an already-aborted PostgreSQL transaction.
+    const existing = await tx.telegramInboundEvent.findFirst({ where: { id } });
+    if (existing) return existing;
+    // A prior durable row may outlive its creator. Duplicate receipts need current
+    // runtime authority, not permission to create new Custom work for that creator.
+    // If the hinted row disappeared, retry from a fresh lifecycle snapshot instead
+    // of recreating media without the NEW-work fences skipped above.
+    if (existingHint) return null;
+
+    // Media is durable Custom-pipeline work before a submission exists. If retirement
+    // won first, preserve its provider provenance in the manager exception lane.
+    const terminalIntakeReason = agencyRetired ? "AGENCY_RETIRED_DURING_INTAKE"
+      : creatorRetired ? "CREATOR_RETIRED_DURING_INTAKE" : null;
+    return tx.telegramInboundEvent.create({ data: {
+      id, agencyId, accountId: normalizedAccountId, creatorId, customOrderId, senderTelegramUserId: sender, messageId: inboundMessageId,
+      replyToMessageId: replyId, groupedId: clean(groupedId, 180) || null, hasMedia: mediaObservation, text: clean(text, 4000) || null,
+      sentAt: observedAt, observedAt: now,
+      projectionState: terminalIntakeReason ? "REVIEW_REQUIRED" : "PENDING",
+      projectionReason: terminalIntakeReason,
+      projectedAt: terminalIntakeReason ? now : null,
+      intakeAuthority: "PROVIDER_OBSERVATION", threadResolutionType, threadAnchorIntentId, resolutionAuthority,
+    } });
+  });
   if (!row) throw fail("TELEGRAM_INBOUND_PERSIST_FAILED", "Telegram inbound event could not be persisted", 500);
   const deduped = Boolean(row.createdAt && new Date(row.createdAt).getTime() < new Date(now).getTime());
 
