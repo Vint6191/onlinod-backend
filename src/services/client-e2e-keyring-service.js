@@ -68,6 +68,16 @@ function requireOwner(member) {
   if (!isOwner(member)) throw codedError("CRYPTO_OWNER_REQUIRED", "Workspace owner approval is required for encryption key management", 403);
 }
 
+function operationalCryptoMember(member) {
+  return Boolean(member && !member.deletedAt && !member.deactivatedAt && !member.user?.disabledAt);
+}
+
+function publicMemberUser(member) {
+  if (!member?.user) return null;
+  const { id, email, name } = member.user;
+  return { id, email, name };
+}
+
 async function readCurrentCryptoMember({
   db, agencyId, userId, code = "CRYPTO_MEMBER_INACTIVE",
   message = "Agency membership, User, or Agency is no longer operationally active",
@@ -282,7 +292,7 @@ async function findRootExposureDebt({ db, agencyId, root: rootInput = null }) {
   const [activeCreatorIds, identities, members] = await Promise.all([
     activeCryptoCreatorIds({ db, agencyId }),
     db.deviceCryptoIdentity.findMany({ where: { agencyId }, select: { deviceId: true, userId: true, status: true, revokedAt: true } }),
-    db.agencyMember.findMany({ where: { agencyId }, select: { userId: true, role: true, roleKey: true, deletedAt: true, deactivatedAt: true } }),
+    db.agencyMember.findMany({ where: { agencyId }, select: { userId: true, role: true, roleKey: true, deletedAt: true, deactivatedAt: true, user: { select: { disabledAt: true } } } }),
   ]);
   const creatorKeyStates = activeCreatorIds.length ? await db.creatorCryptoKeyState.findMany({
     where: { agencyId, creatorId: { in: activeCreatorIds } },
@@ -318,9 +328,7 @@ async function findRootExposureDebt({ db, agencyId, root: rootInput = null }) {
       identity
       && identity.status === "ACTIVE"
       && !identity.revokedAt
-      && agencyMember
-      && !agencyMember.deletedAt
-      && !agencyMember.deactivatedAt
+      && operationalCryptoMember(agencyMember)
       && isOwner(agencyMember)
     );
     if (stillTrustedOwner) continue;
@@ -344,7 +352,7 @@ async function findUntrustedCreatorExposureDebt({ db, agencyId }) {
     }),
     db.agencyMember.findMany({
       where: { agencyId },
-      select: { userId: true, role: true, roleKey: true, assignedCreators: true, deletedAt: true, deactivatedAt: true },
+      select: { userId: true, role: true, roleKey: true, assignedCreators: true, deletedAt: true, deactivatedAt: true, user: { select: { disabledAt: true } } },
     }),
   ]);
   if (!activeCreatorIds.length) return { deviceIds: [], creatorIds: [], exposures: [] };
@@ -385,9 +393,7 @@ async function findUntrustedCreatorExposureDebt({ db, agencyId }) {
       identity
       && identity.status === "ACTIVE"
       && !identity.revokedAt
-      && agencyMember
-      && !agencyMember.deletedAt
-      && !agencyMember.deactivatedAt
+      && operationalCryptoMember(agencyMember)
       && (isOwner(agencyMember) || canAccessCreator(agencyMember, creatorId))
     );
     if (stillTrustedForCreator) continue;
@@ -560,7 +566,7 @@ async function listCryptoDevicesSnapshot({ db, agencyId, member }) {
     }),
     db.agencyMember.findMany({
       where: { agencyId },
-      select: { userId: true, role: true, roleKey: true, assignedCreators: true, deletedAt: true, deactivatedAt: true, user: { select: { id: true, email: true, name: true } } },
+      select: { userId: true, role: true, roleKey: true, assignedCreators: true, deletedAt: true, deactivatedAt: true, user: { select: { id: true, email: true, name: true, disabledAt: true } } },
     }),
     db.creatorAccount.findMany({
       where: { agencyId, deletedAt: null },
@@ -575,9 +581,7 @@ async function listCryptoDevicesSnapshot({ db, agencyId, member }) {
     const agencyMember = memberByUserId.get(String(identity.userId || "")) || null;
     return identity.status !== "ACTIVE"
       || Boolean(identity.revokedAt)
-      || !agencyMember
-      || Boolean(agencyMember.deletedAt)
-      || Boolean(agencyMember.deactivatedAt)
+      || !operationalCryptoMember(agencyMember)
       || !isOwner(agencyMember);
   }).map((row) => row.deviceId);
   const [activeOwnerWraps, activeCreatorWraps, exposedOwnerHistory, revokedCreatorHistory] = await Promise.all([
@@ -650,7 +654,7 @@ async function listCryptoDevicesSnapshot({ db, agencyId, member }) {
     const identity = identityByDeviceId.get(row.deviceId);
     if (!identity || identity.status !== "ACTIVE" || identity.revokedAt) continue;
     const agencyMember = memberByUserId.get(String(identity.userId || "")) || null;
-    if (agencyMember && !agencyMember.deletedAt && !agencyMember.deactivatedAt && (isOwner(agencyMember) || canAccessCreator(agencyMember, row.creatorId))) continue;
+    if (operationalCryptoMember(agencyMember) && (isOwner(agencyMember) || canAccessCreator(agencyMember, row.creatorId))) continue;
     const set = accessRevocationByDevice.get(row.deviceId) || new Set();
     set.add(row.creatorId);
     accessRevocationByDevice.set(row.deviceId, set);
@@ -671,14 +675,12 @@ async function listCryptoDevicesSnapshot({ db, agencyId, member }) {
     const ownerRootSyncRequired = Boolean(
       root
       && identity.status === "ACTIVE"
-      && agencyMember
-      && !agencyMember.deletedAt
-      && !agencyMember.deactivatedAt
+      && operationalCryptoMember(agencyMember)
       && isOwner(agencyMember)
       && !currentOwnerDevices.has(identity.deviceId),
     );
     let accessGrantCreatorIds = [];
-    if (root && identity.status === "ACTIVE" && agencyMember && !agencyMember.deletedAt && !agencyMember.deactivatedAt && !isOwner(agencyMember)) {
+    if (root && identity.status === "ACTIVE" && operationalCryptoMember(agencyMember) && !isOwner(agencyMember)) {
       const authorizedCreatorIds = hasBroadCreatorAccess(agencyMember)
         ? activeCreatorIds
         : assignedCreatorIds(agencyMember).filter((creatorId) => activeCreatorSet.has(creatorId));
@@ -694,10 +696,10 @@ async function listCryptoDevicesSnapshot({ db, agencyId, member }) {
         platform: device.platform || null,
         appVersion: device.appVersion || null,
         lastSeenAt: device.lastSeenAt || null,
-        user: agencyMember?.user || null,
+        user: publicMemberUser(agencyMember),
       } : null,
       memberRole: agencyMember ? String(agencyMember.roleKey || agencyMember.role || "") : null,
-      memberActive: Boolean(agencyMember && !agencyMember.deletedAt && !agencyMember.deactivatedAt),
+      memberActive: operationalCryptoMember(agencyMember),
       hasActiveOwnerRoot: currentOwnerDevices.has(identity.deviceId),
       creatorWrapCount: creatorIds.length,
       creatorIds,
@@ -800,7 +802,7 @@ async function pendingDevicesSnapshot({ db, agencyId, member }) {
   const [members, telemetryRows] = await Promise.all([
     userIds.length ? db.agencyMember.findMany({
       where: { agencyId, userId: { in: userIds } },
-      select: { userId: true, deletedAt: true, deactivatedAt: true, user: { select: { id: true, email: true, name: true } } },
+      select: { userId: true, deletedAt: true, deactivatedAt: true, user: { select: { id: true, email: true, name: true, disabledAt: true } } },
     }) : Promise.resolve([]),
     deviceIds.length ? db.workerDevice.findMany({
       where: { id: { in: deviceIds } },
@@ -821,9 +823,9 @@ async function pendingDevicesSnapshot({ db, agencyId, member }) {
         platform: device.platform || null,
         appVersion: device.appVersion || null,
         lastSeenAt: device.lastSeenAt || null,
-        user: agencyMember?.user || null,
+        user: publicMemberUser(agencyMember),
       } : null,
-      memberActive: Boolean(agencyMember && !agencyMember.deletedAt && !agencyMember.deactivatedAt),
+      memberActive: operationalCryptoMember(agencyMember),
     };
   });
 }
@@ -1231,11 +1233,11 @@ async function initializeCreatorKeyState({ db, agencyId, creatorId, userId, memb
 async function activeNonOwnerDeviceIdentitiesForCreator({ db, agencyId, creatorId }) {
   const members = await db.agencyMember.findMany({
     where: { agencyId, deletedAt: null, deactivatedAt: null },
-    select: { userId: true, role: true, roleKey: true, assignedCreators: true },
+    select: { userId: true, role: true, roleKey: true, assignedCreators: true, user: { select: { disabledAt: true } } },
   });
   const eligibleUsers = new Set(
     members
-      .filter((member) => !isOwner(member) && canAccessCreator(member, creatorId))
+      .filter((member) => operationalCryptoMember(member) && !isOwner(member) && canAccessCreator(member, creatorId))
       .map((member) => String(member.userId)),
   );
   if (!eligibleUsers.size) return [];
@@ -1256,9 +1258,9 @@ async function activeNonOwnerDeviceIdentitiesForCreator({ db, agencyId, creatorI
 async function activeOwnerDeviceIdentities({ db, agencyId }) {
   const members = await db.agencyMember.findMany({
     where: { agencyId, deletedAt: null, deactivatedAt: null },
-    select: { userId: true, role: true, roleKey: true, assignedCreators: true },
+    select: { userId: true, role: true, roleKey: true, assignedCreators: true, user: { select: { disabledAt: true } } },
   });
-  const ownerUsers = new Set(members.filter((member) => isOwner(member)).map((member) => String(member.userId)));
+  const ownerUsers = new Set(members.filter((member) => operationalCryptoMember(member) && isOwner(member)).map((member) => String(member.userId)));
   if (!ownerUsers.size) return [];
   const identities = await db.deviceCryptoIdentity.findMany({
     where: { agencyId, status: "ACTIVE", revokedAt: null },
@@ -1746,22 +1748,12 @@ async function retireCurrentDeviceIdentity({ db, agencyId, userId, deviceId }) {
     }
     requireIdentityUser(identity, userId);
 
-    const [root, activeCreatorIds, creatorKeyStates, activeOwnerWraps, activeCreatorWraps] = await Promise.all([
-      tx.agencyCryptoRoot.findUnique({ where: { agencyId } }),
-      activeCryptoCreatorIds({ db: tx, agencyId }),
-      tx.creatorCryptoKeyState.findMany({ where: { agencyId }, select: { creatorId: true, activeVersion: true } }),
-      tx.agencyCryptoOwnerKeyWrap.findMany({ where: { agencyId, deviceId: id, revokedAt: null }, select: { rootVersion: true } }),
-      tx.creatorDeviceKeyWrap.findMany({ where: { agencyId, deviceId: id, revokedAt: null }, select: { creatorId: true, keyVersion: true } }),
-    ]);
-    const activeCreatorSet = new Set(activeCreatorIds);
-    const activeVersionByCreator = new Map(creatorKeyStates
-      .filter((row) => activeCreatorSet.has(String(row.creatorId || "")))
-      .map((row) => [String(row.creatorId), Number(row.activeVersion || 0)]));
-    const affectedCreatorIds = Array.from(new Set(activeCreatorWraps
-      .filter((row) => Number(row.keyVersion || 0) === Number(activeVersionByCreator.get(String(row.creatorId)) || -1))
-      .map((row) => String(row.creatorId || ""))
-      .filter(Boolean))).sort();
-    const targetHadOwnerRoot = Boolean(root && activeOwnerWraps.some((row) => Number(row.rootVersion || 0) === Number(root.version || 0)));
+    // Revoking a wrap cannot erase knowledge of its key. Use historical
+    // exposure just as owner-driven revocation does, so a lost response or an
+    // older root still protecting active creators cannot hide rotation debt.
+    const { affectedCreatorIds, targetHadOwnerRoot } = await buildDeviceRevocationPlan({
+      db: tx, agencyId, targetDeviceId: id,
+    });
     const idempotent = identity.status === "REVOKED";
     const now = await dbAuthorityNow({ db: tx, fallbackNow: new Date() });
 
