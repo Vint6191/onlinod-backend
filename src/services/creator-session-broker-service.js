@@ -8,6 +8,19 @@ const { lockDbAdvisoryXact } = require("./db-transaction-service");
 const { CREATOR_CONNECTION_STATES, creatorConnectionLockKey } = require("./creator-connection-authority");
 const { authorizeCreatorAccountWrite } = require("./database-write-contract-service");
 
+const CREATOR_SESSION_MAX_VERSION = 2_147_483_647;
+const CREATOR_SESSION_CAPTURE_CLOCK_SKEW_MS = 5 * 60 * 1000;
+
+function requireVersion(value, { minimum = 0, code, label }) {
+  if (!Number.isInteger(value) || value < minimum || value > CREATOR_SESSION_MAX_VERSION) {
+    const error = new Error(`${label} must be an integer between ${minimum} and ${CREATOR_SESSION_MAX_VERSION}`);
+    error.code = code;
+    error.status = 400;
+    throw error;
+  }
+  return value;
+}
+
 async function runSessionSerializable(db, work) {
   return runRootCommit(db, (context) => work(context.tx), {
     profile: "SECRET_WRITE", authority: { kind: "CREATOR_SESSION" },
@@ -79,7 +92,15 @@ async function requireLiveCreatorSessionWriteTarget({ db, agencyId, creatorId, p
   return creator;
 }
 
-function assertWriteBelongsToConnectionGeneration({ creator, capturedAt }) {
+function assertWriteBelongsToConnectionGeneration({ creator, capturedAt, connectionGeneration }) {
+  const currentGeneration = Number(creator?.connectionGeneration || 0);
+  if (connectionGeneration !== currentGeneration) {
+    const error = new Error("Verified creator session evidence belongs to another connection generation");
+    error.code = "CREATOR_SESSION_CONNECTION_GENERATION_STALE";
+    error.status = 409;
+    error.currentConnectionGeneration = currentGeneration;
+    throw error;
+  }
   const state = String(creator?.connectionState || "");
   const reconnecting = state === CREATOR_CONNECTION_STATES.RECONNECTING;
   const enrolling = state === CREATOR_CONNECTION_STATES.CONNECTING;
@@ -91,18 +112,21 @@ function assertWriteBelongsToConnectionGeneration({ creator, capturedAt }) {
     error.connectionState = state || null;
     throw error;
   }
-  if (connected) return Number(creator.connectionGeneration || 0);
+  if (connected) return capturedAt;
 
   const startedAt = creator.connectionStartedAt ? new Date(creator.connectionStartedAt) : null;
   const captured = capturedAt instanceof Date ? capturedAt : new Date(capturedAt);
-  if (!startedAt || Number.isNaN(startedAt.getTime()) || Number.isNaN(captured.getTime()) || captured.getTime() < startedAt.getTime()) {
+  if (!startedAt || Number.isNaN(startedAt.getTime()) || Number.isNaN(captured.getTime()) || captured.getTime() < startedAt.getTime() - CREATOR_SESSION_CAPTURE_CLOCK_SKEW_MS) {
     const error = new Error("Verified creator session evidence predates the current connection generation");
     error.code = "CREATOR_SESSION_CONNECTION_GENERATION_STALE";
     error.status = 409;
-    error.connectionGeneration = Number(creator.connectionGeneration || 0);
+    error.currentConnectionGeneration = currentGeneration;
     throw error;
   }
-  return Number(creator.connectionGeneration || 0);
+  // The explicit generation was captured before the verified browser read.
+  // Tolerate bounded device clock skew while keeping the canonical watermark
+  // at or after the server's connection boundary. Never relabel a generation.
+  return captured.getTime() < startedAt.getTime() ? startedAt : captured;
 }
 
 async function requireLiveCreatorSessionReader({ db, agencyId, creatorId, userId = null, member = null }) {
@@ -141,21 +165,31 @@ function normalizeOpaquePayload(input) {
     const error = new Error("Unsupported creator session encryption mode");
     error.code = "CREATOR_SESSION_E2E_MODE_INVALID"; error.status = 400; throw error;
   }
-  const keyVersion = Math.floor(Number(source.keyVersion));
-  if (!Number.isInteger(keyVersion) || keyVersion < 1) { const error = new Error("keyVersion must be positive"); error.code = "CREATOR_SESSION_E2E_KEY_VERSION_INVALID"; error.status = 400; throw error; }
+  const keyVersion = requireVersion(source.keyVersion, { minimum: 1, code: "CREATOR_SESSION_E2E_KEY_VERSION_INVALID", label: "keyVersion" });
   if (String(source.algorithm || "") !== "aes-256-gcm-client-e2e-v1") { const error = new Error("Unsupported creator session E2E algorithm"); error.code = "CREATOR_SESSION_E2E_ALGORITHM_INVALID"; error.status = 400; throw error; }
-  function b64(value, bytes, code) {
-    const raw = Buffer.from(String(value || ""), "base64");
-    if (raw.length !== bytes) { const error = new Error("Invalid creator session E2E envelope"); error.code = code; error.status = 400; throw error; }
-    return raw.toString("base64");
+  function b64(value, minBytes, maxBytes, code) {
+    const encoded = typeof value === "string" ? value.trim() : "";
+    const invalid = () => {
+      const error = new Error("Invalid creator session E2E envelope");
+      error.code = code;
+      error.status = 400;
+      throw error;
+    };
+    if (!encoded || encoded.length > Math.ceil(maxBytes / 3) * 4 || !/^[A-Za-z0-9+/]+={0,2}$/.test(encoded)) invalid();
+    const raw = Buffer.from(encoded, "base64");
+    const canonical = raw.toString("base64");
+    // Node's base64 decoder ignores junk and repairs invalid padding. Accept
+    // valid padded/unpadded forms, but reject any byte-changing repair.
+    if (raw.length < minBytes || raw.length > maxBytes
+      || encoded.replace(/=+$/, "") !== canonical.replace(/=+$/, "")
+      || (encoded.includes("=") && encoded !== canonical)) invalid();
+    return canonical;
   }
-  const ciphertextRaw = Buffer.from(String(source.ciphertext || ""), "base64");
-  if (!ciphertextRaw.length || ciphertextRaw.length > 512 * 1024) { const error = new Error("Invalid creator session E2E ciphertext"); error.code = "CREATOR_SESSION_E2E_CIPHERTEXT_INVALID"; error.status = 400; throw error; }
   return {
     encryptionMode: "CLIENT_E2E_V1", keyVersion, payloadVersion: 1,
-    ciphertext: ciphertextRaw.toString("base64"),
-    iv: b64(source.iv, 12, "CREATOR_SESSION_E2E_IV_INVALID"),
-    tag: b64(source.tag, 16, "CREATOR_SESSION_E2E_TAG_INVALID"),
+    ciphertext: b64(source.ciphertext, 1, 512 * 1024, "CREATOR_SESSION_E2E_CIPHERTEXT_INVALID"),
+    iv: b64(source.iv, 12, 12, "CREATOR_SESSION_E2E_IV_INVALID"),
+    tag: b64(source.tag, 16, 16, "CREATOR_SESSION_E2E_TAG_INVALID"),
     algorithm: "aes-256-gcm-client-e2e-v1",
   };
 }
@@ -248,8 +282,6 @@ async function getCreatorSession({ db, agencyId, creatorId, includePayload = tru
   });
 }
 
-const CREATOR_SESSION_CAPTURE_CLOCK_SKEW_MS = 5 * 60 * 1000;
-
 function sessionConflict(current) {
   const error = new Error("Creator session revision is stale");
   error.code = "CREATOR_SESSION_REVISION_CONFLICT";
@@ -291,9 +323,15 @@ function canonicalCapturedAtForWrite(current, captured) {
   return captured.getTime() >= currentCaptured.getTime() ? captured : currentCaptured;
 }
 
-function sameWriteRequest(current, { requestId, deviceId, coherenceHash, platformUserId }) {
+function sameWriteRequest(current, { requestId, deviceId, coherenceHash, credentialHash, platformUserId, portableReady, connectionGeneration, stored }) {
   if (!current || current.sourceRequestId !== requestId || current.capturedByDeviceId !== deviceId) return false;
-  if (current.coherenceHash !== coherenceHash || current.platformUserId !== platformUserId) {
+  if (current.status !== "ACTIVE"
+    || current.coherenceHash !== coherenceHash || current.credentialHash !== credentialHash
+    || current.platformUserId !== platformUserId || current.portableReady !== portableReady
+    || Number(current.connectionGeneration || 0) !== connectionGeneration
+    || current.encryptionMode !== stored.encryptionMode || Number(current.keyVersion) !== stored.keyVersion
+    || Number(current.payloadVersion) !== stored.payloadVersion || current.algorithm !== stored.algorithm
+    || current.encryptedPayload !== stored.ciphertext || current.iv !== stored.iv || current.tag !== stored.tag) {
     const error = new Error("requestId was already used for different creator session data");
     error.code = "CREATOR_SESSION_REQUEST_ID_REUSED";
     error.status = 409;
@@ -310,10 +348,11 @@ function sameRevokeRequest(current, { requestId, deviceId }) {
 }
 
 async function writeCreatorSession({
-  db, agencyId, creatorId, actorUserId, actorMember, deviceId, baseRevision, requestId, capturedAt, platformUserId,
+  db, agencyId, creatorId, actorUserId, actorMember, deviceId, baseRevision, requestId, capturedAt, connectionGeneration, platformUserId,
   opaquePayload, credentialHash: suppliedCredentialHash, coherenceHash: suppliedCoherenceHash, portableReady: suppliedPortableReady = false,
 }) {
-  const revision = Math.max(0, Math.floor(Number(baseRevision) || 0));
+  const revision = requireVersion(baseRevision, { code: "CREATOR_SESSION_BASE_REVISION_INVALID", label: "baseRevision" });
+  const generation = requireVersion(connectionGeneration, { code: "CREATOR_SESSION_CONNECTION_GENERATION_INVALID", label: "connectionGeneration" });
   const normalizedRequestId = nullableText(requestId, 180);
   if (!normalizedRequestId) { const error = new Error("requestId is required"); error.code = "CREATOR_SESSION_REQUEST_ID_REQUIRED"; error.status = 400; throw error; }
   const identity = nullableText(platformUserId, 160);
@@ -329,57 +368,64 @@ async function writeCreatorSession({
   const coherenceHash = normalizeHash(suppliedCoherenceHash, "CREATOR_SESSION_COHERENCE_HASH_INVALID");
   const portableReady = suppliedPortableReady === true;
   await assertDeviceCanUseCreatorKey({ db, agencyId, creatorId, keyVersion: stored.keyVersion, deviceId, member: actorMember });
-  const captured = capturedAt ? new Date(capturedAt) : new Date();
+  const captured = capturedAt instanceof Date ? new Date(capturedAt.getTime())
+    : typeof capturedAt === "string" && capturedAt.trim() ? new Date(capturedAt) : new Date(NaN);
   if (Number.isNaN(captured.getTime())) { const error = new Error("capturedAt is invalid"); error.code = "CREATOR_SESSION_CAPTURED_AT_INVALID"; error.status = 400; throw error; }
   assertCapturedAtNotFromFuture(captured);
+  const writeIdentity = {
+    requestId: normalizedRequestId, deviceId, coherenceHash, credentialHash, platformUserId: identity,
+    portableReady, connectionGeneration: generation, stored,
+  };
 
   return runSessionSerializable(db, async (tx) => {
     await lockDbAdvisoryXact({ db: tx, key: creatorConnectionLockKey(agencyId, creatorId) });
     const creator = await requireLiveCreatorSessionWriteTarget({ db: tx, agencyId, creatorId, platformUserId: identity });
-    const connectionGeneration = assertWriteBelongsToConnectionGeneration({ creator, capturedAt: captured });
+    const connectionCapturedAt = assertWriteBelongsToConnectionGeneration({ creator, capturedAt: captured, connectionGeneration: generation });
     await assertDeviceCanUseCreatorKey({ db: tx, agencyId, creatorId, keyVersion: stored.keyVersion, deviceId, member: actorMember });
     const current = await tx.creatorSessionState.findUnique({ where: { creatorId } });
-    if (sameWriteRequest(current, { requestId: normalizedRequestId, deviceId, coherenceHash, platformUserId: identity })) return { state: publicState(current, { includePayload: false }), idempotent: true, unchanged: true };
+    if (current && current.agencyId !== agencyId) throw sessionConflict(current);
+    if (sameWriteRequest(current, writeIdentity)) return { state: publicState(current, { includePayload: false }), idempotent: true, unchanged: true };
     if (!current) {
       if (revision !== 0) throw sessionConflict(null);
       try {
         const created = await tx.creatorSessionState.create({ data: {
-          agencyId, creatorId, revision: 1, status: "ACTIVE", connectionGeneration, payloadVersion: stored.payloadVersion, portableReady, encryptionMode: "CLIENT_E2E_V1", keyVersion: stored.keyVersion,
-          encryptedPayload: stored.ciphertext, iv: stored.iv, tag: stored.tag, algorithm: stored.algorithm, platformUserId: identity, credentialHash, coherenceHash, capturedAt: captured,
+          agencyId, creatorId, revision: 1, status: "ACTIVE", connectionGeneration: generation, payloadVersion: stored.payloadVersion, portableReady, encryptionMode: "CLIENT_E2E_V1", keyVersion: stored.keyVersion,
+          encryptedPayload: stored.ciphertext, iv: stored.iv, tag: stored.tag, algorithm: stored.algorithm, platformUserId: identity, credentialHash, coherenceHash, capturedAt: connectionCapturedAt,
           capturedByUserId: actorUserId, capturedByDeviceId: deviceId, sourceRequestId: normalizedRequestId, revokedAt: null, revokeReason: null,
         } });
         return { state: publicState(created, { includePayload: false }), idempotent: false, unchanged: false };
       } catch (error) {
         if (error?.code !== "P2002") throw error;
         const raced = await tx.creatorSessionState.findUnique({ where: { creatorId } });
-        if (sameWriteRequest(raced, { requestId: normalizedRequestId, deviceId, coherenceHash, platformUserId: identity })) return { state: publicState(raced, { includePayload: false }), idempotent: true, unchanged: true };
+        if (raced?.agencyId === agencyId && sameWriteRequest(raced, writeIdentity)) return { state: publicState(raced, { includePayload: false }), idempotent: true, unchanged: true };
         throw sessionConflict(raced);
       }
     }
     if (current.agencyId !== agencyId || Number(current.revision) !== revision) throw sessionConflict(current);
     if (current.status === "REVOKED") { const error = new Error("Revoked creator session requires an explicit re-initialize flow"); error.code = "CREATOR_SESSION_REVOKED"; error.status = 409; error.current = publicState(current, { includePayload: false }); throw error; }
-    if (current.status === "REINITIALIZING" && Number(current.connectionGeneration || 0) !== connectionGeneration) {
-      const error = new Error("Creator session re-initialization belongs to another connection generation");
-      error.code = "CREATOR_SESSION_CONNECTION_GENERATION_STALE";
-      error.status = 409;
-      error.current = publicState(current, { includePayload: false });
-      throw error;
-    }
     if (String(current.encryptionMode || "") !== "CLIENT_E2E_V1") {
       const error = new Error("Legacy creator session envelopes cannot be updated after the V20.22 cutover");
       error.code = "CREATOR_SESSION_LEGACY_ENVELOPE_UNSUPPORTED"; error.status = 409; throw error;
     }
-    const canonicalCapturedAt = canonicalCapturedAtForWrite(current, captured);
+    if (Number(current.connectionGeneration || 0) !== generation) {
+      const error = new Error("Canonical creator session belongs to another connection generation");
+      error.code = "CREATOR_SESSION_CONNECTION_GENERATION_STALE";
+      error.status = 409;
+      error.currentConnectionGeneration = generation;
+      error.current = publicState(current, { includePayload: false });
+      throw error;
+    }
+    const canonicalCapturedAt = canonicalCapturedAtForWrite(current, connectionCapturedAt);
     const sameRepresentation = Number(current.keyVersion) === Number(stored.keyVersion);
-    if (current.status === "ACTIVE" && current.coherenceHash === coherenceHash && current.platformUserId === identity && current.portableReady === portableReady && sameRepresentation) return { state: publicState(current, { includePayload: false }), idempotent: false, unchanged: true };
+    if (current.status === "ACTIVE" && current.coherenceHash === coherenceHash && current.credentialHash === credentialHash && current.platformUserId === identity && current.portableReady === portableReady && sameRepresentation) return { state: publicState(current, { includePayload: false }), idempotent: false, unchanged: true };
     const updated = await tx.creatorSessionState.updateMany({ where: { creatorId, agencyId, revision, encryptionMode: "CLIENT_E2E_V1" }, data: {
-      revision: { increment: 1 }, status: "ACTIVE", connectionGeneration, payloadVersion: stored.payloadVersion, portableReady, encryptionMode: "CLIENT_E2E_V1", keyVersion: stored.keyVersion,
+      revision: { increment: 1 }, status: "ACTIVE", connectionGeneration: generation, payloadVersion: stored.payloadVersion, portableReady, encryptionMode: "CLIENT_E2E_V1", keyVersion: stored.keyVersion,
       encryptedPayload: stored.ciphertext, iv: stored.iv, tag: stored.tag, algorithm: stored.algorithm, platformUserId: identity, credentialHash, coherenceHash, capturedAt: canonicalCapturedAt,
       capturedByUserId: actorUserId, capturedByDeviceId: deviceId, sourceRequestId: normalizedRequestId, revokedAt: null, revokeReason: null,
     } });
     if (updated.count !== 1) {
       const raced = await tx.creatorSessionState.findUnique({ where: { creatorId } });
-      if (sameWriteRequest(raced, { requestId: normalizedRequestId, deviceId, coherenceHash, platformUserId: identity })) return { state: publicState(raced, { includePayload: false }), idempotent: true, unchanged: true };
+      if (raced?.agencyId === agencyId && sameWriteRequest(raced, writeIdentity)) return { state: publicState(raced, { includePayload: false }), idempotent: true, unchanged: true };
       throw sessionConflict(raced);
     }
     const next = await tx.creatorSessionState.findUnique({ where: { creatorId } });
@@ -449,7 +495,7 @@ async function reinitializeCreatorSessionInTransaction({
 }
 
 async function revokeCreatorSessionInTransaction({ tx, agencyId, creatorId, actorUserId, deviceId, baseRevision, requestId, reason }) {
-  const revision = Math.max(0, Math.floor(Number(baseRevision) || 0));
+  const revision = requireVersion(baseRevision, { code: "CREATOR_SESSION_BASE_REVISION_INVALID", label: "baseRevision" });
   const normalizedRequestId = nullableText(requestId, 180);
   if (!normalizedRequestId) {
     const error = new Error("requestId is required");
@@ -544,6 +590,7 @@ async function revokeCreatorSession({ db, agencyId, creatorId, actorUserId, devi
 }
 
 module.exports = {
+  CREATOR_SESSION_MAX_VERSION,
   isCreatorSessionTargetActiveStatus,
   assertCreatorSessionTargetActive,
   normalizeOpaquePayload,

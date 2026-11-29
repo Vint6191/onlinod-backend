@@ -10,6 +10,7 @@ const { requireCreatorAccess } = require("../middleware/automation-permissions")
 const { audit } = require("../services/audit-service");
 const { publishCreatorSessionRevision, waitForCreatorSessionRevisionEvents } = require("../services/creator-session-revision-events");
 const {
+  CREATOR_SESSION_MAX_VERSION,
   assertCreatorSessionTargetActive,
   getCreatorSession,
   writeCreatorSession,
@@ -26,15 +27,16 @@ const eventWaitSchema = z.coerce.number().int().min(250).max(25_000).default(20_
 
 const writeCommon = {
   deviceId: deviceIdSchema,
-  baseRevision: z.number().int().min(0),
+  baseRevision: z.number().int().min(0).max(CREATOR_SESSION_MAX_VERSION),
   requestId: requestIdSchema,
-  capturedAt: z.string().datetime().optional(),
+  capturedAt: z.string().datetime(),
+  connectionGeneration: z.number().int().min(0).max(CREATOR_SESSION_MAX_VERSION),
   platformUserId: z.string().trim().min(1).max(160),
 };
 
 const opaquePayloadSchema = z.object({
   encryptionMode: z.literal("CLIENT_E2E_V1"),
-  keyVersion: z.number().int().positive(),
+  keyVersion: z.number().int().positive().max(CREATOR_SESSION_MAX_VERSION),
   ciphertext: z.string().trim().min(1).max(700_000),
   iv: z.string().trim().min(1).max(128),
   tag: z.string().trim().min(1).max(128),
@@ -51,7 +53,7 @@ const writeSchema = z.object({
 
 const revokeSchema = z.object({
   deviceId: deviceIdSchema,
-  baseRevision: z.number().int().min(0),
+  baseRevision: z.number().int().min(0).max(CREATOR_SESSION_MAX_VERSION),
   requestId: requestIdSchema,
   reason: z.string().trim().max(500).optional().nullable(),
 }).strict();
@@ -124,6 +126,7 @@ function sendError(res, error, fallbackCode) {
     code: error?.code || fallbackCode,
     error: error?.message || "Creator session request failed",
     ...(error?.current ? { current: error.current } : {}),
+    ...(Number.isInteger(error?.currentConnectionGeneration) ? { currentConnectionGeneration: error.currentConnectionGeneration } : {}),
   });
 }
 
@@ -194,6 +197,7 @@ router.post("/:creatorId", async (req, res) => {
       baseRevision: input.baseRevision,
       requestId: input.requestId,
       capturedAt: input.capturedAt,
+      connectionGeneration: input.connectionGeneration,
       platformUserId: input.platformUserId,
       opaquePayload: input.opaquePayload,
       credentialHash: input.credentialHash,
