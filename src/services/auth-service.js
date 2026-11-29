@@ -165,7 +165,7 @@ async function createRefreshSession({
 }
 
 async function issueLoginTokens({
-  user, membership, req, rememberDevice = false, deviceId = null, client = null, authorizationScopeIncarnation = null, verifyDevicePrincipal = false,
+  user, membership, req, rememberDevice = false, deviceId = null, client = null, authorizationScopeIncarnation = null, verifyDevicePrincipal = false, prepareResponse = null,
 }) {
   // Rolling activation mirrors refresh adoption. A lineage-aware Desktop brings
   // the durable incarnation it already owns; a legacy client that cannot persist
@@ -190,10 +190,9 @@ async function issueLoginTokens({
       expectedPasswordHash: user.passwordHash || null,
     });
 
-    if (verifyDevicePrincipal) {
-      const context = await require("./principal-device-context-service").principalDeviceContext({ db: tx, userId: user.id, agencyId: membership.agencyId, deviceId });
-      if (!deviceId || (!context.owned && !context.unclaimed)) throw Object.assign(new Error("The logical device belongs to another account; resolve your account again"), {
-        code: "AUTH_DEVICE_PRINCIPAL_MISMATCH", status: 409,
+    if (deviceId || verifyDevicePrincipal) {
+      await require("./principal-device-context-service").assertPrincipalDeviceContext({
+        db: tx, userId: user.id, agencyId: membership.agencyId, deviceId,
       });
     }
 
@@ -244,24 +243,28 @@ async function issueLoginTokens({
         data: { revokedAt: publicationNow },
       });
     }
-    return { ...created, user: updatedUser };
-  });
-
-  const accessToken = signAccessToken({
-    userId: user.id,
-    agencyId: membership.agencyId,
-    role: membership.role,
-    deviceId: deviceId || null,
-    authorizationSessionId,
+    const accessToken = signAccessToken({
+      userId: user.id,
+      agencyId: membership.agencyId,
+      role: membership.role,
+      deviceId: deviceId || null,
+      authorizationSessionId,
+    });
+    // Prepare asynchronous response dependencies before committing retirement
+    // of the old credentials. A response-read failure must leave login retryable.
+    const responseContext = prepareResponse
+      ? await prepareResponse({ db: tx, user: updatedUser, membership, deviceId }) : null;
+    return { ...created, user: updatedUser, accessToken, responseContext };
   });
 
   return {
-    accessToken,
+    accessToken: committed.accessToken,
     refreshToken: committed.refreshToken,
-    accessTokenExpiresAt: accessTokenExpiry(accessToken),
+    accessTokenExpiresAt: accessTokenExpiry(committed.accessToken),
     refreshTokenExpiresAt: committed.expiresAt,
     authorizationSessionId,
     user: committed.user,
+    responseContext: committed.responseContext,
   };
 }
 
@@ -310,7 +313,7 @@ async function revokeRefreshReuseScope(session) {
   } });
 }
 
-async function refreshAccessToken({ refreshToken, req, deviceId = null, client = null, authorizationScopeIncarnation = null }) {
+async function refreshAccessToken({ refreshToken, req, deviceId = null, client = null, authorizationScopeIncarnation = null, prepareResponse = null }) {
   const tokenHash = sha256(refreshToken);
 
   const session = await prisma.refreshSession.findUnique({
@@ -364,6 +367,8 @@ async function refreshAccessToken({ refreshToken, req, deviceId = null, client =
   const nextRefreshToken = randomToken(48);
   let authorizationSessionId = existingLineage;
   let nextRefreshExpiresAt = null;
+  let accessToken;
+  let responseContext = null;
 
   try {
     const rotated = await runDbTransaction(prisma, async (tx) => {
@@ -390,6 +395,11 @@ async function refreshAccessToken({ refreshToken, req, deviceId = null, client =
         agencyId: session.agencyId,
       });
       if (sourceSession.impersonatedByAdminId) throw Object.assign(new Error("Customer impersonation is retired"), {code:"LEGACY_IMPERSONATION_RETIRED",status:410});
+      if (effectiveDeviceId) {
+        await require("./principal-device-context-service").assertPrincipalDeviceContext({
+          db: tx, userId: session.userId, agencyId: session.agencyId, deviceId: effectiveDeviceId,
+        });
+      }
       const sourceLineage = String(sourceSession.authorizationSessionId || "").trim() || null;
       if (sourceLineage && requestedIncarnation && requestedIncarnation !== sourceLineage) {
         const error = new Error("Refresh session belongs to a different authorization generation");
@@ -481,17 +491,31 @@ async function refreshAccessToken({ refreshToken, req, deviceId = null, client =
           data: { revokedAt: rotationNow },
         });
       }
-      return { replacement, authorizationSessionId, nextExpiresAt };
+      const accessToken = signAccessToken({
+        userId: session.userId,
+        agencyId: session.agencyId,
+        role: membership.role,
+        deviceId: effectiveDeviceId,
+        authorizationSessionId,
+      });
+      const responseContext = prepareResponse
+        ? await prepareResponse({ db: tx, user: session.user, membership, deviceId: effectiveDeviceId }) : null;
+      return { replacement, authorizationSessionId, nextExpiresAt, accessToken, responseContext };
     });
     if (!rotated) throw Object.assign(new Error("REFRESH_REUSED"), { code: "REFRESH_REUSED" });
     authorizationSessionId = rotated.authorizationSessionId;
     nextRefreshExpiresAt = rotated.nextExpiresAt;
+    accessToken = rotated.accessToken;
+    responseContext = rotated.responseContext;
   } catch (error) {
     if (error?.code === "AUTHORIZATION_SESSION_COLLISION") {
       return { ok: false, code: "AUTHORIZATION_SESSION_COLLISION", error: "Authorization generation was already used by another session" };
     }
     if (error?.code === "AUTHORIZATION_SESSION_MISMATCH") {
       return { ok: false, code: "AUTHORIZATION_SESSION_MISMATCH", error: error?.message || "Refresh session belongs to a different authorization generation" };
+    }
+    if (error?.code === "AUTH_DEVICE_PRINCIPAL_MISMATCH") {
+      return { ok: false, code: error.code, error: error.message };
     }
     if (error?.code === "REFRESH_INVALID") {
       return { ok: false, code: "REFRESH_INVALID", error: error?.message || "Refresh token is invalid or expired" };
@@ -506,14 +530,6 @@ async function refreshAccessToken({ refreshToken, req, deviceId = null, client =
     throw error;
   }
 
-  const accessToken = signAccessToken({
-    userId: session.userId,
-    agencyId: session.agencyId,
-    role: membership.role,
-    deviceId: effectiveDeviceId,
-    authorizationSessionId,
-  });
-
   return {
     ok: true,
     accessToken,
@@ -523,6 +539,7 @@ async function refreshAccessToken({ refreshToken, req, deviceId = null, client =
     authorizationSessionId,
     user: session.user,
     membership,
+    responseContext,
   };
 }
 

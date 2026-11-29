@@ -6,6 +6,7 @@ const { allowedCreatorScope } = require("../middleware/automation-permissions");
 const { dbAuthorityNow } = require("../services/db-time-authority-service");
 const { assertCurrentAuthorizationSession } = require("../services/authorization-session-authority-service");
 const { withHeartbeatMemberGeneration } = require("../services/device-heartbeat-generation-service");
+const { assertPrincipalDeviceContext } = require("../services/principal-device-context-service");
 const { realtimeFrameSampleAt } = require("../services/team-observation-service");
 
 
@@ -68,10 +69,12 @@ router.post("/heartbeat", async (req, res) => {
     const capabilityCommit = await withHeartbeatMemberGeneration({
       agencyId,
       userId: req.auth.userId,
+      authorization: req.auth,
       memberId: agencyId === req.auth.agencyId ? (req.auth.membership?.id || null) : null,
       work: async ({ tx, member, accessEpoch }) => {
+        await assertPrincipalDeviceContext({ db: tx, userId: req.auth.userId, agencyId, deviceId: boundDeviceId });
         const device = await tx.workerDevice.upsert({
-          where: { id: boundDeviceId },
+          where: { id: boundDeviceId, userId: req.auth.userId },
           create: {
             id: boundDeviceId,
             agencyId,
@@ -83,7 +86,6 @@ router.post("/heartbeat", async (req, res) => {
           },
           update: {
             agencyId,
-            userId: req.auth.userId,
             deviceName: input.deviceName || undefined,
             platform: input.platform || undefined,
             appVersion: input.appVersion || undefined,
@@ -121,6 +123,7 @@ router.post("/heartbeat", async (req, res) => {
       observation = await withHeartbeatMemberGeneration({
         agencyId,
         userId: req.auth.userId,
+        authorization: req.auth,
         memberId: agencyId === req.auth.agencyId ? (req.auth.membership?.id || null) : null,
         expectedAccessEpoch: currentAccessEpoch,
         work: async ({ tx, member, accessEpoch }) => {
@@ -156,9 +159,10 @@ router.post("/heartbeat", async (req, res) => {
       .map((value) => String(value || "").trim())
       .filter(Boolean)))
       .slice(0, 10000);
-    const manifestRows = await withHeartbeatMemberGeneration({
+    const { manifestRows, commands } = await withHeartbeatMemberGeneration({
       agencyId,
       userId: req.auth.userId,
+      authorization: req.auth,
       memberId: agencyId === req.auth.agencyId ? (req.auth.membership?.id || null) : null,
       work: async ({ tx, member }) => {
         const manifestScope = await allowedCreatorScope({ agencyId, member, db: tx });
@@ -166,7 +170,7 @@ router.post("/heartbeat", async (req, res) => {
         const scopedCreatorIds = manifestAllowedCreatorIds
           ? requestedCreatorIds.filter((id) => manifestAllowedCreatorIds.has(id))
           : requestedCreatorIds;
-        return scopedCreatorIds.length ? tx.creatorAccount.findMany({
+        const manifestRows = scopedCreatorIds.length ? await tx.creatorAccount.findMany({
           where: {
             agencyId,
             deletedAt: null,
@@ -196,6 +200,18 @@ router.post("/heartbeat", async (req, res) => {
           },
           take: 10000,
         }) : [];
+        const commands = await tx.deviceCommand.findMany({
+          where: { deviceId: boundDeviceId, agencyId, deliveredAt: null },
+          orderBy: { createdAt: "asc" },
+          take: 50,
+        });
+        if (commands.length) {
+          await tx.deviceCommand.updateMany({
+            where: { id: { in: commands.map((item) => item.id) }, deviceId: boundDeviceId, agencyId, deliveredAt: null },
+            data: { deliveredAt: new Date() },
+          });
+        }
+        return { manifestRows, commands };
       },
     });
     const creatorSessions = manifestRows.map((creator) => ({
@@ -215,24 +231,9 @@ router.post("/heartbeat", async (req, res) => {
       updatedAt: creator.networkProfile?.updatedAt || null,
     }));
 
-    const commands = await prisma.deviceCommand.findMany({
-      where: {
-        deviceId: boundDeviceId,
-        agencyId,
-        deliveredAt: null,
-      },
-      orderBy: { createdAt: "asc" },
-      take: 50,
-    });
-
+    // Command acknowledgement is committed under the same login fence above.
+    // No asynchronous work may follow this final response authorization check.
     await assertCurrentAuthorizationSession({ db: prisma, ...req.auth });
-
-    if (commands.length) {
-      await prisma.deviceCommand.updateMany({
-        where: { id: { in: commands.map((item) => item.id) } },
-        data: { deliveredAt: new Date() },
-      });
-    }
 
     // Revocation is durable RefreshSession state, checked above. A queued device
     // hint can outlive the login it revoked (including while Desktop is offline).

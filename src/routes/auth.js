@@ -26,7 +26,7 @@ const { audit } = require("../services/audit-service");
 const { publishDesktopControlEvent } = require("../services/desktop-control-events");
 const { lockTeamControlPlaneTopology, lockLiveTeamControlPlaneCreators } = require("../services/team-control-plane-authority-service");
 const { assertTeamControlPlaneWriteAdmission } = require("../services/database-write-contract-service");
-const { acquireAuthorizationUserLock } = require("../services/authorization-session-authority-service");
+const { acquireAuthorizationUserLock, assertCurrentAuthorizationSession } = require("../services/authorization-session-authority-service");
 const { dbAuthorityNow } = require("../services/db-time-authority-service");
 const { newPasswordSchema } = require("../services/account-password-policy");
 const { principalDeviceContext } = require("../services/principal-device-context-service");
@@ -37,6 +37,15 @@ const { requireAuthMail } = require("../services/website-config-service");
 function createAuthRouter({ web = false } = {}) {
 const router = express.Router();
 if (web) router.use(webTransport.prepareAuthRequest);
+
+async function prepareSessionResponse({ db, user, membership, deviceId }) {
+  return {
+    permissions: await resolveEffectivePermissions({ member: membership, db }),
+    ...(!web && deviceId ? {
+      principalDevice: await principalDeviceContext({ db, userId: user.id, agencyId: membership.agencyId, deviceId }),
+    } : {}),
+  };
+}
 
 const registerSchema = z.object({
   email: z.string().email(),
@@ -525,8 +534,8 @@ router.post("/login", require("../middleware/login-admission").loginAdmission({ 
       deviceId: input.deviceId || null,
       client: input.client || null,
       authorizationScopeIncarnation: input.authorizationScopeIncarnation || null,
+      prepareResponse: prepareSessionResponse,
     });
-    const effectivePermissions = await resolveEffectivePermissions({ member: membership, db: prisma });
 
     return webTransport.replySession(req, res, {
       ok: true,
@@ -542,7 +551,7 @@ router.post("/login", require("../middleware/login-admission").loginAdmission({ 
       activeMemberId: membership.id,
       accessEpoch: Number(membership.accessEpoch || 1),
       role: membership.role,
-      permissions: effectivePermissions,
+      ...tokens.responseContext,
     }, web);
   } catch (err) {
     if (err?.issues) return validationError(res, err);
@@ -564,9 +573,9 @@ router.post("/refresh", async (req, res) => {
       deviceId: input.deviceId || null,
       client: input.client || null,
       authorizationScopeIncarnation: input.authorizationScopeIncarnation || null,
+      prepareResponse: prepareSessionResponse,
     });
     if (!result.ok) return res.status(401).json(result);
-    const effectivePermissions = await resolveEffectivePermissions({ member: result.membership, db: prisma });
 
     return webTransport.replySession(req, res, {
       ok: true,
@@ -576,14 +585,13 @@ router.post("/refresh", async (req, res) => {
       refreshTokenExpiresAt: result.refreshTokenExpiresAt,
       authorizationSessionId: result.authorizationSessionId || null,
       user: publicUser(result.user),
-      ...(!web && input.deviceId ? { principalDevice: await principalDeviceContext({ db: prisma, userId: result.user.id, agencyId: result.membership.agencyId, deviceId: input.deviceId }) } : {}),
       agency: result.membership.agency,
       activeAgency: result.membership.agency,
       activeAgencyId: result.membership.agencyId,
       activeMemberId: result.membership.id,
       accessEpoch: Number(result.membership.accessEpoch || 1),
       role: result.membership.role,
-      permissions: effectivePermissions,
+      ...result.responseContext,
     }, web);
   } catch (err) {
     if (err?.issues) return validationError(res, err);
@@ -600,8 +608,7 @@ router.post("/logout", async (req, res) => {
     return res.json({ ok: true });
   } catch (err) {
     console.error("[auth/logout] failed:", err);
-    if (web) return res.status(503).json({ ok: false, code: "LOGOUT_RETRY_REQUIRED", error: "Sign out could not be confirmed. Please try again." });
-    return res.json({ ok: true });
+    return res.status(503).json({ ok: false, code: "LOGOUT_RETRY_REQUIRED", error: "Sign out could not be confirmed. Please try again." });
   }
 });
 
@@ -641,7 +648,7 @@ router.post("/reset-password", async (req, res) => {
 router.get("/me", authRequired, async (req, res) => {
   try {
     const effectivePermissions = await resolveEffectivePermissions({ member: req.auth.membership, db: prisma });
-    return res.json({
+    const state = {
       ok: true,
       user: publicUser(req.auth.user),
       ...(!web && req.auth.deviceId ? { principalDevice: await principalDeviceContext({ db: prisma, userId: req.auth.user.id, agencyId: req.auth.agencyId, deviceId: req.auth.deviceId }) } : {}),
@@ -653,8 +660,11 @@ router.get("/me", authRequired, async (req, res) => {
       authorizationSessionId: req.auth.authorizationSessionId || null,
       role: req.auth.role,
       permissions: effectivePermissions,
-    });
+    };
+    await assertCurrentAuthorizationSession({ db: prisma, ...req.auth });
+    return res.json(state);
   } catch (err) {
+    if (err?.code === "SESSION_REVOKED") return res.status(401).json({ ok: false, code: err.code, error: err.message });
     console.error("[auth/me] failed:", err);
     return res.status(500).json({ ok: false, code: "AUTH_ME_FAILED", error: "Failed to load current permissions" });
   }

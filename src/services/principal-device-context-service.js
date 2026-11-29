@@ -17,4 +17,14 @@ async function principalDeviceContext({ db, userId, agencyId, deviceId }) {
   return { deviceId, owned, unclaimed: !device && !identity, fingerprint: owned ? identity?.fingerprint || null : null };
 }
 
-module.exports = { principalDeviceContext };
+async function assertPrincipalDeviceContext(input) {
+  const context = await principalDeviceContext(input);
+  if (!context.deviceId || (!context.owned && !context.unclaimed)) {
+    throw Object.assign(new Error("The logical device belongs to another account; resolve your account again"), {
+      code: "AUTH_DEVICE_PRINCIPAL_MISMATCH", status: 409,
+    });
+  }
+  return context;
+}
+
+module.exports = { principalDeviceContext, assertPrincipalDeviceContext };
