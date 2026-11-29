@@ -162,9 +162,21 @@ async function runProxySecretReadSerializable(db, work) {
 }
 
 async function requireLiveProxySecretReader({ db, agencyId, userId = null, member = null, creatorId = null, requireManagement = false }) {
-  const liveMember = userId
-    ? await db.agencyMember.findUnique({ where: { agencyId_userId: { agencyId, userId } } })
-    : member;
+  const actorUserId = clean(userId || member?.userId, 180);
+  if (!actorUserId || member?.userId && member.userId !== actorUserId) {
+    throw networkError("PROXY_MEMBER_INACTIVE", "Current agency membership is required", 403);
+  }
+  // Passwordless proxy material and explicit Direct profiles are still runtime
+  // capabilities. They must use the same live User/Agency eligibility as encrypted
+  // credentials, and a replaced membership cannot adopt an earlier request.
+  const liveMember = await db.agencyMember.findUnique({ where: {
+    agencyId_userId: { agencyId, userId: actorUserId },
+    ...(member?.id ? { id: member.id } : {}),
+    deletedAt: null,
+    deactivatedAt: null,
+    user: { is: { disabledAt: null } },
+    agency: { is: { deletedAt: null } },
+  } });
   if (!liveMember || liveMember.deletedAt || liveMember.deactivatedAt) {
     throw networkError("PROXY_MEMBER_INACTIVE", "Agency membership is no longer active", 403);
   }
@@ -227,6 +239,9 @@ async function createProxyForCreator({ db, agencyId, creatorId, actorUserId, act
   const version = Number(expectedNetworkVersion);
   if (!Number.isInteger(version) || version < 0) throw networkError("CREATOR_NETWORK_VERSION_INVALID", "expectedNetworkVersion must be zero or a positive integer", 400);
   const type = normalizeType(input?.type);
+  // Creation also assigns the endpoint. Keep the same invariant as assignment
+  // and updates: an active PROXY profile can never point at a disabled endpoint.
+  if (input?.enabled === false) throw networkError("PROXY_DISABLED", "Enable this dedicated proxy before assigning it to the creator", 409);
   return runSerializable(db, async (tx) => {
     const authority = await requireLiveProxyManagementWriter({ db: tx, agencyId, userId: actorUserId, member: actorMember, creatorId });
     const creator = authority.creator;
