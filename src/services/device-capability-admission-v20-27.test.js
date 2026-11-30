@@ -72,7 +72,10 @@ test("jobs and automation device ids are fenced to the authenticated token devic
 test("OF request gate independently checks creator access on every request and uses binding only for SESSION_READ capability", () => {
   const route = read("routes/of-request-gate.js");
   const service = read("services/of-request-gate-service.js");
-  assert.equal((route.match(/requireAuthDevice\(req, input\.deviceId/g) || []).length, 3);
+  // acquire/started/cancel plus the new durable 429 report and scoped status.
+  assert.equal((route.match(/requireAuthDevice\(req, input\.deviceId/g) || []).length, 5);
+  assert.match(route, /router\.post\("\/rate-limited"[\s\S]*requireAuthDevice\(req, input\.deviceId/);
+  assert.match(route, /router\.get\("\/status"[\s\S]*z\.literal\(PROVIDER_GATE_COOLDOWN_PROTOCOL\)[\s\S]*requireAuthDevice\(req, input\.deviceId/);
   assert.match(route, /OF_GATE_DEVICE_IDENTITY_MISMATCH/);
   const requireGateStart = service.indexOf("async function requireGateAccess");
   const gateBlock = service.slice(requireGateStart, service.indexOf("function waitUntil", requireGateStart));

@@ -26,6 +26,11 @@ const {
   tryAcquireDurableProviderPermit,
   acknowledgeDurableProviderStarted,
   cancelDurableProviderPermit,
+  readDurableProviderGateState,
+  reportDurableProviderRateLimit,
+  cleanupDurableProviderGateHistory,
+  providerCooldownProjection,
+  PROVIDER_GATE_COOLDOWN_PROTOCOL,
 } = require("./provider-request-credit-authority-service");
 
 // Every creator owns one distributed start timeline across all tasks/devices.
@@ -60,6 +65,8 @@ let stopPromise = null;
 let stopController = new AbortController();
 let waiterHeartbeatTimer = null;
 let heartbeatFlight = null;
+let historyCleanupTimer = null;
+let historyCleanupFlight = null;
 const pendingEntries = new Set();
 const pendingByDevice = new Map();
 const pendingByCreator = new Map();
@@ -352,6 +359,36 @@ async function requireGateAccess({ userId, agencyId, member, deviceId, creatorId
   return value;
 }
 
+// A completed response is evidence, not a new execution admission. Current
+// membership and device ownership remain mandatory; READY/session heartbeat
+// may have changed while the request or its durable notification was in flight.
+async function requireGateObservationAccess(input) {
+  const userId = clean(input.userId, 200), agencyId = clean(input.agencyId, 200);
+  const creatorId = clean(input.creatorId, 200), deviceId = clean(input.deviceId, 200);
+  if (!userId || !agencyId || !creatorId || !deviceId) throw Object.assign(new Error("Complete gate observation scope is required"), {
+    code: "OF_GATE_PERMIT_SCOPE_REQUIRED", status: 400,
+  });
+  await requireCreatorAccess({ agencyId, member: input.member, creatorId, db: prisma });
+  const device = await prisma.workerDevice.findFirst({ where: { id: deviceId, userId, agencyId }, select: { id: true } });
+  if (!device) throw Object.assign(new Error("Worker device does not belong to this user and agency"), { code: "OF_GATE_DEVICE_FORBIDDEN", status: 403 });
+  return { userId, agencyId, creatorId, deviceId };
+}
+
+async function reportOfRequestRateLimited(input) {
+  const scope = await requireGateObservationAccess(input);
+  return reportDurableProviderRateLimit({ db: prisma, ...scope, permitId: input.permitId,
+    capability: input.capability, retryAfter: input.retryAfter ?? null });
+}
+
+async function getDurableOfRequestGateStatus(input) {
+  const scope = await requireGateObservationAccess(input);
+  const state = await readDurableProviderGateState({ db: prisma, creatorId: scope.creatorId });
+  const projection = providerCooldownProjection(state);
+  return { creatorId: scope.creatorId, state: projection.cooldownUntil && projection.cooldownUntil > projection.serverNow ? "PAUSED" : "READY",
+    reason: projection.cooldownUntil && projection.cooldownUntil > projection.serverNow ? "provider_rate_limit" : null,
+    ...projection, revision: state.revision };
+}
+
 function waitUntil(targetMs, signal) {
   if (signal?.aborted) return Promise.reject(stopping ? stoppingError() : Object.assign(new Error("OF_GATE_CANCELLED"), { code: "OF_GATE_CANCELLED" }));
   const delay = Math.max(0, targetMs - Date.now());
@@ -388,6 +425,30 @@ function expirePermit(coordinator, permit) {
   coordinator.nextAllowedAt = Math.max(coordinator.nextAllowedAt, Date.now() + permit.intervalMs);
   coordinator.revision += 1;
   setImmediate(() => pump(coordinator));
+}
+
+function providerWaitingResponse(creatorId, pause, revision) {
+  return { state: "WAITING", reason: "provider_rate_limit", creatorId,
+    serverNow: pause.serverNow, cooldownUntil: pause.cooldownUntil, nextAllowedAt: pause.nextAllowedAt,
+    reportedAt: pause.reportedAt, reportedBy: pause.reportedBy, retryAfter: pause.retryAfter, revision };
+}
+
+async function settleProviderPausedWaiters(coordinator, admission) {
+  // A legacy high-priority HTTP waiter must not hide a known shared pause from
+  // opted-in callers behind it. Only the pump invokes this, before any grant;
+  // already issued active permits are not recalled or marked unused here.
+  for (const entry of [...pendingEntries]) {
+    if (entry.coordinator !== coordinator || entry.protocol !== PROVIDER_GATE_COOLDOWN_PROTOCOL || entry.settled || entry.cancelled) continue;
+    if (entry.waiterRegistered) {
+      await cancelDurableProviderWaiter({ db: prisma, waiterId: entry.id, ownerInstanceId: BACKEND_INSTANCE_ID }).catch(() => null);
+      // If cleanup could not reach PostgreSQL, its non-renewed waiter lease
+      // expires normally. It is not an issued physical-request permit.
+      entry.waiterRegistered = false;
+    }
+    if (coordinator.runningEntryId === entry.id) coordinator.runningWaiterRegistered = false;
+    takeSpecific(coordinator, entry.id);
+    entry.resolve(providerWaitingResponse(entry.creatorId, admission, admission.revision));
+  }
 }
 
 function pump(coordinator) {
@@ -441,7 +502,7 @@ function pump(coordinator) {
           preGrantElapsedMs = Math.max(0, Math.floor(performance.now() - entry.acquireStartedMono));
           admission = await tryAcquireDurableProviderPermit({
             db: prisma, waiterId: entry.id, permitId, ownerInstanceId: BACKEND_INSTANCE_ID,
-            agencyId: entry.agencyId, creatorId: entry.creatorId, deviceId: entry.deviceId,
+            agencyId: entry.agencyId, creatorId: entry.creatorId, deviceId: entry.deviceId, userId: entry.userId,
             capability: entry.capability, intervalMs: entry.intervalMs, permitTtlMs: PERMIT_TTL_MS,
           });
         } else {
@@ -449,6 +510,10 @@ function pump(coordinator) {
         }
 
         if (!admission.granted) {
+          if (admission.reason === "provider_rate_limit") {
+            await settleProviderPausedWaiters(coordinator, admission);
+            if (entry.settled) return;
+          }
           if (admission.reason === "waiter_missing") {
             entry.waiterRegistered = false;
             coordinator.runningWaiterRegistered = false;
@@ -611,6 +676,13 @@ async function acquireOfRequestSlot(input) {
   await readJobBillingAdmission({ ...billingContext, agencyId: access.agencyId, creatorId,
     deviceId: access.deviceId, capability, operation });
   if (stopping) throw stoppingError();
+  if (input.protocol === PROVIDER_GATE_COOLDOWN_PROTOCOL) {
+    const state = await readDurableProviderGateState({ db: prisma, creatorId });
+    const pause = providerCooldownProjection(state);
+    if (pause.cooldownUntil && pause.cooldownUntil > pause.serverNow) {
+      return providerWaitingResponse(creatorId, pause, state.revision);
+    }
+  }
   assertQueueCapacity({ agencyId: access.agencyId, userId, creatorId, deviceId: access.deviceId });
   const coordinator = coordinatorFor(access.agencyId, creatorId);
   return new Promise((resolve, reject) => {
@@ -625,6 +697,7 @@ async function acquireOfRequestSlot(input) {
       operation,
       source,
       capability,
+      protocol: input.protocol || null,
       intervalMs,
       waiterRegistered: false,
       enqueuedAt: Date.now(),
@@ -685,6 +758,8 @@ function stopOfRequestGate() {
   stopController.abort();
   if (waiterHeartbeatTimer) clearInterval(waiterHeartbeatTimer);
   waiterHeartbeatTimer = null;
+  if (historyCleanupTimer) clearInterval(historyCleanupTimer);
+  historyCleanupTimer = null;
   for (const entry of [...pendingEntries]) entry.reject(stoppingError());
   for (const coordinator of coordinators.values()) {
     if (coordinator.retryTimer) clearTimeout(coordinator.retryTimer);
@@ -699,6 +774,26 @@ function stopOfRequestGate() {
     coordinators.clear();
   })();
   return stopPromise;
+}
+
+function startOfRequestGateMaintenance() {
+  if (stopping || historyCleanupTimer) return;
+  const tick = () => {
+    if (stopping || historyCleanupFlight) return;
+    historyCleanupFlight = trackWork((async () => {
+      // 10 bounded indexed batches per 30s can drain a fully busy 100-model
+      // gate. SKIP LOCKED lets replicas cooperate without scanning live rows.
+      for (let batch = 0; batch < 10 && !stopping; batch += 1) {
+        const result = await cleanupDurableProviderGateHistory({ db: prisma, batchSize: 500 });
+        if (result.permitsDeleted < result.batchSize && result.eventsDeleted < result.batchSize) break;
+      }
+    })().catch(error => {
+      try { require("../utils/logger").warn("Provider gate history cleanup failed", { code: error?.code || "OF_GATE_HISTORY_CLEANUP_FAILED" }); } catch {}
+    })).finally(() => { historyCleanupFlight = null; });
+  };
+  historyCleanupTimer = setInterval(tick, 30_000);
+  historyCleanupTimer.unref?.();
+  tick();
 }
 
 async function acknowledgeOfRequestStarted(input) {
@@ -843,6 +938,9 @@ module.exports = {
   acquireOfRequestSlot,
   acknowledgeOfRequestStarted,
   cancelOfRequestPermit,
+  reportOfRequestRateLimited,
+  getDurableOfRequestGateStatus,
+  startOfRequestGateMaintenance,
   getOfRequestGateSnapshot,
   stopOfRequestGate,
   _test: {
@@ -855,6 +953,8 @@ module.exports = {
       }
       if (waiterHeartbeatTimer) clearInterval(waiterHeartbeatTimer);
       waiterHeartbeatTimer = null;
+      if (historyCleanupTimer) clearInterval(historyCleanupTimer);
+      historyCleanupTimer = null;
       stopping = false; stopPromise = null; stopController = new AbortController();
       heartbeatFlight = null; pendingEntries.clear(); pendingByDevice.clear(); pendingByCreator.clear(); backgroundFlights.clear();
       coordinators.clear(); accessCache.clear();

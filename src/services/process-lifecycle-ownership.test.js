@@ -1,6 +1,7 @@
 "use strict";
 const test=require('node:test'),assert=require('node:assert/strict'),fs=require('node:fs'),path=require('node:path'),vm=require('node:vm');
 const {EventEmitter}=require('node:events');
+const {PROVIDER_GATE_COOLDOWN_PROTOCOL}=require('./provider-request-credit-authority-service');
 const root=process.env.ONLINOD_LIFECYCLE_SOURCE || path.join(__dirname,'..');
 const turn=()=>new Promise(setImmediate);
 const deferred=()=>{let resolve,reject;const promise=new Promise((a,b)=>{resolve=a;reject=b;});return{promise,resolve,reject};};
@@ -45,7 +46,7 @@ function gate({access=async()=>({status:'READY'}),billing=async()=>({}),durable=
   './provider-gate-resource-limits':require('./provider-gate-resource-limits'),
   '../middleware/automation-permissions':{requireCreatorAccess:access},'./db-time-authority-service':{dbAuthorityNow:async()=>new Date()},
   './capability-freshness-authority-service':{capabilityFreshnessWindow:()=>({gte:new Date(0),lte:new Date(Date.now()+60000)})},
-  './provider-request-credit-authority-service':{PROVIDER_GATE_PERMIT_TTL_MS:10000,PROVIDER_GATE_WAITER_LEASE_MS:15000,PROVIDER_GATE_WAITER_HEARTBEAT_MS:3000,PROVIDER_GATE_FAIRNESS_GENERATION:'g',
+  './provider-request-credit-authority-service':{PROVIDER_GATE_COOLDOWN_PROTOCOL,PROVIDER_GATE_PERMIT_TTL_MS:10000,PROVIDER_GATE_WAITER_LEASE_MS:15000,PROVIDER_GATE_WAITER_HEARTBEAT_MS:3000,PROVIDER_GATE_FAIRNESS_GENERATION:'g',
    readProviderGateFairnessAuthority:async()=>({activationState:'ACTIVE'}),registerDurableProviderWaiter:async()=>{},
    tryAcquireDurableProviderPermit:async()=>({granted:true,grantedAt:new Date(),expiresAt:new Date(Date.now()+10000),intervalMs:700}),
    cancelDurableProviderWaiter:async()=>{calls.push('cancel-waiter');},cancelDurableProviderPermit:async()=>{calls.push('cancel-permit');},

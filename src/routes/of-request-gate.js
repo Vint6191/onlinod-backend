@@ -8,8 +8,11 @@ const {
   acknowledgeOfRequestStarted,
   cancelOfRequestPermit,
   getOfRequestGateSnapshot,
+  getDurableOfRequestGateStatus,
+  reportOfRequestRateLimited,
   DEFAULT_INTERVAL_MS,
 } = require("../services/of-request-gate-service");
+const { PROVIDER_GATE_COOLDOWN_PROTOCOL } = require("../services/provider-request-credit-authority-service");
 
 const router = express.Router();
 const capabilitySchema = z.enum(["security_probe", "read", "write"]);
@@ -18,6 +21,7 @@ const scopeSchema = z.object({
   creatorId: z.string().min(1).max(200),
 });
 const acquireSchema = scopeSchema.extend({
+  protocol: z.literal(PROVIDER_GATE_COOLDOWN_PROTOCOL).optional(),
   priority: z.enum(["critical_write", "interactive", "realtime", "normal", "background"]),
   operation: z.string().min(1).max(160),
   source: z.string().max(240).optional().nullable(),
@@ -37,6 +41,7 @@ const acquireSchema = scopeSchema.extend({
   timeoutMs: z.number().int().min(5_000).max(60_000).optional(),
 });
 const permitSchema = scopeSchema.extend({ permitId: z.string().min(1).max(200), capability: capabilitySchema });
+const rateLimitSchema = permitSchema.extend({ protocol: z.literal(PROVIDER_GATE_COOLDOWN_PROTOCOL), retryAfter: z.string().max(65_536).nullable() }).strict();
 
 function authUserId(req) { return req.auth?.userId || req.user?.id; }
 function validationError(res, error) {
@@ -76,7 +81,7 @@ router.post("/acquire", async (req, res, next) => {
       intervalMs: DEFAULT_INTERVAL_MS,
       signal: controller.signal,
     });
-    if (!res.writableEnded) return res.json({ ok: true, ...permit });
+    if (!res.writableEnded) return res.json({ ok: true, ...(input.protocol ? { protocol: PROVIDER_GATE_COOLDOWN_PROTOCOL, creatorId: input.creatorId } : {}), ...permit });
   } catch (error) {
     if (res.writableEnded || controller.signal.aborted) return;
     return serviceError(res, next, error);
@@ -128,8 +133,31 @@ router.post("/cancel", async (req, res, next) => {
   }
 });
 
-router.get("/status", (req, res) => res.json({ ok: true, ...getOfRequestGateSnapshot({
-  agencyId: req.auth?.agencyId, member: req.auth?.membership || req.member,
-}) }));
+router.post("/rate-limited", async (req, res, next) => {
+  try {
+    const input = rateLimitSchema.parse(req.body);
+    const deviceId = requireAuthDevice(req, input.deviceId, {
+      requiredCode: "OF_GATE_DEVICE_BOUND_TOKEN_REQUIRED", mismatchCode: "OF_GATE_DEVICE_IDENTITY_MISMATCH",
+    });
+    const receipt = await reportOfRequestRateLimited({ ...input, deviceId, userId: authUserId(req),
+      agencyId: req.auth?.agencyId, member: req.auth?.membership || req.member });
+    return res.json({ ok: true, protocol: PROVIDER_GATE_COOLDOWN_PROTOCOL, ...receipt });
+  } catch (error) { return serviceError(res, next, error); }
+});
+
+router.get("/status", async (req, res, next) => {
+  try {
+    if (!req.query.protocol) return res.json({ ok: true, ...getOfRequestGateSnapshot({
+      agencyId: req.auth?.agencyId, member: req.auth?.membership || req.member,
+    }) });
+    const input = scopeSchema.extend({ protocol: z.literal(PROVIDER_GATE_COOLDOWN_PROTOCOL) }).parse(req.query);
+    const deviceId = requireAuthDevice(req, input.deviceId, {
+      requiredCode: "OF_GATE_DEVICE_BOUND_TOKEN_REQUIRED", mismatchCode: "OF_GATE_DEVICE_IDENTITY_MISMATCH",
+    });
+    const status = await getDurableOfRequestGateStatus({ ...input, deviceId, userId: authUserId(req),
+      agencyId: req.auth?.agencyId, member: req.auth?.membership || req.member });
+    return res.json({ ok: true, protocol: PROVIDER_GATE_COOLDOWN_PROTOCOL, ...status });
+  } catch (error) { return serviceError(res, next, error); }
+});
 
 module.exports = router;

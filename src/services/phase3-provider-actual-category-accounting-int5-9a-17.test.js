@@ -17,6 +17,9 @@ function gateDb({ priority = "background", category = "fan_data", windowStartedA
   const tx = {
     async $queryRawUnsafe(sql, ...args) {
       if (sql.includes('INSERT INTO "OfProviderRequestGateState"')) return [];
+      // This legacy permit predates the added history table. Its /started ACK
+      // still performs the history UPDATE, which correctly affects zero rows.
+      if (sql.includes('UPDATE "OfProviderRequestGatePermit"')) return [];
       if (sql.includes('FROM "OfProviderRequestGateState" s') && sql.includes('FOR UPDATE')) {
         return [{
           id: "of-global",

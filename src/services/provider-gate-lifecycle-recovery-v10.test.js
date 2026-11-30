@@ -1,6 +1,7 @@
 "use strict";
 const test = require("node:test");
 const assert = require("node:assert/strict");
+const { PROVIDER_GATE_COOLDOWN_PROTOCOL } = require("./provider-request-credit-authority-service");
 
 const busy = () => Object.assign(new Error("creator busy"), { code: "P2010", meta: { code: "55P03", message: "ERROR: PHASE2_CREATOR_LIFECYCLE_BUSY table=OfProviderRequestGateWaiter" } });
 const input = { userId: "u", agencyId: "a", creatorId: "c", deviceId: "d", member: { role: "OWNER", assignedCreators: "all" }, capability: "read", priority: "background", operation: "earnings", timeoutMs: 5000 };
@@ -16,6 +17,7 @@ function fixture({ register, grant, access } = {}) {
   const override = (name, exports) => { const id = require.resolve(name); require.cache[id] = { id, filename: id, loaded: true, exports }; };
   override("../prisma", db);
   override("./provider-request-credit-authority-service", {
+    PROVIDER_GATE_COOLDOWN_PROTOCOL,
     PROVIDER_GATE_PERMIT_TTL_MS: 15000, PROVIDER_GATE_WAITER_LEASE_MS: 60000, PROVIDER_GATE_WAITER_HEARTBEAT_MS: 20000,
     PROVIDER_GATE_FAIRNESS_GENERATION: "fixture", readProviderGateFairnessAuthority: async () => ({ activationState: "ACTIVE" }),
     registerDurableProviderWaiter: async args => { calls.register.push(args.waiterId); if (register) await register(calls); },

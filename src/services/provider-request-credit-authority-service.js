@@ -1,6 +1,13 @@
 "use strict";
 
 const { runDbTransaction } = require("./db-transaction-service");
+const logger = require("../utils/logger");
+
+const PROVIDER_GATE_COOLDOWN_PROTOCOL = "OF_GATE_429_V1";
+const PROVIDER_GATE_REPORT_GRACE_MS = 24 * 60 * 60 * 1000;
+const PROVIDER_GATE_PERMIT_RETENTION_MS = 48 * 60 * 60 * 1000;
+const PROVIDER_GATE_RATE_LIMIT_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
+const PROVIDER_GATE_MAX_COOLDOWN_MS = 24 * 60 * 60 * 1000;
 
 // The legacy row is retained only to acknowledge a permit issued before cutover.
 const LEGACY_PROVIDER_GATE_STATE_ID = "of-global";
@@ -112,6 +119,12 @@ async function lockedState(db, creatorId, stateId = providerGateStateId(creatorI
       s."activeGrantedAt",
       s."activeExpiresAt",
       s."nextAllowedAt",
+      s."providerCooldownUntil",
+      s."providerCooldownEventAt",
+      s."providerCooldownDeviceId",
+      s."providerCooldownUserId",
+      s."providerCooldownRetryAfter",
+      s."providerCooldownPermitId",
       s."revision",
       s."lastStartedAt",
       s."lastStartedCreatorId",
@@ -423,6 +436,7 @@ async function tryAcquireDurableProviderPermit({
   agencyId,
   creatorId,
   deviceId,
+  userId,
   capability,
   intervalMs,
   permitTtlMs = PROVIDER_GATE_PERMIT_TTL_MS,
@@ -435,6 +449,7 @@ async function tryAcquireDurableProviderPermit({
     agencyId: clean(agencyId, 200),
     creatorId: clean(creatorId, 200),
     deviceId: clean(deviceId, 200),
+    userId: clean(userId, 200),
     capability: clean(capability, 40),
   };
   if (!normalized.waiterId || !normalized.permitId || normalized.waiterId !== normalized.permitId || !normalized.ownerInstanceId || !normalized.agencyId || !normalized.creatorId || !normalized.deviceId || !normalized.capability) {
@@ -460,6 +475,12 @@ async function tryAcquireDurableProviderPermit({
     const caller = Array.isArray(callerRows) ? callerRows[0] : callerRows;
     if (!caller || clean(caller.ownerInstanceId, 200) !== normalized.ownerInstanceId || clean(caller.agencyId, 200) !== normalized.agencyId || clean(caller.creatorId, 200) !== normalized.creatorId || clean(caller.deviceId, 200) !== normalized.deviceId || clean(caller.capability, 40) !== normalized.capability) {
       return { granted: false, reason: "waiter_missing", authorityNow, retryAt: new Date(authorityNow.getTime() + PROVIDER_GATE_POLL_MS), revision: asNumber(state.revision, 0) };
+    }
+
+    const cooldown = providerCooldownProjection(state);
+    if (cooldown.cooldownUntil && cooldown.cooldownUntil > authorityNow) {
+      return { granted: false, reason: "provider_rate_limit", authorityNow,
+        retryAt: cooldown.cooldownUntil, revision: asNumber(state.revision, 0), ...cooldown };
     }
 
     const activeExpiresAt = asDate(state.activeExpiresAt);
@@ -569,6 +590,14 @@ async function tryAcquireDurableProviderPermit({
     selected.priority,
     selected.category);
     await tx.$queryRawUnsafe(`
+      INSERT INTO "OfProviderRequestGatePermit"
+        ("permitId", "agencyId", "creatorId", "deviceId", "userId", "capability", "grantedAt", "expiresAt", "reportUntil", "retainUntil")
+      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
+    `, normalized.permitId, normalized.agencyId, normalized.creatorId, normalized.deviceId,
+    normalized.userId, normalized.capability, authorityNow, expiresAt,
+    new Date(expiresAt.getTime() + PROVIDER_GATE_REPORT_GRACE_MS),
+    new Date(expiresAt.getTime() + PROVIDER_GATE_PERMIT_RETENTION_MS));
+    await tx.$queryRawUnsafe(`
       DELETE FROM "OfProviderRequestGateWaiter"
       WHERE "waiterId" = $1 AND "ownerInstanceId" = $2
     `, normalized.waiterId, normalized.ownerInstanceId);
@@ -648,12 +677,14 @@ async function acknowledgeDurableProviderStarted({ db, permitId, agencyId, creat
         "revision" = "revision" + 1,
         "updatedAt" = (CURRENT_TIMESTAMP AT TIME ZONE 'UTC')
       WHERE "id" = $1
-      RETURNING "revision", "usageWindowStartedAt", "usageTotalStarts", "usageUnclassifiedStarts"
+      RETURNING "revision", "nextAllowedAt", "usageWindowStartedAt", "usageTotalStarts", "usageUnclassifiedStarts"
     `, state.id, authorityNow, clean(creatorId, 200), clean(deviceId, 200), nextAllowedAt, activePriority, activeCategory, resetUsageWindow);
+    await tx.$queryRawUnsafe(`UPDATE "OfProviderRequestGatePermit" SET "startedAt"=COALESCE("startedAt",$2)
+      WHERE "permitId"=$1`, clean(permitId, 200), authorityNow);
     const updated = Array.isArray(rows) ? rows[0] : rows;
     return {
       startedAt: authorityNow,
-      nextAllowedAt,
+      nextAllowedAt: asDate(updated?.nextAllowedAt) || nextAllowedAt,
       revision: asNumber(updated?.revision, asNumber(state.revision, 0) + 1),
       intervalMs,
       usageWindowStartedAt: asDate(updated?.usageWindowStartedAt),
@@ -688,6 +719,8 @@ async function cancelDurableProviderPermit({ db, permitId, agencyId, creatorId, 
       WHERE "id" = $1
       RETURNING "revision"
     `, state.id);
+    await tx.$queryRawUnsafe(`UPDATE "OfProviderRequestGatePermit" SET "canceledAt"=COALESCE("canceledAt",$2)
+      WHERE "permitId"=$1`, clean(permitId, 200), asDate(state.authorityNow));
     const updated = Array.isArray(rows) ? rows[0] : rows;
     return { cancelled: true, revision: asNumber(updated?.revision, asNumber(state.revision, 0) + 1) };
   });
@@ -708,6 +741,12 @@ async function readDurableProviderGateState({ db, creatorId } = {}) {
       activeGrantedAt: asDate(state.activeGrantedAt),
       activeExpiresAt: asDate(state.activeExpiresAt),
       nextAllowedAt: asDate(state.nextAllowedAt),
+      providerCooldownUntil: optionalDate(state.providerCooldownUntil),
+      providerCooldownEventAt: optionalDate(state.providerCooldownEventAt),
+      providerCooldownDeviceId: clean(state.providerCooldownDeviceId, 200),
+      providerCooldownUserId: clean(state.providerCooldownUserId, 200),
+      providerCooldownRetryAfter: state.providerCooldownRetryAfter ?? null,
+      providerCooldownPermitId: clean(state.providerCooldownPermitId, 200),
       lastStartedAt: asDate(state.lastStartedAt),
       lastStartedCreatorId: clean(state.lastStartedCreatorId, 200),
       lastStartedDeviceId: clean(state.lastStartedDeviceId, 200),
@@ -720,7 +759,168 @@ async function readDurableProviderGateState({ db, creatorId } = {}) {
   });
 }
 
+function optionalDate(value) { return value == null ? null : asDate(value); }
+
+// HTTP-date is deliberately recognized as a complete HTTP date, not any string
+// Date.parse happens to accept (for example negative/decimal delay seconds).
+function parseProviderRetryAfter(retryAfter, authorityNow) {
+  const now = asDate(authorityNow);
+  if (!now) throw new Error("OF_PROVIDER_GATE_DB_TIME_INVALID");
+  const raw = typeof retryAfter === "string" ? retryAfter.trim() : "";
+  let durationMs, reason;
+  if (/^\d+$/.test(raw)) {
+    durationMs = Number(raw) * 1000;
+    reason = "seconds";
+  } else if (/^(?:[A-Za-z]{3}, \d{2} [A-Za-z]{3} \d{4} \d{2}:\d{2}:\d{2} GMT|[A-Za-z]+, \d{2}-[A-Za-z]{3}-\d{2} \d{2}:\d{2}:\d{2} GMT|[A-Za-z]{3} [A-Za-z]{3} [ \d]\d \d{2}:\d{2}:\d{2} \d{4})$/.test(raw)) {
+    let dateText = raw.includes(",") ? raw : `${raw} GMT`;
+    const obsoleteYear = raw.match(/^(?:[A-Za-z]+, \d{2}-[A-Za-z]{3}-)(\d{2})(?= )/);
+    if (obsoleteYear) {
+      let year = Math.floor(now.getUTCFullYear() / 100) * 100 + Number(obsoleteYear[1]);
+      dateText = raw.replace(/-(\d{2})(?= )/, `-${year}`);
+      const futureLimit = new Date(now);
+      futureLimit.setUTCFullYear(futureLimit.getUTCFullYear() + 50);
+      if (Date.parse(dateText) > futureLimit.getTime()) { year -= 100; dateText = raw.replace(/-(\d{2})(?= )/, `-${year}`); }
+    }
+    const timestamp = Date.parse(dateText), parsedDate = new Date(timestamp);
+    const normal = dateText.match(/^([A-Za-z]{3}), (\d{2}) ([A-Za-z]{3}) (\d{4}) (\d{2}):(\d{2}):(\d{2}) GMT$/);
+    const old = dateText.match(/^([A-Za-z]+), (\d{2})-([A-Za-z]{3})-(\d{4}) (\d{2}):(\d{2}):(\d{2}) GMT$/);
+    const asc = dateText.match(/^([A-Za-z]{3}) ([A-Za-z]{3}) ([ \d]\d) (\d{2}):(\d{2}):(\d{2}) (\d{4}) GMT$/);
+    const fields = normal || old || (asc && [asc[0], asc[1], asc[3].trim(), asc[2], asc[7], asc[4], asc[5], asc[6]]);
+    const weekdays = ["sun", "mon", "tue", "wed", "thu", "fri", "sat"];
+    const months = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
+    // Date.parse normalizes invalid calendar dates, e.g. 31 November. Such a
+    // malformed header must use the fallback, not silently create another date.
+    const valid = fields && Number.isFinite(timestamp)
+      && weekdays[parsedDate.getUTCDay()] === fields[1].slice(0, 3).toLowerCase()
+      && parsedDate.getUTCDate() === Number(fields[2])
+      && parsedDate.getUTCMonth() === months.indexOf(fields[3].toLowerCase())
+      && parsedDate.getUTCFullYear() === Number(fields[4])
+      && parsedDate.getUTCHours() === Number(fields[5])
+      && parsedDate.getUTCMinutes() === Number(fields[6])
+      && parsedDate.getUTCSeconds() === Number(fields[7]);
+    durationMs = valid ? timestamp - now.getTime() : NaN;
+    reason = "http_date";
+    if (!Number.isFinite(durationMs) || durationMs <= 0) reason = null;
+  }
+  if (!reason) return { durationMs: 30_000, reason: "default", capped: false };
+  return { durationMs: Math.max(1000, Math.min(PROVIDER_GATE_MAX_COOLDOWN_MS, durationMs)),
+    reason, capped: durationMs > PROVIDER_GATE_MAX_COOLDOWN_MS };
+}
+
+function providerCooldownProjection(state) {
+  return {
+    serverNow: optionalDate(state.authorityNow),
+    cooldownUntil: optionalDate(state.providerCooldownUntil),
+    nextAllowedAt: optionalDate(state.nextAllowedAt),
+    reportedAt: optionalDate(state.providerCooldownEventAt),
+    reportedBy: state.providerCooldownUserId || state.providerCooldownDeviceId
+      ? { userId: state.providerCooldownUserId ?? null, deviceId: state.providerCooldownDeviceId ?? null } : null,
+    retryAfter: state.providerCooldownRetryAfter ?? null,
+  };
+}
+
+function rateLimitFailure(code, status, message) {
+  return Object.assign(new Error(message), { code, status });
+}
+
+function rateLimitScopeMatches(row, input) {
+  return Boolean(row && ["permitId", "agencyId", "creatorId", "deviceId", "userId", "capability"]
+    .every(key => row[key] === input[key]));
+}
+
+async function reportDurableProviderRateLimit({ db, permitId, agencyId, creatorId, deviceId, userId, capability, retryAfter = null } = {}) {
+  assertDurableClient(db);
+  const input = Object.fromEntries(Object.entries({ permitId, agencyId, creatorId, deviceId, userId, capability })
+    .map(([key, value]) => [key, clean(value, key === "capability" ? 40 : 200)]));
+  if (Object.values(input).some(value => !value) || (retryAfter !== null && (typeof retryAfter !== "string" || retryAfter.length > 65_536))) {
+    throw rateLimitFailure("OF_GATE_RATE_LIMIT_SCOPE_REQUIRED", 400, "A complete issued-permit scope and bounded Retry-After are required");
+  }
+  const result = await runDbTransaction(db, async tx => {
+    await ensureStateRow(tx, input.creatorId);
+    const state = await lockedState(tx, input.creatorId);
+    const now = asDate(state.authorityNow);
+    if (!now) throw new Error("OF_PROVIDER_GATE_DB_TIME_INVALID");
+    const existing = (await tx.$queryRawUnsafe(`SELECT * FROM "OfProviderRequestGateRateLimit"
+      WHERE "creatorId"=$1 AND "permitId"=$2 FOR UPDATE`, input.creatorId, input.permitId))[0];
+    if (existing) {
+      if (!rateLimitScopeMatches(existing, input)) throw rateLimitFailure("OF_GATE_RATE_LIMIT_PERMIT_INVALID", 403, "429 receipt belongs to another permit scope");
+      if (existing.rawRetryAfter !== retryAfter) throw rateLimitFailure("OF_GATE_RATE_LIMIT_CONFLICT", 409, "A different 429 receipt already exists for this permit");
+      return { accepted: true, duplicate: true, permitId: input.permitId, creatorId: input.creatorId,
+        ...providerCooldownProjection(state), revision: asNumber(state.revision, 0) };
+    }
+    const permit = (await tx.$queryRawUnsafe(`SELECT * FROM "OfProviderRequestGatePermit"
+      WHERE "permitId"=$1 FOR SHARE`, input.permitId))[0];
+    if (!rateLimitScopeMatches(permit, input)) throw rateLimitFailure("OF_GATE_RATE_LIMIT_PERMIT_INVALID", 403, "No permit was issued to this device, user and model");
+    if (permit.canceledAt) throw rateLimitFailure("OF_GATE_RATE_LIMIT_PERMIT_INVALID", 409, "An unused canceled permit cannot report a provider response");
+    const reportUntil = optionalDate(permit.reportUntil);
+    if (!reportUntil || reportUntil <= now) throw rateLimitFailure("OF_GATE_RATE_LIMIT_PERMIT_EXPIRED", 410, "The issued permit's 429 reporting window has closed");
+    const parsed = parseProviderRetryAfter(retryAfter, now);
+    const candidateUntil = new Date(now.getTime() + parsed.durationMs);
+    await tx.$queryRawUnsafe(`INSERT INTO "OfProviderRequestGateRateLimit"
+      ("creatorId","permitId","agencyId","deviceId","userId","capability","rawRetryAfter","firstAcceptedAt","candidateUntil","retainUntil")
+      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`, input.creatorId, input.permitId, input.agencyId,
+    input.deviceId, input.userId, input.capability, retryAfter, now, candidateUntil,
+    new Date(now.getTime() + PROVIDER_GATE_RATE_LIMIT_RETENTION_MS));
+    // The row lock serializes reporting with admission and other reports. The
+    // actor belongs to the event that established the maximum, never a later
+    // short observation which did not change that deadline.
+    const updated = (await tx.$queryRawUnsafe(`UPDATE "OfProviderRequestGateState" SET
+      "providerCooldownUntil"=GREATEST(COALESCE("providerCooldownUntil",$2),$2),
+      "providerCooldownEventAt"=CASE WHEN "providerCooldownUntil" IS NULL OR "providerCooldownUntil"<$2 THEN $3 ELSE "providerCooldownEventAt" END,
+      "providerCooldownDeviceId"=CASE WHEN "providerCooldownUntil" IS NULL OR "providerCooldownUntil"<$2 THEN $4 ELSE "providerCooldownDeviceId" END,
+      "providerCooldownUserId"=CASE WHEN "providerCooldownUntil" IS NULL OR "providerCooldownUntil"<$2 THEN $5 ELSE "providerCooldownUserId" END,
+      "providerCooldownRetryAfter"=CASE WHEN "providerCooldownUntil" IS NULL OR "providerCooldownUntil"<$2 THEN $6 ELSE "providerCooldownRetryAfter" END,
+      "providerCooldownPermitId"=CASE WHEN "providerCooldownUntil" IS NULL OR "providerCooldownUntil"<$2 THEN $7 ELSE "providerCooldownPermitId" END,
+      "nextAllowedAt"=GREATEST(COALESCE("nextAllowedAt",$2),$2),
+      "revision"="revision"+1,"updatedAt"=(CURRENT_TIMESTAMP AT TIME ZONE 'UTC')
+      WHERE "id"=$1 RETURNING *`, state.id, candidateUntil, now, input.deviceId, input.userId, retryAfter, input.permitId))[0];
+    return { accepted: true, duplicate: false, permitId: input.permitId, creatorId: input.creatorId,
+      ...providerCooldownProjection({ ...updated, authorityNow: now }), revision: asNumber(updated.revision, 0),
+      longPause: parsed.durationMs > 3_600_000 };
+  });
+  if (result.longPause) {
+    try {
+      logger.warn("OnlyFans provider pause exceeds one hour", { agencyId: input.agencyId, creatorId: input.creatorId,
+        permitId: input.permitId, userId: input.userId, deviceId: input.deviceId, retryAfter,
+        reportedAt: result.serverNow?.toISOString(), cooldownUntil: result.cooldownUntil?.toISOString() });
+    } catch { /* The durable receipt remains accepted when the log sink fails. */ }
+  }
+  const { longPause: _longPause, ...receipt } = result;
+  return receipt;
+}
+
+async function cleanupDurableProviderGateHistory({ db, batchSize = 500 } = {}) {
+  assertDurableClient(db);
+  const limit = Math.max(1, Math.min(500, Math.floor(asNumber(batchSize, 500))));
+  return runDbTransaction(db, async tx => {
+    const clock = (await tx.$queryRawUnsafe('SELECT clock_timestamp() AS "authorityNow"'))[0];
+    const now = asDate(clock?.authorityNow);
+    if (!now) throw new Error("OF_PROVIDER_GATE_DB_TIME_INVALID");
+    const permits = await tx.$queryRawUnsafe(`WITH expired AS (
+      SELECT "permitId" FROM "OfProviderRequestGatePermit"
+      WHERE "retainUntil" <= $2
+      ORDER BY "retainUntil","permitId" LIMIT $1 FOR UPDATE SKIP LOCKED
+    ) DELETE FROM "OfProviderRequestGatePermit" p USING expired e WHERE p."permitId"=e."permitId" RETURNING p."permitId"`, limit, now);
+    const events = await tx.$queryRawUnsafe(`WITH expired AS (
+      SELECT "creatorId","permitId" FROM "OfProviderRequestGateRateLimit"
+      WHERE "retainUntil" <= $2
+      ORDER BY "retainUntil","creatorId","permitId" LIMIT $1 FOR UPDATE SKIP LOCKED
+    ) DELETE FROM "OfProviderRequestGateRateLimit" p USING expired e
+      WHERE p."creatorId"=e."creatorId" AND p."permitId"=e."permitId" RETURNING p."permitId"`, limit, now);
+    return { permitsDeleted: permits.length, eventsDeleted: events.length, batchSize: limit };
+  });
+}
+
 module.exports = {
+  PROVIDER_GATE_COOLDOWN_PROTOCOL,
+  PROVIDER_GATE_REPORT_GRACE_MS,
+  PROVIDER_GATE_PERMIT_RETENTION_MS,
+  PROVIDER_GATE_RATE_LIMIT_RETENTION_MS,
+  PROVIDER_GATE_MAX_COOLDOWN_MS,
+  parseProviderRetryAfter,
+  providerCooldownProjection,
+  reportDurableProviderRateLimit,
+  cleanupDurableProviderGateHistory,
   LEGACY_PROVIDER_GATE_STATE_ID,
   providerGateStateId,
   PROVIDER_GATE_POLL_MS,

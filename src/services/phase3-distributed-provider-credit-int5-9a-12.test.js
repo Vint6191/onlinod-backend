@@ -20,6 +20,7 @@ function fakeDurableDb(start = new Date("2038-02-03T04:05:06.000Z")) {
     now: new Date(start),
     ticket: 0n,
     waiters: new Map(),
+    permits: new Map(),
     stateTemplate: {
       id: "of-creator:creator-a",
       activePermitId: null, activeOwnerInstanceId: null, activeAgencyId: null, activeCreatorId: null,
@@ -39,6 +40,19 @@ function fakeDurableDb(start = new Date("2038-02-03T04:05:06.000Z")) {
       const text = String(sql);
       if (/INSERT INTO "OfProviderRequestGateState"/.test(text)) {
         if (!db.states.has(args[0])) db.states.set(args[0], { ...db.stateTemplate, id: args[0], scopeCreatorId: args[2] });
+        return [];
+      }
+      if (/INSERT INTO "OfProviderRequestGatePermit"/.test(text)) {
+        const [permitId, agencyId, creatorId, deviceId, userId, capability, grantedAt, expiresAt, reportUntil, retainUntil] = args;
+        if (db.permits.has(permitId)) throw Object.assign(new Error("Duplicate issued permit"), { code: "23505" });
+        db.permits.set(permitId, { permitId, agencyId, creatorId, deviceId, userId, capability,
+          grantedAt, expiresAt, reportUntil, retainUntil, startedAt: null, canceledAt: null });
+        return [];
+      }
+      if (/UPDATE "OfProviderRequestGatePermit"/.test(text)) {
+        const permit = db.permits.get(args[0]);
+        if (permit && /SET "startedAt"/.test(text)) permit.startedAt ??= args[1];
+        if (permit && /SET "canceledAt"/.test(text)) permit.canceledAt ??= args[1];
         return [];
       }
       if (/SELECT "id" FROM "OfProviderRequestGateState"/.test(text)) return [];

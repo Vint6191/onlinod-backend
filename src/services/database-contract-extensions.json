@@ -1,5 +1,5 @@
 {
-  "version": "nod_current_v45_subscription_money_authority",
+  "version": "nod_current_v46_provider_gate_rate_limit",
   "migrations": [
     {
       "migration": "20261014000000_notification_source_ledger",
@@ -200,6 +200,10 @@
     {
       "migration": "20261130000000_subscription_money_authority",
       "checksum": "c78c7dbad8cdeece2ef8933340e5563cb41420d514c88b147bf39311183f97da"
+    },
+    {
+      "migration": "20261201000000_provider_gate_rate_limit",
+      "checksum": "08981f40c1e9b11075c2ad81c1965bad3e512d7d077d3531c6b3ce8dffb32966"
     }
   ],
   "extension": {
@@ -386,6 +390,14 @@
       },
       {
         "name": "CreatorSubscriptionPageReceipt",
+        "persistence": "p"
+      },
+      {
+        "name": "OfProviderRequestGatePermit",
+        "persistence": "p"
+      },
+      {
+        "name": "OfProviderRequestGateRateLimit",
         "persistence": "p"
       }
     ],
@@ -4165,6 +4177,230 @@
         "udt_name": "timestamp",
         "is_nullable": "NO",
         "column_default": "CURRENT_TIMESTAMP"
+      },
+      {
+        "table": "OfProviderRequestGatePermit",
+        "name": "permitId",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "OfProviderRequestGatePermit",
+        "name": "agencyId",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "OfProviderRequestGatePermit",
+        "name": "creatorId",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "OfProviderRequestGatePermit",
+        "name": "deviceId",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "OfProviderRequestGatePermit",
+        "name": "userId",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "YES",
+        "column_default": null
+      },
+      {
+        "table": "OfProviderRequestGatePermit",
+        "name": "capability",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "OfProviderRequestGatePermit",
+        "name": "grantedAt",
+        "data_type": "timestamp without time zone",
+        "udt_name": "timestamp",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "OfProviderRequestGatePermit",
+        "name": "expiresAt",
+        "data_type": "timestamp without time zone",
+        "udt_name": "timestamp",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "OfProviderRequestGatePermit",
+        "name": "reportUntil",
+        "data_type": "timestamp without time zone",
+        "udt_name": "timestamp",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "OfProviderRequestGatePermit",
+        "name": "retainUntil",
+        "data_type": "timestamp without time zone",
+        "udt_name": "timestamp",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "OfProviderRequestGatePermit",
+        "name": "startedAt",
+        "data_type": "timestamp without time zone",
+        "udt_name": "timestamp",
+        "is_nullable": "YES",
+        "column_default": null
+      },
+      {
+        "table": "OfProviderRequestGatePermit",
+        "name": "canceledAt",
+        "data_type": "timestamp without time zone",
+        "udt_name": "timestamp",
+        "is_nullable": "YES",
+        "column_default": null
+      },
+      {
+        "table": "OfProviderRequestGateRateLimit",
+        "name": "creatorId",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "OfProviderRequestGateRateLimit",
+        "name": "permitId",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "OfProviderRequestGateRateLimit",
+        "name": "agencyId",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "OfProviderRequestGateRateLimit",
+        "name": "deviceId",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "OfProviderRequestGateRateLimit",
+        "name": "userId",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "OfProviderRequestGateRateLimit",
+        "name": "capability",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "OfProviderRequestGateRateLimit",
+        "name": "rawRetryAfter",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "YES",
+        "column_default": null
+      },
+      {
+        "table": "OfProviderRequestGateRateLimit",
+        "name": "firstAcceptedAt",
+        "data_type": "timestamp without time zone",
+        "udt_name": "timestamp",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "OfProviderRequestGateRateLimit",
+        "name": "candidateUntil",
+        "data_type": "timestamp without time zone",
+        "udt_name": "timestamp",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "OfProviderRequestGateRateLimit",
+        "name": "retainUntil",
+        "data_type": "timestamp without time zone",
+        "udt_name": "timestamp",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "OfProviderRequestGateState",
+        "name": "providerCooldownUntil",
+        "data_type": "timestamp without time zone",
+        "udt_name": "timestamp",
+        "is_nullable": "YES",
+        "column_default": null
+      },
+      {
+        "table": "OfProviderRequestGateState",
+        "name": "providerCooldownEventAt",
+        "data_type": "timestamp without time zone",
+        "udt_name": "timestamp",
+        "is_nullable": "YES",
+        "column_default": null
+      },
+      {
+        "table": "OfProviderRequestGateState",
+        "name": "providerCooldownDeviceId",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "YES",
+        "column_default": null
+      },
+      {
+        "table": "OfProviderRequestGateState",
+        "name": "providerCooldownUserId",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "YES",
+        "column_default": null
+      },
+      {
+        "table": "OfProviderRequestGateState",
+        "name": "providerCooldownRetryAfter",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "YES",
+        "column_default": null
+      },
+      {
+        "table": "OfProviderRequestGateState",
+        "name": "providerCooldownPermitId",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "YES",
+        "column_default": null
       }
     ],
     "enums": [],
@@ -6095,6 +6331,22 @@
         "deferrable": false,
         "deferred": false,
         "definition": "PRIMARY KEY (\"batchId\")"
+      },
+      {
+        "table": "OfProviderRequestGatePermit",
+        "name": "OfProviderRequestGatePermit_pkey",
+        "type": "p",
+        "deferrable": false,
+        "deferred": false,
+        "definition": "PRIMARY KEY (\"permitId\")"
+      },
+      {
+        "table": "OfProviderRequestGateRateLimit",
+        "name": "OfProviderRequestGateRateLimit_pkey",
+        "type": "p",
+        "deferrable": false,
+        "deferred": false,
+        "definition": "PRIMARY KEY (\"creatorId\", \"permitId\")"
       }
     ],
     "indexes": [
@@ -7553,6 +7805,42 @@
         "unique": true,
         "keys": "1",
         "options": "0",
+        "expressions": null,
+        "predicate": null
+      },
+      {
+        "table": "OfProviderRequestGatePermit",
+        "name": "OfProviderRequestGatePermit_pkey",
+        "unique": true,
+        "keys": "1",
+        "options": "0",
+        "expressions": null,
+        "predicate": null
+      },
+      {
+        "table": "OfProviderRequestGatePermit",
+        "name": "OfProviderRequestGatePermit_retention_idx",
+        "unique": false,
+        "keys": "10 1",
+        "options": "0 0",
+        "expressions": null,
+        "predicate": null
+      },
+      {
+        "table": "OfProviderRequestGateRateLimit",
+        "name": "OfProviderRequestGateRateLimit_pkey",
+        "unique": true,
+        "keys": "1 2",
+        "options": "0 0",
+        "expressions": null,
+        "predicate": null
+      },
+      {
+        "table": "OfProviderRequestGateRateLimit",
+        "name": "OfProviderRequestGateRateLimit_retention_idx",
+        "unique": false,
+        "keys": "10 1 2",
+        "options": "0 0 0",
         "expressions": null,
         "predicate": null
       }

@@ -7,6 +7,7 @@ const vm = require("node:vm");
 const { createRequire } = require("node:module");
 
 const limits = require("./provider-gate-resource-limits");
+const { PROVIDER_GATE_COOLDOWN_PROTOCOL } = require("./provider-request-credit-authority-service");
 
 function fixture(resourceLimits = limits) {
   let release;
@@ -17,6 +18,7 @@ function fixture(resourceLimits = limits) {
     deviceCreatorBinding: { findFirst: async () => ({ id: "binding" }) },
   };
   const credit = {
+    PROVIDER_GATE_COOLDOWN_PROTOCOL,
     PROVIDER_GATE_PERMIT_TTL_MS: 15000, PROVIDER_GATE_WAITER_LEASE_MS: 20000, PROVIDER_GATE_WAITER_HEARTBEAT_MS: 5000,
     PROVIDER_GATE_FAIRNESS_GENERATION: "creator_provider_gate_v1",
     readProviderGateFairnessAuthority: async () => { await hold; return { activationState: "ACTIVE" }; },

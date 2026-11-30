@@ -3641,6 +3641,12 @@ model OfProviderRequestGateState {
   activeGrantedAt               DateTime?
   activeExpiresAt               DateTime?
   nextAllowedAt                 DateTime?
+  providerCooldownUntil         DateTime?
+  providerCooldownEventAt       DateTime?
+  providerCooldownDeviceId      String?
+  providerCooldownUserId        String?
+  providerCooldownRetryAfter    String?
+  providerCooldownPermitId      String?
   revision                      BigInt    @default(0)
   lastStartedAt                 DateTime?
   lastStartedCreatorId          String?
@@ -3665,6 +3671,39 @@ model OfProviderRequestGateState {
 
   @@index([activeExpiresAt], map: "OfProviderRequestGateState_active_expiry_idx")
   @@index([nextAllowedAt], map: "OfProviderRequestGateState_next_allowed_idx")
+}
+
+model OfProviderRequestGatePermit {
+  permitId    String @id
+  agencyId    String
+  creatorId   String
+  deviceId    String
+  userId      String?
+  capability  String
+  grantedAt   DateTime
+  expiresAt   DateTime
+  reportUntil DateTime
+  retainUntil DateTime
+  startedAt   DateTime?
+  canceledAt  DateTime?
+
+  @@index([retainUntil, permitId], map: "OfProviderRequestGatePermit_retention_idx")
+}
+
+model OfProviderRequestGateRateLimit {
+  creatorId       String
+  permitId        String
+  agencyId        String
+  deviceId        String
+  userId          String
+  capability      String
+  rawRetryAfter   String?
+  firstAcceptedAt DateTime
+  candidateUntil  DateTime
+  retainUntil     DateTime
+
+  @@id([creatorId, permitId])
+  @@index([retainUntil, creatorId, permitId], map: "OfProviderRequestGateRateLimit_retention_idx")
 }
 
 model OfProviderRequestGateWaiter {
