@@ -519,7 +519,8 @@ async function existingFacts(tx, model, creatorId, facts) {
   if (transactions.length) OR.push({ externalTransactionId: { in: transactions } });
   return tx[model].findMany({ where: { creatorId, OR } });
 }
-async function persistFactGroup(tx, { model, facts, job, deviceId, fanRecordIds, now, compareKeys }) {
+async function persistFactGroup(tx, { model, facts, job, deviceId, fanRecordIds, now, compareKeys, subscriptionContext = null }) {
+  if (model === "creatorSubscriptionEvent") return require("./subscription-money-authority-service").persistSubscriptionFacts(tx, { facts, job, deviceId, fanRecordIds, now, context: subscriptionContext, buildData: fact => buildFactData({ fact, job, deviceId, fanRecordIds, now }) });
   if (!facts.length) return { inserted: 0, updated: 0, unchanged: 0, rejected: 0 };
 
   // Collapse duplicate identities inside one page before any database work. The
@@ -741,7 +742,7 @@ function terminalReplayResponse(batch, result, job) {
   };
 }
 
-async function ingestNotificationFacts({ job, deviceId, result, db = prisma, commitGuard = null }) {
+async function ingestNotificationFacts({ job, deviceId, result, db = prisma, commitGuard = null, subscriptionContext = null }) {
   if (!job?.id || !job?.agencyId || !job?.creatorId) throw new Error("Notification facts require a creator-scoped job");
   if (!Array.isArray(result?.events)) {
     throw Object.assign(new Error("Notification events must be an explicit array"), { code: "NOTIFICATION_EVENTS_ARRAY_REQUIRED" });
@@ -938,15 +939,15 @@ async function ingestNotificationFacts({ job, deviceId, result, db = prisma, com
       const previousSubscriptions = groups.subscription.length
         ? await existingFacts(tx, "creatorSubscriptionEvent", job.creatorId, groups.subscription) : [];
       const subscription = await persistFactGroup(tx, {
-        model: "creatorSubscriptionEvent", facts: groups.subscription, job, deviceId, fanRecordIds, now,
+        model: "creatorSubscriptionEvent", facts: groups.subscription, job, deviceId, fanRecordIds, now, subscriptionContext,
         compareKeys: ["fanRecordId", "externalNotificationId", "externalTransactionId", "eventType", "observedPriceCents", "currency", "occurredAt"],
       });
       if (groups.subscription.length
         && tx.creatorSubscriptionState
         && tx.creatorPaidSubscription
         && typeof tx.creatorSubscriptionEvent?.findMany === "function") {
-        const persistedSubscriptions = await existingFacts(tx, "creatorSubscriptionEvent", job.creatorId, groups.subscription);
-        const affectedFanIds = [...new Set([...previousSubscriptions, ...persistedSubscriptions]
+        const persistedSubscriptions = await tx.creatorSubscriptionEvent.findMany({ where: { creatorId: job.creatorId, id: { in: subscription.canonicalIds || [] } } });
+        const affectedFanIds = [...new Set([...previousSubscriptions, ...(subscription.previousRows || []), ...persistedSubscriptions]
           .map(row => row.fanRecordId).filter(Boolean))];
         // Include both former and current owners; one page repairs at most
         // twice its bounded event count, including two events exchanging fans.
@@ -979,8 +980,9 @@ async function ingestNotificationFacts({ job, deviceId, result, db = prisma, com
           const row=!fact.rejected && persisted.find(row=>row.model===models[fact.kind]
             && (input.notificationId ? row.externalNotificationId===String(input.notificationId) : row.externalTransactionId===String(input.transactionId))
             && !transactionIdentityConflict(row,fact));
-          return {notificationId:input.notificationId||null,transactionId:input.transactionId||null,canonicalFactId:row?.id||null,
-            status:row?"FACT_COMMITTED":"REJECTED",reasonCode:row?null:fact.rejected||"FACT_IDENTITY_CONFLICT"};
+          const sub = fact.kind === "subscription" ? subscription.subscriptionDecisions?.find(item => item.identityKey === (input.notificationId ? `notification:${input.notificationId}` : `transaction:${input.transactionId}`)) : null;
+          return {notificationId:input.notificationId||null,transactionId:input.transactionId||null,canonicalFactId:sub?.canonicalEventId || row?.id||null,
+            status:sub?.status === "REJECTED" ? "REJECTED" : row||sub?.canonicalEventId?"FACT_COMMITTED":"REJECTED",reasonCode:sub?.reasonCode || (row?null:fact.rejected||"FACT_IDENTITY_CONFLICT"), ...(sub ? {subscriptionDecision:sub} : {})};
         });
       }
       await require("./notification-fact-receipt-service").capture({ db: tx, job, groups: [
@@ -1050,13 +1052,13 @@ async function ingestNotificationFacts({ job, deviceId, result, db = prisma, com
             : complete ? null : "One or more notification types have partial coverage",
         },
       });
-      return { replayed: false, batch, counts, complete, coverageByType, rowOutcomes };
+      return { replayed: false, batch, counts, complete, coverageByType, rowOutcomes, subscriptionDecisions: subscription.subscriptionDecisions || [] };
     };
     const applied = await runDbTransaction(db, applyFacts, { maxWait: 10_000, timeout: 60_000 });
 
     if (applied.replayed) return applied.response;
     // SQL capture publishes every changed fact with this commit; no best-effort rebuild.
-    return { batchId: applied.batch.id, replayed: false, status: applied.batch.status, ...applied.counts, coverageComplete: applied.complete, coverageByType: applied.coverageByType, ...(applied.rowOutcomes ? {rowOutcomes:applied.rowOutcomes}: {}) };
+    return { batchId: applied.batch.id, replayed: false, status: applied.batch.status, ...applied.counts, coverageComplete: applied.complete, coverageByType: applied.coverageByType, ...(applied.rowOutcomes ? {rowOutcomes:applied.rowOutcomes}: {}), subscriptionDecisions: applied.subscriptionDecisions || [] };
   } catch (error) {
     await db.analyticsIngestBatch.update({
       where: { id: initial.batch.id },

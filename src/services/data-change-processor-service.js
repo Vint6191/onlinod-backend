@@ -46,7 +46,22 @@ async function processLiveNotificationBatch({db: tx, creator, member, device, in
       if (!normalizerUpgrade) throw Object.assign(new Error("Notification upgrade receipt was not committed"), {
         code: "NOTIFICATION_UPGRADE_RECEIPT_REQUIRED", status: 409,
       });
-      return { ...accepted, normalizerUpgrade };
+      const items=[];
+      for(let index=0;index<input.events.length;index++) {
+        const event=input.events[index];
+        if(event.notificationObservation?.category!=="subscriptions")continue;
+        const entry=input.delivery.entries[index];
+        const [receipt]=await tx.$queryRawUnsafe(`SELECT r."subscriptionOutcome",r."sessionId" FROM "CreatorRealtimeReceipt" r JOIN "CreatorRealtimeSession" s ON s.id=r."sessionId"
+          WHERE s."agencyId"=$1 AND s."creatorId"=$2 AND s."deviceId"=$3 AND s.incarnation=$4 AND r.seq=$5`,creator.agencyId,creator.id,device.id,input.delivery.sessionId,entry.seq);
+        if(receipt?.subscriptionOutcome){items.push(receipt.subscriptionOutcome);continue;}
+        const adopted=await require("./subscription-money-authority-service").retainRejectedSubscription(tx,{
+          job:{id:`live_${input.batchId}`,agencyId:creator.agencyId,creatorId:creator.id,sourceJobId:null},
+          source:{...event.notificationObservation,reasonCode:"NOTIFICATION_NORMALIZER_UPGRADE_REQUIRED"},now});
+        const item={...adopted,deliverySeq:entry.seq};
+        if(receipt)await tx.$executeRawUnsafe('UPDATE "CreatorRealtimeReceipt" SET "subscriptionOutcome"=$3::jsonb WHERE "sessionId"=$1 AND seq=$2',receipt.sessionId,entry.seq,JSON.stringify(item));
+        items.push(item);
+      }
+      return { ...accepted, normalizerUpgrade, subscriptionOutcomes:{version:1,items} };
     }
     const grouped = new Map();
     const dates = [];
@@ -76,20 +91,22 @@ async function processLiveNotificationBatch({db: tx, creator, member, device, in
         notificationMode: "catchup",
       },
     };
-        const ingest = async () => {
-          const results = [];
-          if (sourceEvents.length) {
+        const ingestSource = async () => {
             const batches = ["purchases","tips","subscriptions","likes","comments"].map(type => ({ notificationType: type,
               batchKey: `run:${input.batchId}:page:${type}:${crypto.createHash("sha256").update(`${input.batchId}|source|${type}`).digest("hex").slice(0,24)}`,
               events: sourceEvents.filter(event => event.notificationObservation.category === type && event.notificationObservation.disposition === "FACT").map(event => event.notificationFact),
             }));
             const sourceJob = { ...logicalJob, params: { ...logicalJob.params, types: ["purchases","tips","subscriptions","likes","comments"] } };
-            results.push(await sourceLedger.ingestNotificationSourcePage({
+            return sourceLedger.ingestNotificationSourcePage({
               db: tx, job: sourceJob, deviceId: device.id, live: true,
               chunk: { schemaVersion:6, normalizerVersion:sourceLedger.VERSION, collectorVersion:"notifications-history-v9-source-ledger",
                 scanRunId:input.batchId, page:1, observations:sourceEvents.map(event=>event.notificationObservation), batches, processedRows:sourceEvents.length },
-            }));
-          }
+            });
+        };
+        let latestResults = [];
+        const ingest = async () => {
+          const results = [];
+          if (sourceEvents.length) results.push(await ingestSource());
           for (const [type, events] of grouped) {
             const typeHash = crypto.createHash("sha256").update(`${input.batchId}|${type}`).digest("hex").slice(0,24);
             results.push(await ingestNotificationFacts({ db: tx, job: logicalJob, deviceId: device.id,
@@ -103,12 +120,49 @@ async function processLiveNotificationBatch({db: tx, creator, member, device, in
             capturedAt:observedAt,capturedTimes:input.delivery?.entries.map(entry=>entry.capturedAt),now:await dbAuthorityNow({db:tx}) }));
           await recordNotificationSocketEvent({ db:tx, agencyId:creator.agencyId, creatorId:creator.id, deviceId:device.id,
             occurredAt:dates.length ? new Date(Math.max(...dates.map(date=>date.getTime()))) : observedAt });
+          latestResults = results;
           return results;
         };
         if (!input.delivery) return { results: await ingest() };
-        return require("./creator-live-sync-service").acceptDelivery({ db:tx, agencyId:creator.agencyId,
+        const accepted = await require("./creator-live-sync-service").acceptDelivery({ db:tx, agencyId:creator.agencyId,
           creatorId:creator.id, deviceId:device.id, memberId:member.id, accessEpoch:member.accessEpoch,
           delivery:input.delivery, events:input.events, now:await dbAuthorityNow({db:tx}), ingest });
+        const subscriptionIndexes=input.events.flatMap((event,index)=> {
+          const modern=!!event.notificationObservation;
+          const legacy=!event.notificationObservation && normalizeNotificationFact(event,creator.id).sourceType === "subscriptions";
+          return modern||legacy?[index]:[];
+        });
+        const items=[];
+        let decisions=latestResults.flatMap(result=>result.subscriptionOutcomes?.items || result.subscriptionDecisions || []);
+        for(const index of subscriptionIndexes) {
+          const entry=input.delivery.entries[index],event=input.events[index];
+          const [receipt]=await tx.$queryRawUnsafe(`SELECT r."subscriptionOutcome",r."sessionId" FROM "CreatorRealtimeReceipt" r JOIN "CreatorRealtimeSession" s ON s.id=r."sessionId"
+            WHERE s."agencyId"=$1 AND s."creatorId"=$2 AND s."deviceId"=$3 AND s.incarnation=$4 AND r.seq=$5`,creator.agencyId,creator.id,device.id,input.delivery.sessionId,entry.seq);
+          if(receipt?.subscriptionOutcome){items.push(receipt.subscriptionOutcome);continue;}
+          // Legacy receipts prove delivery, not the historic money decision. Adopt
+          // the immutable original evidence through the current safe authority.
+          if(!decisions.length) {
+            if(sourceEvents.length) decisions=(await ingestSource()).subscriptionOutcomes?.items || [];
+            else if(grouped.has("subscriptions")) {
+              const typeHash=crypto.createHash("sha256").update(`${input.batchId}|subscriptions`).digest("hex").slice(0,24);
+              const adoption=await ingestNotificationFacts({db:tx,job:logicalJob,deviceId:device.id,
+                result:{events:grouped.get("subscriptions"),notificationType:"subscriptions",batchKey:`run:${input.batchId}:page:subscriptions:${typeHash}:adopt-v1`,
+                  finalizeCoverage:false,sourceTimezone:input.sourceTimezone,scanRunId:input.batchId,collectorVersion:"notifications-all-v5",schemaVersion:4,coverage:{subscriptions:{status:"partial"}}}});
+              decisions=adoption.subscriptionDecisions || [];
+            }
+          }
+          const key=event.notificationObservation?.identityKey || (event.notificationId ? `notification:${event.notificationId}` : event.transactionId ? `transaction:${event.transactionId}` : null);
+          const modernIndex=sourceEvents.indexOf(event);
+          const legacyIndex=grouped.get("subscriptions")?.indexOf(event) ?? -1;
+          const value=modernIndex >= 0 ? decisions.find(item=>item.ordinal === modernIndex && item.identityKey===key) : decisions[legacyIndex];
+          if(!value && event.notificationObservation && event.notificationObservation.category !== "subscriptions")continue;
+          if(!value)throw Object.assign(new Error("SUBSCRIPTION_OUTCOME_UNAVAILABLE"),{code:"SUBSCRIPTION_OUTCOME_UNAVAILABLE",status:409});
+          const {ordinal,...outcome}=value;
+          const item={...outcome,deliverySeq:entry.seq};
+          if(receipt) await tx.$executeRawUnsafe('UPDATE "CreatorRealtimeReceipt" SET "subscriptionOutcome"=$3::jsonb WHERE "sessionId"=$1 AND seq=$2',receipt.sessionId,entry.seq,JSON.stringify(item));
+          items.push(item);
+        }
+        return {...accepted,subscriptionOutcomes:{version:1,items}};
 }
 
 module.exports = { processLiveNotificationBatch };

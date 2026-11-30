@@ -3,6 +3,7 @@ const { readCampaignRefreshDebt } = require("./campaign-refresh-debt-service");
 const { readWithAnalyticsViewer } = require("./analytics-viewer-read-service");
 const { valueFieldState } = require("./fan-value-field-authority");
 const { dbAuthorityNow } = require("./db-time-authority-service");
+const { readSubscriptionMoneyConflicts } = require("./subscription-money-authority-service");
 const { CAMPAIGN_COVERAGE_SELECT, evaluateCampaignCollectionState, coverageDto } = require("./campaign-freshness-service");
 const DAY = 86400000, UNKNOWN = "unattributed_paid_subscriptions";
 const fault = (code, status = 400) => Object.assign(new Error(code), { code, status });
@@ -55,7 +56,30 @@ async function unsupportedRevenueIds(db, scope, kind, ids, range) {
       AND ${object}=ANY($3::text[]) ${scopeClause} ${window}`, ...params);
   return new Set(rows.map(row => row.objectId));
 }
-async function revenue(db, scope, kind, ids, range) {
+async function moneyConflicts(db, scope, range) {
+  const rows = await readSubscriptionMoneyConflicts({ db, agencyId: scope.agencyId, creatorId: scope.id,
+    from: range.startAt ? new Date(range.startAt) : null, to: range.endAt ? new Date(range.endAt) : null });
+  const ids = [...new Set(rows.map(row => row.sourceId).filter(Boolean))];
+  const sources = ids.length ? await db.trafficSource.findMany({ where: { agencyId: scope.agencyId, creatorId: scope.id, id: { in: ids } }, select: { id: true, sourceType: true } }) : [];
+  const types = new Map(sources.map(row => [row.id, row.sourceType]));
+  return rows.map(row => ({ ...row, sourceType: types.get(row.sourceId) }));
+}
+function conflictCounts(conflicts, kind) {
+  const groups = new Map();
+  for (const row of conflicts) {
+    let key = "";
+    if (kind === "source") key = row.sourceId || "";
+    else if (kind === "type") { key = row.sourceType; if (!key) continue; }
+    else if (kind.startsWith("receiptFan:")) {
+      if ((row.sourceId || "") !== kind.slice("receiptFan:".length)) continue;
+      key = row.fanId;
+    }
+    if (!groups.has(key)) groups.set(key, new Set());
+    groups.get(key).add(row.canonicalEventId);
+  }
+  return groups;
+}
+async function revenue(db, scope, kind, ids, range, conflicts) {
   if (!ids.length) return new Map();
   let values;
   if (range.key === "all") values = await lifetime(db, scope, kind, ids);
@@ -67,7 +91,16 @@ async function revenue(db, scope, kind, ids, range) {
     values = new Map(rows.map(r => [r.objectId, { revenueCents: num(r.revenue), paidSubscriptions: num(r.count) }]));
   }
   const unsupported = await unsupportedRevenueIds(db, scope, kind, ids, range);
-  for (const id of unsupported) values.set(id, { ...values.get(id), revenueCents: null, revenueUnavailableReason: "UNSUPPORTED_CURRENCY" });
+  const counts = conflictCounts(conflicts.filter(row => row.moneyState !== "RECONCILING"), kind);
+  const pendingCounts = conflictCounts(conflicts.filter(row => row.moneyState === "RECONCILING"), kind);
+  for (const id of ids) {
+    const value = values.get(id) || {}, revenueConflictCount = counts.get(id)?.size || 0, revenueReconciliationCount = pendingCounts.get(id)?.size || 0;
+    const knownRevenueCents = unsupported.has(id) ? null : num(value.revenueCents);
+    values.set(id, { ...value, knownRevenueCents, revenueConflictCount, revenueReconciliationCount,
+      revenueCents: revenueConflictCount || revenueReconciliationCount ? null : knownRevenueCents,
+      revenueState: revenueConflictCount ? "CONFLICT" : revenueReconciliationCount ? "RECONCILING" : unsupported.has(id) ? "UNAVAILABLE" : "AVAILABLE",
+      revenueUnavailableReason: unsupported.has(id) ? "UNSUPPORTED_CURRENCY" : revenueConflictCount ? "SUBSCRIPTION_PRICE_CONFLICT" : revenueReconciliationCount ? "SUBSCRIPTION_PRICE_RECONCILING" : null });
+  }
   return values;
 }
 async function costCurrencies(db, scope, types) {
@@ -109,7 +142,7 @@ async function readSnapshot(db, input, reader) {
   return readWithAnalyticsViewer({ ...input, db, permission: "traffic.view" }, async ({ db: tx, creator }) => {
     const now = await dbAuthorityNow({ db: tx });
     const result = await reader(tx, creator, rangeWindow(input.rangeKey, now), now);
-    return { ok: true, contractVersion: 2, creatorId: creator.id, asOf: now.toISOString(), ...result,
+    return { ok: true, contractVersion: 2, subscriptionMoneyIntegrityVersion: 1, creatorId: creator.id, asOf: now.toISOString(), ...result,
       projection: await freshness(tx, creator, now) };
   });
 }
@@ -121,6 +154,7 @@ function rowFor(source, value = {}, rev = {}) {
   return { ...source, currency: supported ? "USD" : null, costCents: cost, costUnavailableReason,
     bucket: "tracked_source", sourceLabel: source.sourceType === "of_campaign" ? "OF campaign / trial" : source.sourceType,
     claimers: num(value.sourceMembers), ...seed(), ...value, paidSubscriptions: num(rev.paidSubscriptions), revenueCents: money,
+    knownRevenueCents: rev.knownRevenueCents ?? money, revenueState: rev.revenueState || "AVAILABLE", revenueConflictCount: num(rev.revenueConflictCount), revenueReconciliationCount: num(rev.revenueReconciliationCount),
     revenueUnavailableReason: rev.revenueUnavailableReason || null, costCurrency: supported ? "USD" : null, roiUnavailableReason,
     roiPercent: comparableCost ? (money - cost) / cost * 100 : null,
     valueRoiPercent: supported && cost > 0 ? (num(value.fanValueCents) - cost) / cost * 100 : null };
@@ -129,31 +163,38 @@ function rowFor(source, value = {}, rev = {}) {
 async function getTrafficOverview(input) {
   const { take, offset, after } = page(input);
   return readSnapshot(input.db, input, async (db, creator, range) => {
+    const conflicts = await moneyConflicts(db, creator, range);
     const sources = await db.trafficSource.findMany({ where: { agencyId: creator.agencyId, creatorId: creator.id, ...(after ? { id: { gt: after } } : {}) },
       orderBy: { id: "asc" }, take: take + 1, skip: offset });
     const visible = sources.slice(0, take), ids = ["", ...visible.map(s => s.id)];
-    const values = await lifetime(db, creator, "source", ids), receipts = await revenue(db, creator, "source", ids, range);
-    const total = (await lifetime(db, creator, "total", [""])).get("") || {}, totalRevenue = (await revenue(db, creator, "total", [""], range)).get("") || {};
+    const values = await lifetime(db, creator, "source", ids), receipts = await revenue(db, creator, "source", ids, range, conflicts);
+    const total = (await lifetime(db, creator, "total", [""])).get("") || {}, totalRevenue = (await revenue(db, creator, "total", [""], range, conflicts)).get("") || {};
     const typeRows = await db.trafficMetric.findMany({ where: { agencyId: creator.agencyId, creatorId: creator.id, kind: "type", period: "*" }, orderBy: { objectId: "asc" }, take: 65 });
     const types = typeRows.slice(0, 64);
     const [typeRevenue, currencies] = await Promise.all([
-      revenue(db, creator, "type", types.map(r => r.objectId), range), costCurrencies(db, creator, types.map(r => r.objectId)),
+      revenue(db, creator, "type", types.map(r => r.objectId), range, conflicts), costCurrencies(db, creator, types.map(r => r.objectId)),
     ]);
     const unknown = receipts.get("") || {};
     const rows = visible.map(s => rowFor(s, values.get(s.id), receipts.get(s.id)));
     const unknownSource = { id: UNKNOWN, sourceType: "paid_unknown", externalId: "unattributed", name: "Paid subscriptions · unknown source", costCents: 0, currency: "USD", isUnattributed: true };
     const unattributed = rowFor(unknownSource, {}, unknown);
-    if (!after && !offset && num(unknown.paidSubscriptions)) rows.unshift(unattributed);
+    if (!after && !offset && (num(unknown.paidSubscriptions) || num(unknown.revenueConflictCount) || num(unknown.revenueReconciliationCount))) rows.unshift(unattributed);
     const lastTrafficJob = await db.jobInstance.findFirst({ where: { agencyId: creator.agencyId, creatorId: creator.id, jobKey: "fetch_campaigns" },
       orderBy: [{ createdAt: "desc" }, { id: "desc" }], select: { id: true, status: true, attempts: true, createdAt: true, completedAt: true, lastError: true, progress: true } });
-    return { range, totals: { ...seed(), ...total, ...costDto(total, currencies.total), subscriptionRevenueCents: revenueAmount(totalRevenue),
-      revenueUnavailableReason: totalRevenue.revenueUnavailableReason || null,
+    return { range, totals: { ...seed(), ...total, ...costDto(total, currencies.total), revenueCents: revenueAmount(totalRevenue), knownRevenueCents: totalRevenue.knownRevenueCents, subscriptionRevenueCents: revenueAmount(totalRevenue),
+      knownSubscriptionRevenueCents: totalRevenue.knownRevenueCents, revenueState: totalRevenue.revenueState,
+      revenueConflictCount: num(totalRevenue.revenueConflictCount), revenueReconciliationCount: num(totalRevenue.revenueReconciliationCount), revenueUnavailableReason: totalRevenue.revenueUnavailableReason || null,
       paidSubscriptions: num(totalRevenue.paidSubscriptions), sources: num(total.sources), sourceMembers: num(total.sourceMembers),
       unattributedRevenueCents: revenueAmount(unknown), unattributedPaidSubscriptions: num(unknown.paidSubscriptions),
-      trackedRevenueCents: revenueAmount(totalRevenue) === null || revenueAmount(unknown) === null ? null : revenueAmount(totalRevenue) - revenueAmount(unknown),
+      knownUnattributedRevenueCents: unknown.knownRevenueCents, unattributedRevenueConflictCount: num(unknown.revenueConflictCount), unattributedRevenueReconciliationCount: num(unknown.revenueReconciliationCount),
+      trackedRevenueConflictCount: num(totalRevenue.revenueConflictCount) - num(unknown.revenueConflictCount),
+      trackedRevenueReconciliationCount: num(totalRevenue.revenueReconciliationCount) - num(unknown.revenueReconciliationCount),
+      knownTrackedRevenueCents: totalRevenue.knownRevenueCents === null || unknown.knownRevenueCents === null ? null : totalRevenue.knownRevenueCents - unknown.knownRevenueCents,
+      trackedRevenueCents: num(totalRevenue.revenueConflictCount) > num(unknown.revenueConflictCount) || num(totalRevenue.revenueReconciliationCount) > num(unknown.revenueReconciliationCount) || totalRevenue.knownRevenueCents === null || unknown.knownRevenueCents === null ? null : totalRevenue.knownRevenueCents - unknown.knownRevenueCents,
       trackedPaidSubscriptions: num(totalRevenue.paidSubscriptions) - num(unknown.paidSubscriptions) },
     sources: rows, unattributed, buckets: types.map(r => ({ key: r.objectId, label: r.objectId, ...metricNumbers(r.metrics), ...costDto(r.metrics, currencies.types.get(r.objectId)), claimers: num(r.metrics.sourceMembers),
-      revenueCents: revenueAmount(typeRevenue.get(r.objectId)), revenueUnavailableReason: typeRevenue.get(r.objectId)?.revenueUnavailableReason || null, paidSubscriptions: num(typeRevenue.get(r.objectId)?.paidSubscriptions) })),
+      knownRevenueCents: typeRevenue.get(r.objectId)?.knownRevenueCents ?? null, revenueState: typeRevenue.get(r.objectId)?.revenueState || "AVAILABLE",
+      revenueConflictCount: num(typeRevenue.get(r.objectId)?.revenueConflictCount), revenueReconciliationCount: num(typeRevenue.get(r.objectId)?.revenueReconciliationCount), revenueCents: revenueAmount(typeRevenue.get(r.objectId)), revenueUnavailableReason: typeRevenue.get(r.objectId)?.revenueUnavailableReason || null, paidSubscriptions: num(typeRevenue.get(r.objectId)?.paidSubscriptions) })),
     bucketsTruncated: typeRows.length > 64, lastTrafficJob,
     pagination: { limit: take, offset, hasMore: sources.length > take, nextCursor: sources.length > take ? visible.at(-1).id : null, total: num(total.sources) } };
   });
@@ -176,7 +217,8 @@ async function getTrafficSourceMembers(input) {
     const identities = new Map(fans.map(f => [f.onlyFansUserId, f]));
     const vals = await db.creatorFanValueCurrent.findMany({ where: { agencyId: creator.agencyId, creatorId: creator.id, fanRecordId: { in: fans.map(f => f.id) } } });
     const valueMap = new Map(vals.map(v => [v.fanRecordId, v]));
-    const paid = await revenue(db, creator, "receiptFan:" + key, fanIds, range);
+    const conflicts = await moneyConflicts(db, creator, range);
+    const paid = await revenue(db, creator, "receiptFan:" + key, fanIds, range, conflicts);
     const value = (await lifetime(db, creator, "source", [key])).get(key) || {};
     const members = visible.map(row => {
       const fan = identities.get(row.fanId), val = valueMap.get(fan?.id), fieldState = valueFieldState(val, now), available = fieldState.known;
@@ -192,7 +234,9 @@ async function getTrafficSourceMembers(input) {
         fieldAuthority: fieldState.authority, fieldFreshness: fieldState.fields,
         lastValueFetchedAt: fieldState.fields.platformReportedTotalSpendCents.observedAt, pendingValue: !available || num(row.projectionMetrics?.valuePendingMembers) > 0,
         firstSeenAt: row.firstSeenAt || null, lastSeenAt: row.lastSeenAt || null, claimedAt: row.claimedAt || null, convertedAt: row.convertedAt || null,
-        ledgerSubscriptions: num(paid.get(row.fanId)?.paidSubscriptions), ledgerRevenueCents: revenueAmount(paid.get(row.fanId)), revenueUnavailableReason: paid.get(row.fanId)?.revenueUnavailableReason || null };
+        ledgerSubscriptions: num(paid.get(row.fanId)?.paidSubscriptions), ledgerRevenueCents: revenueAmount(paid.get(row.fanId)),
+        knownLedgerRevenueCents: paid.get(row.fanId)?.knownRevenueCents ?? null, revenueState: paid.get(row.fanId)?.revenueState || "AVAILABLE",
+        revenueConflictCount: num(paid.get(row.fanId)?.revenueConflictCount), revenueReconciliationCount: num(paid.get(row.fanId)?.revenueReconciliationCount), revenueUnavailableReason: paid.get(row.fanId)?.revenueUnavailableReason || null };
     });
     const componentTotals = Object.fromEntries([['messages','Messages'],['tips','Tips'],['subscribes','Subscribes'],['posts','Posts'],['streams','Streams']].flatMap(([name,metric]) => {
       const known = num(value[`value${metric}Cents`]);

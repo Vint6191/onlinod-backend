@@ -99,7 +99,7 @@ function normalizeObservation(input) {
   const evidence = input.sourceEvidence;
   if (!evidence || typeof evidence !== "object" || Array.isArray(evidence) || Buffer.byteLength(stable(evidence)) > 16384) fail("NOTIFICATION_EVIDENCE_INVALID");
   if (containsNullCharacter(evidence)) fail("NOTIFICATION_EVIDENCE_INVALID");
-  const allowed = new Set(["id", "type", "subType", "eventType", "action", "createdAt", "timestamp", "occurredAt", "amount", "price", "amountCents", "currency", "messageId", "postId", "commentId", "isDeleted", "postDeleted", "targetState", "replacePairs", "user", "text", "title", "body", "truncated"]);
+  const allowed = new Set(["id", "type", "subType", "eventType", "action", "createdAt", "timestamp", "occurredAt", "amount", "price", "amountCents", "currency", "messageId", "postId", "commentId", "isDeleted", "postDeleted", "targetState", "replacePairs", "user", "text", "title", "body", "truncated", "updatedAt", "sourceUpdatedAt", "providerRevisionAt", "providerRevisionSource", "providerTransactionId", "providerTransactionAmountCents", "providerTransactionCurrency", "observedAmountCents", "observedCurrency"]);
   if (Object.keys(evidence).some(key => !allowed.has(key))) fail("NOTIFICATION_EVIDENCE_INVALID");
   for (const [key, value] of Object.entries(evidence)) {
     if (key === "user") {
@@ -126,6 +126,8 @@ function normalizeObservation(input) {
   }
   return {
     ...row,
+    ...(input.subscriptionEvidenceVersion === 1 ? { subscriptionEvidenceVersion: 1, providerRevision: input.providerRevision || null } : {}),
+    ...(input.observedMoney?.version === 1 ? {observedMoney:input.observedMoney} : {}),
     normalizerVersion: VERSION,
     sourceEvidence: evidence,
     sourceChecksum: hash(input)
@@ -135,7 +137,15 @@ function normalizeObservation(input) {
 // Reclassify only an exact creator + notification identity with notification-only
 // provenance. Independently reconciled money/manual attribution is a review conflict.
 async function repairFormerFacts(db, job, row, now, apply = false, formerFacts = null) {
-  if (!row.notificationId || !["FACT", "INFORMATION", "UNRESOLVED"].includes(row.disposition)) return null;
+  if (!row.notificationId) return null;
+  // A new classification is only another observation of the same provider ID.
+  // It is not authority to delete an established subscription or its money.
+  if (row.category !== "subscriptions" || row.disposition === "INFORMATION") {
+    const subscription = formerFacts ? formerFacts.get("creatorSubscriptionEvent").get(row.notificationId)
+      : await db.creatorSubscriptionEvent.findUnique({where:{creatorId_externalNotificationId:{creatorId:job.creatorId,externalNotificationId:row.notificationId}}});
+    if (subscription) return "SUBSCRIPTION_RECLASSIFICATION_CONFLICT";
+  }
+  if (!["FACT", "INFORMATION", "UNRESOLVED"].includes(row.disposition)) return null;
   const former = [];
   for (const [category, model] of Object.entries(categories)) {
     if (category === row.category && row.disposition !== "INFORMATION") continue;
@@ -350,11 +360,33 @@ async function ingestNotificationSourcePage({
     });
     if (prior) {
       if (prior.payloadChecksum !== checksum) fail("ANALYTICS_INGEST_IDEMPOTENCY_CONFLICT");
-      if (["COMMITTED", "PARTIAL"].includes(prior.status)) return {
-        replayed: true,
-        status: prior.status,
-        batchId: prior.id
-      };
+      if (["COMMITTED", "PARTIAL"].includes(prior.status)) {
+        const [retainedPageReceipt] = await tx.$queryRawUnsafe('SELECT outcomes FROM "CreatorSubscriptionPageReceipt" WHERE "batchId"=$1',prior.id);
+        let subscriptionOutcomes = retainedPageReceipt?.outcomes;
+        if (!subscriptionOutcomes) {
+          const adoptionOutcomes = new Map(), adoptionNow = await dbAuthorityNow({db:tx});
+          for (const batch of batches.filter(item => item.notificationType === "subscriptions")) {
+            if (!batch.events.length) continue;
+            const adopted = await ingestNotificationFacts({db:tx,job,deviceId,
+              subscriptionContext:{verifiedSource:true,live,sourcePhase:chunk.sourcePhase,observations:rows},
+              result:{events:batch.events,notificationType:"subscriptions",batchKey:batch.batchKey+":adoption-v1",finalizeCoverage:false,
+                sourceTimezone:"UTC",scanRunId:chunk.scanRunId,collectorVersion:COLLECTOR,schemaVersion:6,coverage:{subscriptions:{status:"partial"}}}});
+            for (const item of adopted.rowOutcomes || []) if (item.subscriptionDecision) adoptionOutcomes.set(item.subscriptionDecision.identityKey,item.subscriptionDecision);
+          }
+          const items=[];
+          for(let ordinal=0;ordinal<rows.length;ordinal++) {
+            const row=rows[ordinal];
+            const former = row.category !== "subscriptions" && await require("./subscription-money-authority-service").retainSubscriptionReclassification(tx,{job,source:row,now:adoptionNow});
+            if(row.category!=="subscriptions" && !former)continue;
+            const item=former || adoptionOutcomes.get(row.identityKey) || await require("./subscription-money-authority-service").retainRejectedSubscription(tx,{job,source:row,now:adoptionNow});
+            // This is a new adoption decision, never a claim about the lost legacy ACK.
+            items.push({...item,ordinal,adopted:true});
+          }
+          subscriptionOutcomes={version:1,items};
+          await tx.$executeRawUnsafe('INSERT INTO "CreatorSubscriptionPageReceipt"("batchId",outcomes) VALUES($1,$2::jsonb)',prior.id,JSON.stringify(subscriptionOutcomes));
+        }
+        return {replayed:true,status:prior.status,batchId:prior.id,subscriptionOutcomes};
+      }
       fail("NOTIFICATION_SOURCE_RECEIPT_INCOMPLETE");
     }
     const now = await dbAuthorityNow({
@@ -399,6 +431,7 @@ async function ingestNotificationSourcePage({
         db: tx,
         job,
         deviceId,
+        subscriptionContext: {verifiedSource:true,live,sourcePhase:chunk.sourcePhase,observations:rows},
         result: {
           events: accepted,
           notificationType: batch.notificationType,
@@ -423,6 +456,16 @@ async function ingestNotificationSourcePage({
         ...ledger
       });
     }
+    const subscriptionItems=[];
+    for(let ordinal=0;ordinal<rows.length;ordinal++) {
+      const row=rows[ordinal], persisted=outcomes.get(row.identityKey);
+      const former=persisted?.reasonCode === "SUBSCRIPTION_RECLASSIFICATION_CONFLICT"
+        && await require("./subscription-money-authority-service").retainSubscriptionReclassification(tx,{job,source:row,now});
+      if(row.category!=="subscriptions" && !former)continue;
+      const item=former || persisted?.subscriptionDecision || await require("./subscription-money-authority-service").retainRejectedSubscription(tx,{job,source:row,now});
+      subscriptionItems.push({...item,ordinal});
+    }
+    const subscriptionOutcomes={version:1,items:subscriptionItems};
     const auditItems = [],
       newEvents = [],
       changedEvents = [],
@@ -443,8 +486,9 @@ async function ingestNotificationSourcePage({
         const conflict = await repairFormerFacts(tx, job, row, now, true, formerFacts);
         if (conflict) fail(conflict);
       }
+      const {providerRevision,subscriptionEvidenceVersion,observedMoney,...storedRow}=row;
       const data = {
-        ...row,
+        ...storedRow,
         reasonCode,
         disposition: rejected ? "REJECTED" : row.disposition,
         persistenceStatus,
@@ -559,6 +603,7 @@ async function ingestNotificationSourcePage({
         lastErrorCode: rejectedRows ? "NOTIFICATION_ROWS_REJECTED" : null
       }
     });
+    await tx.$executeRawUnsafe('INSERT INTO "CreatorSubscriptionPageReceipt"("batchId",outcomes) VALUES($1,$2::jsonb)',receipt.id,JSON.stringify(subscriptionOutcomes));
     let notificationState = null;
     if (!live) {
       await require("./notification-scan-control-service").recordNotificationScanItems({
@@ -590,6 +635,7 @@ async function ingestNotificationSourcePage({
       observed: rows.length,
       rejected: rejectedRows,
       batches: ledgers,
+      subscriptionOutcomes,
       ...(notificationState?.frontierReceipt ? { notificationFrontier: notificationState.frontierReceipt } : {})
     };
   }, {

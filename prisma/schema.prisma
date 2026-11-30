@@ -462,6 +462,8 @@ model TeamMemberFunction {
 }
 
 model CreatorAccount {
+  subscriptionMoneyIdentities CreatorSubscriptionIdentity[]
+  subscriptionMoneyObservations CreatorSubscriptionObservation[]
   fanLtvStates FanLtvState[]
 
  dialogRecoveryRequests CreatorDialogRecoveryRequest[]
@@ -2371,6 +2373,8 @@ model AnalyticsIngestBatch {
   createdAt        DateTime              @default(now())
   updatedAt        DateTime              @updatedAt
 
+  subscriptionReceipt CreatorSubscriptionPageReceipt?
+
   creator      CreatorAccount      @relation(fields: [agencyId, creatorId], references: [agencyId, id], onDelete: Cascade)
   sourceDevice WorkerDevice?       @relation(fields: [sourceDeviceId], references: [id], onDelete: SetNull)
   sourceJob    JobInstance?        @relation(fields: [sourceJobId], references: [id], onDelete: SetNull)
@@ -2383,6 +2387,15 @@ model AnalyticsIngestBatch {
   @@index([dataType, completedAt, id], map: "AnalyticsIngestBatch_retention_idx")
   @@index([sourceJobId, dataType, id], map: "AnalyticsIngestBatch_publication_idx")
 
+}
+
+/// Immutable semantic decisions for one committed notification source page.
+/// Tenant scope and payload checksum are inherited from the parent batch.
+model CreatorSubscriptionPageReceipt {
+  batchId   String   @id
+  outcomes  Json
+  createdAt DateTime @default(now())
+  batch AnalyticsIngestBatch @relation(fields: [batchId], references: [id], onDelete: Cascade, map: "CreatorSubscriptionPageReceipt_batch_fkey")
 }
 
 model AnalyticsCoverage {
@@ -3036,6 +3049,16 @@ model CreatorSubscriptionEvent {
   createdAt                DateTime                     @default(now())
   updatedAt                DateTime                     @updatedAt
 
+  stableIdentityKind      String?
+  stableIdentityValue     String?
+  stableIdentityLifecycle String?
+  moneyAuthorityKind      String   @default("LEGACY")
+  moneyAuthorityAt        DateTime?
+  moneyAuthorityId        String?
+  moneyConflict           Boolean  @default(false)
+  moneyConflictAt         DateTime?
+  moneyIdentities         CreatorSubscriptionIdentity[]
+
   creator              CreatorAccount            @relation(fields: [agencyId, creatorId], references: [agencyId, id], onDelete: Cascade)
   fan                  CreatorFan?               @relation(fields: [creatorId, fanRecordId], references: [creatorId, id], onDelete: NoAction)
   sourceDevice         WorkerDevice?             @relation("CreatorSubscriptionEventCollectedByDevice", fields: [sourceDeviceId], references: [id], onDelete: SetNull)
@@ -3055,6 +3078,45 @@ model CreatorSubscriptionEvent {
   @@index([sourceJobId])
   @@index([agencyId, creatorId, sourceJobId, id], map: "CreatorSubscriptionEvent_consequence_job_cursor_idx")
   @@index([agencyId, creatorId, createdAt, id], map: "CreatorSubscriptionEvent_history_repair_cursor_idx")
+}
+
+model CreatorSubscriptionIdentity {
+  id String @id
+  agencyId String
+  creatorId String
+  identityKind String
+  identityValue String
+  lifecycle String @default("")
+  canonicalEventId String
+  createdAt DateTime @default(now())
+  creator CreatorAccount @relation(fields:[agencyId,creatorId], references:[agencyId,id], onDelete:Cascade)
+  event CreatorSubscriptionEvent @relation(fields:[creatorId,canonicalEventId], references:[creatorId,id], onDelete:Cascade)
+  @@unique([creatorId,identityKind,identityValue,lifecycle], map:"CreatorSubscriptionIdentity_scope_key")
+  @@index([creatorId,canonicalEventId], map:"CreatorSubscriptionIdentity_event_idx")
+}
+
+model CreatorSubscriptionObservation {
+  id String @id
+  agencyId String
+  creatorId String
+  canonicalEventId String?
+  observationKey String
+  identityKey String
+  amountCents Int?
+  currency String?
+  eventType String?
+  providerRevision Json?
+  evidence Json
+  outcome String
+  reasonCode String?
+  canonicalAmountCents Int?
+  moneyConflict Boolean @default(false)
+  sourceJobId String?
+  firstObservedAt DateTime @default(now())
+  resolvedAt DateTime?
+  resolvedByObservationId String?
+  creator CreatorAccount @relation(fields:[agencyId,creatorId], references:[agencyId,id], onDelete:Cascade)
+  @@unique([creatorId,observationKey], map:"CreatorSubscriptionObservation_identity_key")
 }
 
 model CreatorSubscriptionState {
@@ -6565,6 +6627,7 @@ model CreatorRealtimeSession {
   resolvedLossRevision Int @default(0)
 }
 model CreatorRealtimeReceipt {
+  subscriptionOutcome Json?
   sessionId String
   seq BigInt
   digest String

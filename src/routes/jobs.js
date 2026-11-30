@@ -161,6 +161,7 @@ const leaseMutationSchema = z.object({
   continuation: z.unknown().optional(),
   chunkResult: z.unknown().optional(),
   expectedContinuation: z.unknown().optional(),
+  subscriptionOutcomeVersion: z.literal(1).optional(),
 });
 
 
@@ -329,9 +330,15 @@ router.post("/:id/observation-token", async (req, res, next) => {
   }
 });
 
-router.post("/:id/progress", async (req, res, next) => {
+let handleJobProgress;
+router.post("/:id/progress", handleJobProgress = async (req, res, next) => {
   try {
     const input = leaseMutationSchema.parse(req.body);
+    if (req.route?.path === "/:id/progress-subscriptions-v1" && (input.subscriptionOutcomeVersion !== 1
+      || input.chunkResult?.subscriptionOutcomeVersion !== 1
+      || input.chunkResult?.kind !== "notification_facts_page_all")) {
+      return res.status(426).json({ ok: false, code: "SUBSCRIPTION_OUTCOME_PROTOCOL_REQUIRED" });
+    }
     const lease = await progressJob({
       jobId: req.params.id,
       userId: actorUserId(req),
@@ -351,6 +358,8 @@ router.post("/:id/progress", async (req, res, next) => {
     try { return leaseError(res, error); } catch (unhandled) { return next(unhandled); }
   }
 });
+
+router.post("/:id/progress-subscriptions-v1", handleJobProgress);
 
 router.post("/:id/complete", async (req, res, next) => {
   try {

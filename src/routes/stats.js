@@ -219,6 +219,7 @@ const liveNotificationSchema = z.object({
   sourceTimezone: z.literal("UTC").default("UTC"),
   events: z.array(z.record(z.unknown())).min(1).max(100),
   normalizerUpgradeProtocol: z.literal(1).optional(),
+  subscriptionOutcomeVersion: z.literal(1).optional(),
   delivery: z.object({ version: z.literal(1), sessionId: z.string().min(16).max(80),
     entries: z.array(z.object({ seq: z.number().int().positive().max(Number.MAX_SAFE_INTEGER), capturedAt: z.string().datetime({offset:true}) })).min(1).max(100) }).optional(),
 });
@@ -497,9 +498,37 @@ async function entityChangeRead(req, res, current) {
 router.get("/creators/:creatorId/entity-changes/current", (req,res) => entityChangeRead(req,res,true));
 router.get("/creators/:creatorId/entity-changes", (req,res) => entityChangeRead(req,res,false));
 
-router.post("/creators/:creatorId/notifications/live", async (req, res) => {
+// Read only: recover the exact durable source-page decision after a lost ACK.
+router.get("/creators/:creatorId/notifications/outcomes", async (req, res) => {
+  try {
+    const input = z.object({
+      jobId: z.string().min(1).max(220),
+      scanRunId: z.string().min(1).max(220),
+      page: z.coerce.number().int().positive().max(2147483647),
+      payloadChecksum: z.string().regex(/^[a-f0-9]{64}$/),
+    }).parse(req.query);
+    const ctx = await loadCreatorWithAccess(req, res, String(req.params.creatorId || ""));
+    if (!ctx) return;
+    const subscriptionOutcomes = await require("../services/subscription-money-authority-service").readSubscriptionPageOutcomes({
+      db: prisma, agencyId: ctx.creator.agencyId, creatorId: ctx.creator.id, ...input, expectedPayloadChecksum: input.payloadChecksum,
+    });
+    if (!subscriptionOutcomes) return res.status(409).json({ ok: false, code: "SUBSCRIPTION_OUTCOME_UNAVAILABLE" });
+    return res.json({ ok: true, creatorId: ctx.creator.id, payloadChecksum: input.payloadChecksum, subscriptionOutcomes });
+  } catch (error) {
+    if (error?.issues) return validationError(res, error);
+    return res.status(Number(error?.status) || 500).json({ ok: false, code: error?.code || "SUBSCRIPTION_OUTCOME_LOOKUP_FAILED" });
+  }
+});
+
+// A versioned write path fails before mutation on an older server. Both paths
+// share the same canonical decision; existing Desktop versions keep delivering.
+let handleLiveNotifications;
+router.post("/creators/:creatorId/notifications/live", handleLiveNotifications = async (req, res) => {
   try {
     const input = liveNotificationSchema.parse(req.body || {});
+    if (req.route?.path === "/creators/:creatorId/notifications/live-v2" && input.subscriptionOutcomeVersion !== 1) {
+      return res.status(426).json({ ok: false, code: "SUBSCRIPTION_OUTCOME_PROTOCOL_REQUIRED" });
+    }
     const ctx = await loadCreatorWithAccess(req, res, String(req.params.creatorId || ""));
     if (!ctx) return;
     // Live websocket facts are reported by the authenticated device that owns
@@ -572,6 +601,8 @@ router.post("/creators/:creatorId/notifications/live", async (req, res) => {
     return res.status(Number(error?.status) || 500).json({ ok: false, code: error?.code || "LIVE_NOTIFICATION_INGEST_FAILED", error: error?.message || "Failed" });
   }
 });
+
+router.post("/creators/:creatorId/notifications/live-v2", handleLiveNotifications);
 
 
 module.exports = router;

@@ -1,5 +1,5 @@
 {
-  "version": "nod_current_v44_custom_delivery_message_history",
+  "version": "nod_current_v45_subscription_money_authority",
   "migrations": [
     {
       "migration": "20261014000000_notification_source_ledger",
@@ -196,6 +196,10 @@
     {
       "migration": "20261128120000_custom_delivery_message_history",
       "checksum": "3cb2fc32b80ba923bffa1c9541c7af0b8ff60ecfdac0f5ddb3ccc4a590ea09a9"
+    },
+    {
+      "migration": "20261130000000_subscription_money_authority",
+      "checksum": "c78c7dbad8cdeece2ef8933340e5563cb41420d514c88b147bf39311183f97da"
     }
   ],
   "extension": {
@@ -370,6 +374,18 @@
       },
       {
         "name": "CreatorMediaMessageEvidence",
+        "persistence": "p"
+      },
+      {
+        "name": "CreatorSubscriptionIdentity",
+        "persistence": "p"
+      },
+      {
+        "name": "CreatorSubscriptionObservation",
+        "persistence": "p"
+      },
+      {
+        "name": "CreatorSubscriptionPageReceipt",
         "persistence": "p"
       }
     ],
@@ -3837,6 +3853,318 @@
         "udt_name": "bool",
         "is_nullable": "NO",
         "column_default": "true"
+      },
+      {
+        "table": "CreatorRealtimeReceipt",
+        "name": "subscriptionOutcome",
+        "data_type": "jsonb",
+        "udt_name": "jsonb",
+        "is_nullable": "YES",
+        "column_default": null
+      },
+      {
+        "table": "CreatorSubscriptionEvent",
+        "name": "stableIdentityKind",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "YES",
+        "column_default": null
+      },
+      {
+        "table": "CreatorSubscriptionEvent",
+        "name": "stableIdentityValue",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "YES",
+        "column_default": null
+      },
+      {
+        "table": "CreatorSubscriptionEvent",
+        "name": "stableIdentityLifecycle",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "YES",
+        "column_default": null
+      },
+      {
+        "table": "CreatorSubscriptionEvent",
+        "name": "moneyAuthorityKind",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "NO",
+        "column_default": "'LEGACY'::text"
+      },
+      {
+        "table": "CreatorSubscriptionEvent",
+        "name": "moneyAuthorityAt",
+        "data_type": "timestamp without time zone",
+        "udt_name": "timestamp",
+        "is_nullable": "YES",
+        "column_default": null
+      },
+      {
+        "table": "CreatorSubscriptionEvent",
+        "name": "moneyAuthorityId",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "YES",
+        "column_default": null
+      },
+      {
+        "table": "CreatorSubscriptionEvent",
+        "name": "moneyConflict",
+        "data_type": "boolean",
+        "udt_name": "bool",
+        "is_nullable": "NO",
+        "column_default": "false"
+      },
+      {
+        "table": "CreatorSubscriptionEvent",
+        "name": "moneyConflictAt",
+        "data_type": "timestamp without time zone",
+        "udt_name": "timestamp",
+        "is_nullable": "YES",
+        "column_default": null
+      },
+      {
+        "table": "CreatorSubscriptionIdentity",
+        "name": "id",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "CreatorSubscriptionIdentity",
+        "name": "agencyId",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "CreatorSubscriptionIdentity",
+        "name": "creatorId",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "CreatorSubscriptionIdentity",
+        "name": "identityKind",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "CreatorSubscriptionIdentity",
+        "name": "identityValue",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "CreatorSubscriptionIdentity",
+        "name": "lifecycle",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "NO",
+        "column_default": "''::text"
+      },
+      {
+        "table": "CreatorSubscriptionIdentity",
+        "name": "canonicalEventId",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "CreatorSubscriptionIdentity",
+        "name": "createdAt",
+        "data_type": "timestamp without time zone",
+        "udt_name": "timestamp",
+        "is_nullable": "NO",
+        "column_default": "CURRENT_TIMESTAMP"
+      },
+      {
+        "table": "CreatorSubscriptionObservation",
+        "name": "id",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "CreatorSubscriptionObservation",
+        "name": "agencyId",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "CreatorSubscriptionObservation",
+        "name": "creatorId",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "CreatorSubscriptionObservation",
+        "name": "canonicalEventId",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "YES",
+        "column_default": null
+      },
+      {
+        "table": "CreatorSubscriptionObservation",
+        "name": "observationKey",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "CreatorSubscriptionObservation",
+        "name": "identityKey",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "CreatorSubscriptionObservation",
+        "name": "amountCents",
+        "data_type": "integer",
+        "udt_name": "int4",
+        "is_nullable": "YES",
+        "column_default": null
+      },
+      {
+        "table": "CreatorSubscriptionObservation",
+        "name": "currency",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "YES",
+        "column_default": null
+      },
+      {
+        "table": "CreatorSubscriptionObservation",
+        "name": "eventType",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "YES",
+        "column_default": null
+      },
+      {
+        "table": "CreatorSubscriptionObservation",
+        "name": "providerRevision",
+        "data_type": "jsonb",
+        "udt_name": "jsonb",
+        "is_nullable": "YES",
+        "column_default": null
+      },
+      {
+        "table": "CreatorSubscriptionObservation",
+        "name": "evidence",
+        "data_type": "jsonb",
+        "udt_name": "jsonb",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "CreatorSubscriptionObservation",
+        "name": "outcome",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "CreatorSubscriptionObservation",
+        "name": "reasonCode",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "YES",
+        "column_default": null
+      },
+      {
+        "table": "CreatorSubscriptionObservation",
+        "name": "canonicalAmountCents",
+        "data_type": "integer",
+        "udt_name": "int4",
+        "is_nullable": "YES",
+        "column_default": null
+      },
+      {
+        "table": "CreatorSubscriptionObservation",
+        "name": "moneyConflict",
+        "data_type": "boolean",
+        "udt_name": "bool",
+        "is_nullable": "NO",
+        "column_default": "false"
+      },
+      {
+        "table": "CreatorSubscriptionObservation",
+        "name": "sourceJobId",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "YES",
+        "column_default": null
+      },
+      {
+        "table": "CreatorSubscriptionObservation",
+        "name": "firstObservedAt",
+        "data_type": "timestamp without time zone",
+        "udt_name": "timestamp",
+        "is_nullable": "NO",
+        "column_default": "CURRENT_TIMESTAMP"
+      },
+      {
+        "table": "CreatorSubscriptionObservation",
+        "name": "resolvedAt",
+        "data_type": "timestamp without time zone",
+        "udt_name": "timestamp",
+        "is_nullable": "YES",
+        "column_default": null
+      },
+      {
+        "table": "CreatorSubscriptionObservation",
+        "name": "resolvedByObservationId",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "YES",
+        "column_default": null
+      },
+      {
+        "table": "CreatorSubscriptionPageReceipt",
+        "name": "batchId",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "CreatorSubscriptionPageReceipt",
+        "name": "outcomes",
+        "data_type": "jsonb",
+        "udt_name": "jsonb",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "CreatorSubscriptionPageReceipt",
+        "name": "createdAt",
+        "data_type": "timestamp without time zone",
+        "udt_name": "timestamp",
+        "is_nullable": "NO",
+        "column_default": "CURRENT_TIMESTAMP"
       }
     ],
     "enums": [],
@@ -4006,6 +4334,11 @@
         "name": "onlinod_usd_transaction_supported_v1",
         "args": "p_agency text, p_creator text, p_transaction text",
         "hash": "56dccd459cecd71aa1f3bd0b0026a2652c917f2676121b3b6ee34ea1bc464b89"
+      },
+      {
+        "name": "onlinod_subscription_page_receipt_immutable_v1",
+        "args": "",
+        "hash": "f05ddb3f0bddc5ab8d8a93f69f179b033332676ad45c4a45dc36cefa9c8554ee"
       }
     ],
     "triggers": [
@@ -4520,6 +4853,14 @@
         "definition": "CREATE TRIGGER \"TrafficSource_01_usd_guard\" BEFORE INSERT OR UPDATE ON public.\"TrafficSource\" FOR EACH ROW EXECUTE FUNCTION onlinod_usd_currency_guard_v1('source')",
         "args": "736f7572636500",
         "function": "onlinod_usd_currency_guard_v1"
+      },
+      {
+        "table": "CreatorSubscriptionPageReceipt",
+        "name": "CreatorSubscriptionPageReceipt_immutable_v1",
+        "type": 19,
+        "definition": "CREATE TRIGGER \"CreatorSubscriptionPageReceipt_immutable_v1\" BEFORE UPDATE ON public.\"CreatorSubscriptionPageReceipt\" FOR EACH ROW EXECUTE FUNCTION onlinod_subscription_page_receipt_immutable_v1()",
+        "args": "",
+        "function": "onlinod_subscription_page_receipt_immutable_v1"
       }
     ],
     "constraints": [
@@ -5666,6 +6007,94 @@
         "deferrable": false,
         "deferred": false,
         "definition": "PRIMARY KEY (\"creatorId\", \"sourceKey\", \"messageId\")"
+      },
+      {
+        "table": "CreatorSubscriptionIdentity",
+        "name": "CreatorSubscriptionIdentity_creator_fkey",
+        "type": "f",
+        "deferrable": false,
+        "deferred": false,
+        "definition": "FOREIGN KEY (\"agencyId\", \"creatorId\") REFERENCES \"CreatorAccount\"(\"agencyId\", id) ON DELETE CASCADE"
+      },
+      {
+        "table": "CreatorSubscriptionIdentity",
+        "name": "CreatorSubscriptionIdentity_event_fkey",
+        "type": "f",
+        "deferrable": false,
+        "deferred": false,
+        "definition": "FOREIGN KEY (\"creatorId\", \"canonicalEventId\") REFERENCES \"CreatorSubscriptionEvent\"(\"creatorId\", id) ON DELETE CASCADE"
+      },
+      {
+        "table": "CreatorSubscriptionIdentity",
+        "name": "CreatorSubscriptionIdentity_explicit_kind",
+        "type": "c",
+        "deferrable": false,
+        "deferred": false,
+        "definition": "CHECK ((\"identityKind\" = ANY (ARRAY['NOTIFICATION'::text, 'TRANSACTION'::text, 'EXTERNAL_EVENT'::text])))"
+      },
+      {
+        "table": "CreatorSubscriptionIdentity",
+        "name": "CreatorSubscriptionIdentity_pkey",
+        "type": "p",
+        "deferrable": false,
+        "deferred": false,
+        "definition": "PRIMARY KEY (id)"
+      },
+      {
+        "table": "CreatorSubscriptionIdentity",
+        "name": "CreatorSubscriptionIdentity_scope_key",
+        "type": "u",
+        "deferrable": false,
+        "deferred": false,
+        "definition": "UNIQUE (\"creatorId\", \"identityKind\", \"identityValue\", lifecycle)"
+      },
+      {
+        "table": "CreatorSubscriptionObservation",
+        "name": "CreatorSubscriptionObservation_creator_fkey",
+        "type": "f",
+        "deferrable": false,
+        "deferred": false,
+        "definition": "FOREIGN KEY (\"agencyId\", \"creatorId\") REFERENCES \"CreatorAccount\"(\"agencyId\", id) ON DELETE CASCADE"
+      },
+      {
+        "table": "CreatorSubscriptionObservation",
+        "name": "CreatorSubscriptionObservation_identity_key",
+        "type": "u",
+        "deferrable": false,
+        "deferred": false,
+        "definition": "UNIQUE (\"creatorId\", \"observationKey\")"
+      },
+      {
+        "table": "CreatorSubscriptionObservation",
+        "name": "CreatorSubscriptionObservation_outcome_check",
+        "type": "c",
+        "deferrable": false,
+        "deferred": false,
+        "definition": "CHECK ((outcome = ANY (ARRAY['APPLIED'::text, 'ENRICHED'::text, 'DUPLICATE'::text, 'CONFLICT_RETAINED'::text, 'REJECTED'::text])))"
+      },
+      {
+        "table": "CreatorSubscriptionObservation",
+        "name": "CreatorSubscriptionObservation_pkey",
+        "type": "p",
+        "deferrable": false,
+        "deferred": false,
+        "definition": "PRIMARY KEY (id)"
+      },
+      {
+        "table": "CreatorSubscriptionPageReceipt",
+        "name": "CreatorSubscriptionPageReceipt_batch_fkey",
+        "type": "f",
+        "deferrable": false,
+        "deferred": false,
+        "definition": "FOREIGN KEY (\"batchId\") REFERENCES \"AnalyticsIngestBatch\"(id) ON DELETE CASCADE"
+      },
+      {
+        "table": "CreatorSubscriptionPageReceipt",
+        "name": "CreatorSubscriptionPageReceipt_pkey",
+        "type": "p",
+        "deferrable": false,
+        "deferred": false,
+        "definition": "PRIMARY KEY (\"batchId\")"
       }
     ],
     "indexes": [
@@ -7045,6 +7474,87 @@
         "options": "0 0 3",
         "expressions": null,
         "predicate": "((\"originKind\" = 'AUTOMATION'::text) AND (\"writeCommitAt\" IS NOT NULL))"
+      },
+      {
+        "table": "CreatorSubscriptionEvent",
+        "name": "CreatorSubscriptionEvent_money_conflict_idx",
+        "unique": false,
+        "keys": "2 3 15 1",
+        "options": "0 0 0 0",
+        "expressions": null,
+        "predicate": "\"moneyConflict\""
+      },
+      {
+        "table": "CreatorSubscriptionIdentity",
+        "name": "CreatorSubscriptionIdentity_event_idx",
+        "unique": false,
+        "keys": "3 7",
+        "options": "0 0",
+        "expressions": null,
+        "predicate": null
+      },
+      {
+        "table": "CreatorSubscriptionIdentity",
+        "name": "CreatorSubscriptionIdentity_pkey",
+        "unique": true,
+        "keys": "1",
+        "options": "0",
+        "expressions": null,
+        "predicate": null
+      },
+      {
+        "table": "CreatorSubscriptionIdentity",
+        "name": "CreatorSubscriptionIdentity_scope_key",
+        "unique": true,
+        "keys": "3 4 5 6",
+        "options": "0 0 0 0",
+        "expressions": null,
+        "predicate": null
+      },
+      {
+        "table": "CreatorSubscriptionObservation",
+        "name": "CreatorSubscriptionObservation_conflict_idx",
+        "unique": false,
+        "keys": "3 4 18",
+        "options": "0 0 0",
+        "expressions": null,
+        "predicate": "(outcome = 'CONFLICT_RETAINED'::text)"
+      },
+      {
+        "table": "CreatorSubscriptionObservation",
+        "name": "CreatorSubscriptionObservation_identity_key",
+        "unique": true,
+        "keys": "3 5",
+        "options": "0 0",
+        "expressions": null,
+        "predicate": null
+      },
+      {
+        "table": "CreatorSubscriptionObservation",
+        "name": "CreatorSubscriptionObservation_pkey",
+        "unique": true,
+        "keys": "1",
+        "options": "0",
+        "expressions": null,
+        "predicate": null
+      },
+      {
+        "table": "CreatorSubscriptionObservation",
+        "name": "CreatorSubscriptionObservation_provider_watermark_idx",
+        "unique": false,
+        "keys": "3 4",
+        "options": "0 0",
+        "expressions": null,
+        "predicate": "(outcome = ANY (ARRAY['APPLIED'::text, 'ENRICHED'::text]))"
+      },
+      {
+        "table": "CreatorSubscriptionPageReceipt",
+        "name": "CreatorSubscriptionPageReceipt_pkey",
+        "unique": true,
+        "keys": "1",
+        "options": "0",
+        "expressions": null,
+        "predicate": null
       }
     ]
   }
