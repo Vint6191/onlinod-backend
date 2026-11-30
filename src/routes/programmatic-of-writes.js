@@ -15,6 +15,8 @@ const {
   reserveProgrammaticWrite,
   startProgrammaticWrite,
   prepareProgrammaticWrite,
+  prepareExactProgrammaticWrite,
+  settleExactProgrammaticWrite,
   checkpointProgrammaticWrite,
   completeProgrammaticWrite,
   failProgrammaticWrite,
@@ -26,6 +28,7 @@ const {
 } = require("../services/programmatic-of-write-authority-service");
 
 const router = express.Router();
+const { EXACT_OF_RECEIPT_PROTOCOL, EXACT_RECEIPT_KINDS, validateExactReceipt } = require("../services/exact-of-receipt-contract");
 const PUBLIC_RESERVE_KINDS = new Set(["MASS_QUEUE_CREATE", "MASS_QUEUE_CANCEL", "VAULT_RELAY_SEND", "VAULT_CREATE_LIST"]);
 const PUBLIC_LEASE_KINDS = new Set([...PUBLIC_RESERVE_KINDS, "CUSTOM_RELAY_SEND"]);
 const leaseSchema = z.object({
@@ -200,6 +203,27 @@ router.post("/:writeId/prepare-mass-write", async (req, res) => {
     if (error instanceof z.ZodError) return res.status(400).json({ ok: false, code: "VALIDATION_ERROR", error: "Invalid MASS receipt protocol" });
     return sendError(res, error, "MASS_PREPARE_FAILED");
   }
+});
+
+router.post("/:writeId/prepare-exact-write", async (req, res) => {
+  try {
+    const input = leaseSchema.extend({ protocol: z.literal(EXACT_OF_RECEIPT_PROTOCOL), creatorId: z.string().min(1).max(180), kind: z.enum(EXACT_RECEIPT_KINDS) }).strict().parse(req.body || {});
+    const { normalized, config } = publicKindDevice(req, input.kind, input.deviceId);
+    await requireProductCreator(req, input.creatorId);
+    if (config.permissionKey) await requireProductPermission(req, config.permissionKey, { code: "PROGRAMMATIC_WRITE_PERMISSION_FORBIDDEN" });
+    return res.json(await prepareExactProgrammaticWrite({ ...actor(req), ...input, kind: normalized, writeId: req.params.writeId, permissionKey: config.permissionKey }));
+  } catch (error) {
+    if (error instanceof z.ZodError) return res.status(400).json({ ok: false, code: "EXACT_RECEIPT_PROTOCOL_REQUIRED", error: "Invalid exact receipt prepare protocol" });
+    return sendError(res, error, "EXACT_RECEIPT_PREPARE_FAILED");
+  }
+});
+
+router.post("/:writeId/settle-exact", async (req, res) => {
+  try {
+    const receipt = validateExactReceipt(req.body || {});
+    publicKindDevice(req, receipt.binding.kind, receipt.binding.deviceId);
+    return res.json(await settleExactProgrammaticWrite({ ...actor(req), deviceId: req.auth.deviceId, writeId: req.params.writeId, receipt }));
+  } catch (error) { return sendError(res, error, "EXACT_RECEIPT_SETTLEMENT_FAILED"); }
 });
 
 for (const action of ["start", "prepare-write"]) {

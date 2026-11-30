@@ -14,6 +14,7 @@ function harness(){
   };
   if(name.endsWith('programmatic-of-write-authority-service'))return authority;
   if(name.endsWith('mass-queue-observation-service'))return{};
+  if(name==='../services/exact-of-receipt-contract')return require('./exact-of-receipt-contract');
   throw Error(name);
  }});
  const invoke=async body=>{const out={status:200};const res={status(n){out.status=n;return this;},json(body){out.body=body;return body;}};

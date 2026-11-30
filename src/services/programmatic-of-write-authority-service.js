@@ -6,12 +6,13 @@ const crypto = require("node:crypto");
 const { lockBillingWriteAdmission, assertBillingWriteAdmission } = require("./billing-write-admission-service");
 const prisma = require("../prisma");
 const { canUsePermission } = require("./team-access-control");
-const { assertExecutionAccessFence, ExecutionAccessFenceError } = require("./execution-access-fence-service");
+const { assertExecutionAccessFence, assertExecutionMemberFence, ExecutionAccessFenceError } = require("./execution-access-fence-service");
 const { lockAutomationWriteCommitFence } = require("./automation-write-commit-fence-service");
 const { classifyAutomationFailure, FAILURE_CATEGORIES } = require("./automation-failure-taxonomy");
 const { isProviderStatusProvenNoEffect } = require("./provider-http-outcome-proof");
 const { isMass, lockMassDeliveryScope, assertMassCreateAdmission } = require("./mass-delivery-scope-service");
 const { dbAuthorityNow } = require("./db-time-authority-service");
+const { EXACT_OF_RECEIPT_PROTOCOL, EXACT_RECEIPT_KINDS, exactReceiptDigest, sameExactReceiptBinding, validateExactReceipt } = require("./exact-of-receipt-contract");
 
 const ACTIVE_LEASE_STATUSES = new Set(["CLAIMED", "RUNNING", "COMMITTING", "RECONCILE_REQUIRED"]);
 const TERMINAL_STATUSES = new Set(["COMPLETED", "FAILED", "SKIPPED", "CANCELED"]);
@@ -1292,7 +1293,15 @@ async function prepareProgrammaticWrite(input) {
     let delivery = await requireProgrammaticLease(input, { db: tx, lock: true });
     await lockAutomationWriteCommitFence({ db: tx, agencyId: delivery.agencyId, creatorId: delivery.creatorId });
     delivery = await requireProgrammaticLease(input, { db: tx, lock: true });
+    const exactReceipt = input.exactReceiptProtocol === EXACT_OF_RECEIPT_PROTOCOL;
     if (delivery.status === "COMMITTING" && delivery.writeCommitAt) {
+      if (exactReceipt) {
+        const binding = object(delivery.result).exactReceiptBinding;
+        if (!binding || binding.writeCommitRevision !== delivery.writeCommitRevision || binding.deviceId !== input.deviceId || binding.userId !== input.userId) {
+          throw new ProgrammaticOfWriteAuthorityError("EXACT_RECEIPT_COMMIT_NOT_BOUND", "This existing physical commit did not grant the exact receipt protocol", 409);
+        }
+        return { ok: true, duplicate: true, protocol: EXACT_OF_RECEIPT_PROTOCOL, receiptBinding: binding, writeCommitRevision: delivery.writeCommitRevision, writeCommitAt: delivery.writeCommitAt, delivery: publicDelivery(delivery) };
+      }
       let settlementToken = null;
       if (storedProgrammaticKind(delivery) === "CUSTOM_MANUAL_SEND" && input.mintCustomManualSettlementCapability === true) {
         settlementToken = (await appendCustomManualSettlementCapabilityTx(tx, delivery)).token;
@@ -1310,8 +1319,14 @@ async function prepareProgrammaticWrite(input) {
     assertProgrammaticWriteDue(delivery, now);
     const wantsCustomSettlement = storedProgrammaticKind(delivery) === "CUSTOM_MANUAL_SEND" && input.mintCustomManualSettlementCapability === true;
     const customSettlement = wantsCustomSettlement ? mintWriteSettlementToken() : null;
-    const massSettlement = ["MASS_QUEUE_CREATE", "MASS_QUEUE_CANCEL"].includes(storedProgrammaticKind(delivery)) ? mintWriteSettlementToken() : null;
+    const massSettlement = !exactReceipt && ["MASS_QUEUE_CREATE", "MASS_QUEUE_CANCEL"].includes(storedProgrammaticKind(delivery)) ? mintWriteSettlementToken() : null;
     const currentResult = object(delivery.result);
+    const receiptBinding = exactReceipt ? {
+      writeId: delivery.id, agencyId: delivery.agencyId, creatorId: delivery.creatorId,
+      userId: input.userId, deviceId: input.deviceId, kind: storedProgrammaticKind(delivery),
+      requestKey: delivery.idempotencyKey, payloadFingerprint: delivery.payloadFingerprint,
+      writeCommitRevision: Number(delivery.writeCommitRevision || 0) + 1,
+    } : null;
     const priorCustomHashes = (Array.isArray(currentResult.customManualSettlementTokenHashes) ? currentResult.customManualSettlementTokenHashes : [])
       .map((value) => clean(value, 200)).filter(Boolean);
     const changed = await tx.automationDelivery.updateMany({
@@ -1326,12 +1341,120 @@ async function prepareProgrammaticWrite(input) {
           writeCommitGrantedAt: now.toISOString(), writeCommitLeaseRevision: delivery.leaseRevision,
           ...(customSettlement ? { customManualSettlementTokenHashes: [...priorCustomHashes, customSettlement.hash] } : {}),
           ...(massSettlement ? { massSettlementTokenHash: massSettlement.hash, massSettlementDeviceId: input.deviceId } : {}),
+          ...(receiptBinding ? { exactReceiptBinding: receiptBinding } : {}),
         },
       },
     });
     if (!changed.count) throw new ProgrammaticOfWriteAuthorityError("PROGRAMMATIC_WRITE_COMMIT_PERMIT_STALE", "Programmatic write changed before commit permit", 409);
     delivery = await tx.automationDelivery.findUnique({ where: { id: delivery.id } });
-    return { ok: true, duplicate: false, writeCommitRevision: delivery.writeCommitRevision, writeCommitAt: delivery.writeCommitAt, delivery: publicDelivery(delivery), ...(customSettlement ? { settlementToken: customSettlement.token } : massSettlement ? { settlementToken: massSettlement.token } : {}) };
+    return { ok: true, duplicate: false, writeCommitRevision: delivery.writeCommitRevision, writeCommitAt: delivery.writeCommitAt, delivery: publicDelivery(delivery), ...(customSettlement ? { settlementToken: customSettlement.token } : massSettlement ? { settlementToken: massSettlement.token } : {}), ...(receiptBinding ? { protocol: EXACT_OF_RECEIPT_PROTOCOL, receiptBinding } : {}) };
+  }, { timeout: 30_000 });
+}
+
+async function prepareExactProgrammaticWrite(input) {
+  if (input.protocol !== EXACT_OF_RECEIPT_PROTOCOL || !EXACT_RECEIPT_KINDS.includes(input.kind)) {
+    throw new ProgrammaticOfWriteAuthorityError("EXACT_RECEIPT_PROTOCOL_REQUIRED", "A supported exact receipt protocol and write kind are required before physical dispatch", 400);
+  }
+  return prepareProgrammaticWrite({ ...input, exactReceiptProtocol: EXACT_OF_RECEIPT_PROTOCOL });
+}
+
+function exactReceiptAcknowledgement(delivery, receipt, duplicate) {
+  return {
+    ok: true, accepted: true, protocol: EXACT_OF_RECEIPT_PROTOCOL,
+    binding: receipt.binding, outcome: receipt.outcome, providerStatus: receipt.providerStatus,
+    receiptDigest: exactReceiptDigest(receipt), duplicate,
+    // Equal content is not proof of a shared parent task. Product consumers own
+    // explicit old-intent/replacement relationships and the corresponding warning.
+    possibleDuplicate: false, canonicalDelivery: publicDelivery(delivery),
+  };
+}
+
+async function settleExactProgrammaticWrite(input) {
+  const receipt = validateExactReceipt(input.receipt);
+  const binding = receipt.binding;
+  if (input.writeId !== binding.writeId || input.agencyId !== binding.agencyId
+      || input.userId !== binding.userId || input.deviceId !== binding.deviceId) {
+    throw new ProgrammaticOfWriteAuthorityError("EXACT_RECEIPT_ACTOR_MISMATCH", "The authenticated actor does not own this physical commit", 403);
+  }
+  return runDbTransaction(prisma, async (tx) => {
+    let delivery = await tx.automationDelivery.findUnique({ where: { id: binding.writeId } });
+    if (!delivery) throw new ProgrammaticOfWriteAuthorityError("PROGRAMMATIC_WRITE_NOT_FOUND", "Programmatic write not found", 404);
+    if (isMass(binding.kind)) await lockMassDeliveryScope({ db: tx, agencyId: input.agencyId, creatorId: binding.creatorId });
+    // This records an existing external fact, not a new execution admission.
+    // Require current membership/device, but not a current reconciliation lease
+    // or creator READY/write permission that could erase an already received fact.
+    await assertExecutionMemberFence({ db: tx, agencyId: input.agencyId, userId: input.userId, memberId: input.memberId, accessEpoch: input.accessEpoch, lock: true });
+    await assertDevice({ db: tx, agencyId: input.agencyId, userId: input.userId, deviceId: input.deviceId });
+    await lockAutomationWriteCommitFence({ db: tx, agencyId: input.agencyId, creatorId: binding.creatorId });
+    await tx.$queryRawUnsafe('SELECT "id" FROM "AutomationDelivery" WHERE "id" = $1 FOR UPDATE', binding.writeId);
+    delivery = await tx.automationDelivery.findUnique({ where: { id: binding.writeId } });
+    const result = object(delivery?.result);
+    if (!delivery || !sameExactReceiptBinding(result.exactReceiptBinding, binding)
+        || delivery.agencyId !== binding.agencyId || delivery.creatorId !== binding.creatorId
+        || storedProgrammaticKind(delivery) !== binding.kind || delivery.actionType !== binding.kind
+        || delivery.idempotencyKey !== binding.requestKey || delivery.payloadFingerprint !== binding.payloadFingerprint
+        || delivery.writeCommitRevision !== binding.writeCommitRevision || !delivery.writeCommitAt) {
+      throw new ProgrammaticOfWriteAuthorityError("EXACT_RECEIPT_BINDING_MISMATCH", "Exact receipt does not match the original physical commit", 403);
+    }
+    const observed = object(result.exactReceipt);
+    const receiptDigest = exactReceiptDigest(receipt);
+    if (observed.digest) {
+      if (observed.digest !== receiptDigest) throw new ProgrammaticOfWriteAuthorityError("EXACT_RECEIPT_CONFLICT", "This physical commit already has a different exact observation", 409);
+      return exactReceiptAcknowledgement(delivery, receipt, true);
+    }
+    const unknownClosed = delivery.status === "FAILED" && delivery.failureCode === "outcome_unresolved_do_not_retry";
+    const alreadyCompleted = delivery.status === "COMPLETED";
+    if (!["COMMITTING", "RECONCILE_REQUIRED"].includes(delivery.status) && !unknownClosed && !alreadyCompleted) {
+      throw new ProgrammaticOfWriteAuthorityError("EXACT_RECEIPT_NOT_SETTLEABLE", "The physical commit has a different proven terminal outcome", 409);
+    }
+    if (alreadyCompleted && receipt.outcome === "PROVEN_SUCCESS") {
+      const field = binding.kind === "MASS_QUEUE_CREATE" ? "queueId" : binding.kind === "VAULT_CREATE_LIST" ? "folderId" : "mediaId";
+      const knownMessageId = clean(result.messageId || delivery.messageId, 180);
+      const knownMediaType = clean(result.mediaType, 80);
+      if (clean(result[field], 180) !== receipt.result[field]
+          || (receipt.result.messageId && knownMessageId && knownMessageId !== receipt.result.messageId)
+          || (receipt.result.mediaType && knownMediaType && knownMediaType !== receipt.result.mediaType)) {
+        throw new ProgrammaticOfWriteAuthorityError("EXACT_RECEIPT_CONFLICT", "Exact observation conflicts with the known provider result", 409);
+      }
+    }
+    const now = await dbAuthorityNow({ db: tx, fallbackNow: new Date() });
+    const success = receipt.outcome === "PROVEN_SUCCESS";
+    const exactReceipt = { digest: receiptDigest, receipt, acceptedAt: now.toISOString() };
+    // Attaching an older HTTP observation must not roll back later readback or
+    // manual proof (message identity, readiness, completion time, queue lifecycle).
+    // Null/omitted optional receipt fields mean unknown, not deletion.
+    const completedResult = { ...result };
+    if (alreadyCompleted) {
+      for (const [key, value] of Object.entries(receipt.result)) {
+        if (completedResult[key] == null && value != null) completedResult[key] = value;
+      }
+      const messageId = clean(result.messageId || delivery.messageId || receipt.result.messageId, 180);
+      if (messageId) completedResult.messageId = messageId;
+    }
+    const data = alreadyCompleted ? {
+      result: { ...completedResult, ...(success ? { exactResponseProof: true } : {}), exactReceipt },
+      ...(["VAULT_RELAY_SEND", "CUSTOM_RELAY_SEND"].includes(binding.kind)
+        ? { messageId: clean(completedResult.messageId || delivery.messageId, 180) } : {}),
+      lastCheckedAt: now,
+    } : {
+      result: {
+        ...result, ...(success ? receipt.result : {}),
+        outcomeState: success ? "PROVEN_SUCCESS" : unknownClosed ? "UNRESOLVED_DO_NOT_RETRY" : "RECONCILE_REQUIRED",
+        ...(success ? { completedAt: now.toISOString(), exactResponseProof: true } : { reconciliationStartedAt: result.reconciliationStartedAt || delivery.writeCommitAt.toISOString() }),
+        exactReceipt,
+      },
+      status: success ? "COMPLETED" : unknownClosed ? "FAILED" : "RECONCILE_REQUIRED",
+      failureCode: success ? null : unknownClosed ? delivery.failureCode : "exact_response_outcome_unproven",
+      failureCategory: success ? null : unknownClosed ? delivery.failureCategory : FAILURE_CATEGORIES.OUTCOME_UNKNOWN_RECONCILE,
+      lastError: success ? null : unknownClosed ? delivery.lastError : "Provider response was recorded without a proven external outcome",
+      finishedAt: success ? now : unknownClosed ? delivery.finishedAt : null,
+      claimedByDeviceId: null, claimUntil: null, leaseTokenHash: null, leaseRevision: { increment: 1 }, lastCheckedAt: now,
+      ...(success && ["VAULT_RELAY_SEND", "CUSTOM_RELAY_SEND"].includes(binding.kind) ? { messageId: clean(receipt.result.messageId, 180) } : {}),
+      ...(success && binding.kind === "MASS_QUEUE_CREATE" ? { remoteLifecycleState: "PENDING", remoteTargetId: receipt.result.queueId, remoteLifecycleObservedAt: now, remoteSettledAt: null } : {}),
+    };
+    const changed = await tx.automationDelivery.updateMany({ where: { id: delivery.id, status: delivery.status, writeCommitRevision: binding.writeCommitRevision }, data });
+    if (!changed.count) throw new ProgrammaticOfWriteAuthorityError("EXACT_RECEIPT_SETTLEMENT_RACE", "Physical commit changed before exact receipt settlement", 409);
+    return exactReceiptAcknowledgement(await tx.automationDelivery.findUnique({ where: { id: delivery.id } }), receipt, false);
   }, { timeout: 30_000 });
 }
 
@@ -1728,6 +1851,8 @@ module.exports = {
   reserveProgrammaticWrite,
   startProgrammaticWrite,
   prepareProgrammaticWrite,
+  prepareExactProgrammaticWrite,
+  settleExactProgrammaticWrite,
   checkpointProgrammaticWrite,
   completeProgrammaticWrite,
   failProgrammaticWrite,
