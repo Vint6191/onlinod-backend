@@ -331,6 +331,97 @@ class DialogRepository {
       return this.state(ctx, scope, { ...thread, state: next, updated_at: new Date() });
     });
   }
+  async commitPurchase(ctx, input, command, receiptInput) {
+    const dialogId = c.platformId(input.dialogId), messageId = c.platformId(input.messageId);
+    const requestHash = c.hash(receiptInput);
+    if (command) c.commandId(command, { receiptReplay: true });
+    try {
+      return await c.transaction(this.db, async (tx) => {
+        await this.scope(ctx, tx);
+        let scope = await c.one(tx, "SELECT * FROM dialog_archive_scope WHERE scope_id=$1 FOR UPDATE", ctx.scopeId);
+        if (command) {
+          const receipt = await c.one(tx,
+            "SELECT * FROM dialog_archive_receipt WHERE scope_id=$1 AND command_id=$2", ctx.scopeId, command);
+          if (receipt) {
+            c.check(receipt.request_hash === requestHash, "DIALOG_COMMAND_CONFLICT");
+            return receipt.result;
+          }
+        }
+        // Read under the same scope lock as all archive writers. A purchase
+        // owns purchase evidence only; it never replays a content snapshot.
+        const old = await c.one(tx,
+          "SELECT * FROM dialog_archive_message WHERE scope_id=$1 AND dialog_id=$2 AND message_id=$3",
+          ctx.scopeId, dialogId, messageId);
+        if (!old) return null;
+        if (command) c.commandId(command);
+        await this.admitGrowth();
+        await pruneDialogHistory(tx, ctx.scopeId, 32);
+        const thread = await this.thread(ctx, dialogId, tx);
+        let providerOpened = old.provider_opened, canonicalOpened = old.canonical_opened;
+        let canonicalRevision = String(old.canonical_revision || 0);
+        let providerObservedAt = isoOrNull(old.provider_observed_at);
+        if (input.kind === "canonical" && BigInt(input.revision) > BigInt(canonicalRevision)) {
+          canonicalOpened = input.opened === true;
+          canonicalRevision = String(input.revision);
+        }
+        if (input.kind === "provider" && (!providerObservedAt || c.iso(input.observedAt) > providerObservedAt)) {
+          providerOpened = input.opened === true;
+          providerObservedAt = c.iso(input.observedAt);
+        }
+        const changed = providerOpened !== old.provider_opened || canonicalOpened !== old.canonical_opened
+          || canonicalRevision !== String(old.canonical_revision) || providerObservedAt !== isoOrNull(old.provider_observed_at);
+        const summary = { inserted: 0, updated: changed ? 1 : 0, duplicates: changed ? 0 : 1 };
+        let delta = command ? RECEIPT_BYTES : 0;
+        let revision = Number(thread.revision), stats = { ...emptyStats(), ...thread.stats };
+        if (changed) {
+          revision++;
+          const opened = providerOpened || canonicalOpened ? 1 : 0;
+          const updatedAt = new Date().toISOString();
+          const data = { ...old.data, opened, updatedAt };
+          const bytes = Buffer.byteLength(JSON.stringify(data)) + MESSAGE_OVERHEAD;
+          delta += bytes - Number(old.storage_bytes);
+          const before = contribution(publicRecord(ctx, dialogId, old)), after = contribution(data);
+          for (const key of Object.keys(emptyStats()))
+            stats[key] = Math.max(0, Number(stats[key] || 0) + after[key] - before[key]);
+          await c.exec(tx, `UPDATE dialog_archive_message SET provider_opened=$4,canonical_opened=$5,
+            canonical_revision=$6,provider_observed_at=$7::timestamptz,
+            data=jsonb_set(jsonb_set(data,'{opened}',to_jsonb($8::integer)),'{updatedAt}',to_jsonb($9::text)),
+            storage_bytes=$10,revision=$11 WHERE scope_id=$1 AND dialog_id=$2 AND message_id=$3`,
+          ctx.scopeId, dialogId, messageId, providerOpened, canonicalOpened, canonicalRevision,
+          providerObservedAt, opened, updatedAt, bytes, revision);
+          const purchasedDelta = after.purchasedMessagesCount - before.purchasedMessagesCount;
+          await c.exec(tx, `INSERT INTO dialog_archive_day(scope_id,day,dialog_id,ppv_opened,purchased_cents)
+            VALUES($1,$2::date,$3,$4,$5) ON CONFLICT(scope_id,day,dialog_id) DO UPDATE SET
+            ppv_opened=dialog_archive_day.ppv_opened+EXCLUDED.ppv_opened,
+            purchased_cents=dialog_archive_day.purchased_cents+EXCLUDED.purchased_cents`,
+          ctx.scopeId, c.iso(old.created_at).slice(0, 10), dialogId, purchasedDelta, purchasedDelta * Number(old.price_cents));
+          await c.exec(tx, `UPDATE dialog_archive_thread SET revision=$3,rewrite_revision=$3,stats=$4::jsonb,updated_at=now()
+            WHERE scope_id=$1 AND dialog_id=$2`, ctx.scopeId, dialogId, revision, JSON.stringify(stats));
+          await c.exec(tx, `INSERT INTO dialog_archive_outbox(scope_id,dialog_id,revision,rewrite_revision) VALUES($1,$2,$3,$3)
+            ON CONFLICT(scope_id,dialog_id) DO UPDATE SET revision=EXCLUDED.revision,rewrite_revision=EXCLUDED.rewrite_revision,retry_at=now()`,
+          ctx.scopeId, dialogId, revision);
+          await c.exec(tx, `INSERT INTO dialog_archive_debt(scope_id,dialog_id,owner,desired)
+            SELECT $1,$2,x,$3 FROM unnest(ARRAY['analysis','media','ui']) x
+            ON CONFLICT(scope_id,dialog_id,owner) DO UPDATE SET desired=EXCLUDED.desired,status='WAITING',next_at=now(),attempts=0`,
+          ctx.scopeId, dialogId, revision);
+        }
+        const charged = await c.rows(tx, `UPDATE dialog_archive_scope SET used_bytes=used_bytes+$2,revision=revision+$3,
+          status='ACTIVE',relay_pending=relay_pending OR $3>0 WHERE scope_id=$1 AND ($2<=0 OR used_bytes+$2<=quota_bytes) RETURNING *`,
+        ctx.scopeId, delta, summary.updated);
+        c.check(charged.length, "DIALOG_STORAGE_LIMIT", 507);
+        scope = charged[0];
+        const result = { summary, state: this.state(ctx, scope, { ...thread, updated_at: changed ? new Date() : thread.updated_at }) };
+        c.bounded(result, RECEIPT_BYTES - 1024);
+        if (command) await c.exec(tx, `INSERT INTO dialog_archive_receipt(scope_id,command_id,request_hash,result,expires_at)
+          VALUES($1,$2,$3,$4::jsonb,now()+interval '2 days')`, ctx.scopeId, command, requestHash, JSON.stringify(result));
+        return result;
+      });
+    } catch (error) {
+      if (error.code === "DIALOG_STORAGE_LIMIT")
+        await c.exec(this.db, "UPDATE dialog_archive_scope SET status='QUOTA_REACHED' WHERE scope_id=$1", ctx.scopeId);
+      throw error;
+    }
+  }
   async commitScanPage(ctx, input, command, receiptInput = input) {
     const dialogId = c.platformId(input.dialogId);
     c.check(Array.isArray(input.messages) && input.messages.length <= 200, "DIALOG_BATCH_INVALID", 400);

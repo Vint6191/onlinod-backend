@@ -7,29 +7,12 @@ class DialogChanges {
     this.core = core;
   }
   async purchase(ctx, input, command, receiptInput = { operation: "purchase", input }) {
-    const old = await c.one(
-      this.db,
-      "SELECT * FROM dialog_archive_message WHERE scope_id=$1 AND dialog_id=$2 AND message_id=$3",
-      ctx.scopeId,
-      input.dialogId,
-      input.messageId
-    );
-    if (!old) return { found: false, changed: false, needsProviderValidation: false };
-    const result = await this.dialogs.commitScanPage(
-      ctx,
-      {
-        dialogId: input.dialogId,
-        messages: [
-          { ...old.data, opened: old.provider_opened ? 1 : 0, creatorId: ctx.creatorId, dialogId: input.dialogId },
-        ],
-        statePatch: {},
-        purchaseProof: input,
-      },
-      command,
-      receiptInput
-    );
-    return { found: true, changed: result.summary.updated > 0, needsProviderValidation: false };
+    const result = await this.dialogs.commitPurchase(ctx, input, command, receiptInput);
+    return result
+      ? { found: true, changed: result.summary.updated > 0, needsProviderValidation: false }
+      : { found: false, changed: false, needsProviderValidation: false };
   }
+
   async apply(ctx, input, command) {
     const change = input.change;
     c.check(change?.creatorId === ctx.creatorId, "DIALOG_CHANGE_SCOPE_INVALID", 403);
