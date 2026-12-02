@@ -271,4 +271,43 @@ async function listMassRetirementState(input) {
   const creators = rows.slice(0, 50).map(row => ({ ...row, prepared: row.prepared === true }));
   return { ok: true, canManage: true, creators, hasMore: rows.length > 50, nextCursor: rows.length > 50 ? creators.at(-1).creatorId : null };
 }
-module.exports = { beginMassRemoteQueueSnapshot, appendMassRemoteQueueSnapshot, reconcileMassRemoteQueueSnapshot, releaseMassRetirement, runMassObservationRetention, assertMassRetirementRead, listMassRetirementState };
+async function listNativeMassOperationHistory(input) {
+  // A history read always requires MASS access; retirement permissions cannot
+  // be used to read another product's operation history.
+  const actor = identity({ ...input, purpose: "BROWSE" });
+  const limit = input.limit === undefined ? 50 : Number(input.limit);
+  if (!Number.isInteger(limit) || limit < 1 || limit > 100) throw error("MASS_HISTORY_LIMIT_INVALID", "History page size must be between 1 and 100", 400);
+  let cursor = null;
+  if (input.cursor) {
+    try {
+      if (typeof input.cursor !== "string" || input.cursor.length > 1000) throw new Error();
+      cursor = JSON.parse(Buffer.from(input.cursor, "base64url").toString("utf8"));
+      if (typeof cursor.id !== "string" || !cursor.id || cursor.id.length > 180 || typeof cursor.at !== "string"
+          || !Number.isFinite(new Date(cursor.at).getTime())) throw new Error();
+    } catch { throw error("MASS_HISTORY_CURSOR_INVALID", "History cursor is invalid", 400); }
+  }
+  return runDbTransaction(root(input), async db => {
+    await lockScope(db, actor);
+    // Project only display facts. Never return payload, request identity or
+    // settlement capabilities held in the result JSON.
+    const rows = await db.$queryRawUnsafe(`SELECT "id", "actionType", "status", "failureCode", "remoteTargetId", "targetId",
+      "result"->>'outcomeState' AS "storedOutcome", "result"->'providerStatus' AS "providerStatus",
+      "createdAt", "updatedAt", "finishedAt" FROM "AutomationDelivery"
+      WHERE "agencyId"=$1 AND "creatorId"=$2 AND "actionType" IN ('MASS_NATIVE_QUEUE_CREATE','MASS_NATIVE_QUEUE_CANCEL')
+        AND ($3::timestamp IS NULL OR ("updatedAt","id") < ($3::timestamp,$4::text))
+      ORDER BY "updatedAt" DESC,"id" DESC LIMIT $5`, actor.agencyId, actor.creatorId, cursor ? new Date(cursor.at) : null, cursor?.id || null, limit + 1);
+    const items = rows.slice(0, limit).map(row => ({
+      writeId: row.id, kind: row.actionType, queueId: row.remoteTargetId || (row.actionType === "MASS_NATIVE_QUEUE_CANCEL" ? row.targetId : null),
+      status: row.status, failureCode: row.failureCode,
+      outcome: row.status === "FAILED" && row.failureCode === "provider_rejected_no_effect" && row.storedOutcome === "PROVEN_NO_EFFECT" ? "PROVEN_NO_EFFECT"
+        : row.status === "COMPLETED" ? "PROVEN_SUCCESS"
+        : row.status === "FAILED" && row.failureCode === "outcome_unresolved_do_not_retry" ? "UNRESOLVED_DO_NOT_RETRY"
+        : ["COMMITTING", "RECONCILE_REQUIRED"].includes(row.status) ? "UNKNOWN" : null,
+      providerStatus: Number.isInteger(row.providerStatus) ? row.providerStatus : null,
+      createdAt: iso(row.createdAt), updatedAt: iso(row.updatedAt), finishedAt: iso(row.finishedAt),
+    }));
+    return { ok: true, creatorId: actor.creatorId, items, hasMore: rows.length > limit,
+      nextCursor: rows.length > limit ? Buffer.from(JSON.stringify({ at: items.at(-1).updatedAt, id: items.at(-1).writeId })).toString("base64url") : null };
+  }, options);
+}
+module.exports = { listNativeMassOperationHistory, beginMassRemoteQueueSnapshot, appendMassRemoteQueueSnapshot, reconcileMassRemoteQueueSnapshot, releaseMassRetirement, runMassObservationRetention, assertMassRetirementRead, listMassRetirementState };

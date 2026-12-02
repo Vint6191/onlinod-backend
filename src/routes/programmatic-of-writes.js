@@ -166,6 +166,8 @@ function massRoute(path, schema, method) {
     }
   });
 }
+massRoute("/mass-queue/history", z.object({ creatorId: z.string().min(1).max(180), deviceId: z.string().min(1).max(180),
+  limit: z.number().int().min(1).max(100).optional(), cursor: z.string().max(1000).optional().nullable() }).strict(), massObservation.listNativeMassOperationHistory);
 massRoute("/mass-queue/retirement-state", z.object({ deviceId: z.string().min(1).max(180), cursor: z.string().max(180).optional().nullable() }).strict(), massObservation.listMassRetirementState);
 massRoute("/mass-queue/snapshot-fence", z.object({ ...massIdentity, protocol: z.string().optional(), snapshotRequestId: z.string().uuid().optional() }).strict(), massObservation.beginMassRemoteQueueSnapshot);
 massRoute("/mass-queue/snapshot-page", z.object({ ...massIdentity, snapshotFenceToken: massToken,

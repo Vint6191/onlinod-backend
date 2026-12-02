@@ -759,7 +759,8 @@ async function settleNativeMassWriteProvenNoEffect(input) {
     if (!delivery.writeCommitAt) {
       throw new ProgrammaticOfWriteAuthorityError("MASS_NATIVE_WRITE_BINDING_MISMATCH", "Native MASS rejection belongs to a request that is no longer physically committed", 403);
     }
-    if (!["COMMITTING", "RECONCILE_REQUIRED"].includes(String(delivery.status || ""))) {
+    const lateUnresolved = delivery.status === "FAILED" && delivery.failureCode === "outcome_unresolved_do_not_retry";
+    if (!["COMMITTING", "RECONCILE_REQUIRED"].includes(String(delivery.status || "")) && !lateUnresolved) {
       throw new ProgrammaticOfWriteAuthorityError("MASS_NATIVE_WRITE_NOT_SETTLEABLE", `Native MASS write status is ${delivery.status}`, 409);
     }
     const now = new Date();
@@ -768,6 +769,7 @@ async function settleNativeMassWriteProvenNoEffect(input) {
       data: {
         status: "FAILED", failureCode: "provider_rejected_no_effect", failureCategory: FAILURE_CATEGORIES.TERMINAL,
         lastError: `OnlyFans rejected the physical request with HTTP ${providerStatus}; no provider effect was committed`,
+        ...(isMassQueueCreateKind(kind) ? { remoteLifecycleState: "SETTLED", remoteLifecycleObservedAt: now, remoteSettledAt: now } : {}),
         writeCommitAt: null,
         result: { ...result, outcomeState: "PROVEN_NO_EFFECT", providerStatus, providerRejectedAt: now.toISOString() },
         finishedAt: now, claimUntil: null, leaseTokenHash: null, lastCheckedAt: now,
