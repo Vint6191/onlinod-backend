@@ -9,6 +9,7 @@ const { nextAutomationWriteSlot } = require("./automation-pacing-service");
 const { ensurePlannedJob, createPlannedJobIfAbsent } = require("./job-planning-repository");
 const { runDbTransaction, withDbAdvisoryXactLock } = require("./db-transaction-service");
 const { lockSfsScope, sfsCandidateWhere } = require("./sfs-mutation-authority-service");
+const { readDailyQuota, readDailyQuotaBatch } = require("./automation-daily-quota-service");
 const { projectFanObservationBatch, scheduleFanDataPointRefresh, scheduleDurableFanDataRefreshDebt } = require("./fan-data-authority-service");
 const { consumeFanObservationToken } = require("./fan-observation-token-service");
 const { PRECOMMIT_MUTABLE_STATUSES, ACTIVE_WRITE_WORKFLOW_STATUSES } = require("./automation-delivery-statuses");
@@ -315,11 +316,9 @@ async function planSfsTargets({ agencyId, creatorId, userId = null, candidateId 
     const control = await assertAutomationEnabled({ agencyId, creatorId, moduleKey: SFS_MODULE_KEY, db: tx });
     const settings = normalizeSfsSettings(control.modules.sfs.settings);
     if (!settings.huntingEnabled) return { ok: false, created: 0, reason: "hunting_disabled" };
-    const today = dayStart();
-    const startedToday = await tx.automationDelivery.count({
-      where: { agencyId, creatorId, moduleKey: SFS_MODULE_KEY, actionType: SFS_FOLLOW_TARGET_ACTION_TYPE, createdAt: { gte: today }, status: { not: "CANCELED" } },
-    });
-    let remaining = Math.max(0, settings.dailyLimit - startedToday);
+    const quota = await readDailyQuota({ db: tx, agencyId, creatorId,
+      quotaKind: "SFS_FOLLOW", limit: settings.dailyLimit });
+    let remaining = quota.planningRemaining;
     if (!remaining) return { ok: true, created: 0, reason: "daily_limit", dailyLimit: settings.dailyLimit, refreshFanIds: [], refreshFields: [] };
     const take = Math.min(500, Math.max(1, Number(limit) || 20) * 5);
     const candidates = candidateId
@@ -486,28 +485,19 @@ async function applySfsTargetScanCompletion({ job, result, db = prisma }) {
     let commentCount = 0;
     let likeCount = 0;
     let lastTemplateId = clean(object(candidate.metadata).lastTemplateId, 160);
-    const today = dayStart(now);
-    const existingLikesToday = await tx.automationDelivery.count({
-      where: {
-        agencyId: job.agencyId, creatorId: job.creatorId, moduleKey: SFS_MODULE_KEY,
-        actionType: SFS_LIKE_COMMENT_ACTION_TYPE, createdAt: { gte: today },
-        status: { notIn: ["FAILED", "SKIPPED", "CANCELED"] },
-      },
-    });
-    let remainingLikeCapacity = settings.commentLikesDailyCap > 0
-      ? Math.max(0, settings.commentLikesDailyCap - existingLikesToday)
-      : Number.POSITIVE_INFINITY;
+    const [likeQuota, ...templateQuotas] = await readDailyQuotaBatch({ db: tx,
+      agencyId: job.agencyId, creatorId: job.creatorId, specs: [
+        { quotaKind: "SFS_COMMENT_LIKE", limit: settings.commentLikesDailyCap,
+          unlimited: settings.commentLikesDailyCap === 0 },
+        ...templates.map(template => ({ quotaKind: "SFS_COMMENT_TEMPLATE", quotaKey: template.id, limit: template.dailyUseLimit })),
+      ] });
+    const quotaByTemplate = new Map(templateQuotas.map(quota => [quota.key, quota]));
+    let remainingLikeCapacity = likeQuota.unlimited ? Number.POSITIVE_INFINITY : likeQuota.planningRemaining;
     const templateUses = new Map();
     async function templateUsageToday(templateId) {
       if (templateUses.has(templateId)) return templateUses.get(templateId);
-      const count = await tx.automationDelivery.count({
-        where: {
-          agencyId: job.agencyId, creatorId: job.creatorId, moduleKey: SFS_MODULE_KEY,
-          actionType: SFS_COMMENT_POST_ACTION_TYPE, createdAt: { gte: today },
-          status: { notIn: ["FAILED", "SKIPPED", "CANCELED"] },
-          payload: { path: ["templateId"], equals: templateId },
-        },
-      });
+      const quota = quotaByTemplate.get(templateId);
+      const count = quota.used + quota.pending;
       templateUses.set(templateId, count);
       return count;
     }
@@ -769,7 +759,17 @@ async function listSfs({ agencyId, creatorId, search = "", state = null, offset 
   const where = { agencyId, creatorId, ...(state ? { state } : {}), ...(q ? { OR: [
     { username: { contains: q, mode: "insensitive" } }, { displayName: { contains: q, mode: "insensitive" } }, { targetUserId: { contains: q, mode: "insensitive" } },
   ] } : {}) };
-  const today = dayStart(); const month = monthStart();
+  const templates = await loadTemplates({ agencyId, creatorId, db });
+  const [followQuota, commentLikesQuota, ...templateQuotas] = await readDailyQuotaBatch({ db, agencyId, creatorId,
+    specs: [
+      { quotaKind: "SFS_FOLLOW", limit: settings.dailyLimit },
+      { quotaKind: "SFS_COMMENT_LIKE", limit: settings.commentLikesDailyCap, unlimited: settings.commentLikesDailyCap === 0 },
+      ...templates.map(template => ({ quotaKind: "SFS_COMMENT_TEMPLATE", quotaKey: template.id, limit: template.dailyUseLimit })),
+    ] });
+  const quotas = { follow: followQuota, commentLikes: commentLikesQuota,
+    templates: templateQuotas.map(quota => ({ templateId: quota.key, ...quota })) };
+  const dayRange = { gte: new Date(followQuota.periodStart), lt: new Date(followQuota.periodEnd) };
+  const month = monthStart();
   const [items, count, ready, discovery, metricsRows] = await Promise.all([
     db.sfsTargetCandidate.findMany({ where, orderBy: [{ updatedAt: "desc" }, { discoveredAt: "desc" }], skip, take }),
     db.sfsTargetCandidate.count({ where }), sessionWriteWorkerCount({ agencyId, creatorId, db }),
@@ -780,9 +780,9 @@ async function listSfs({ agencyId, creatorId, search = "", state = null, offset 
       db.sfsTargetCandidate.count({ where: { agencyId, creatorId, state: "RECOVERY_REQUIRED" } }),
       db.automationDelivery.count({ where: { agencyId, creatorId, moduleKey: SFS_MODULE_KEY, status: "QUEUED" } }),
       db.automationDelivery.count({ where: { agencyId, creatorId, moduleKey: SFS_MODULE_KEY, status: { in: ["CLAIMED", "RUNNING", "COMMITTING", "RECONCILE_REQUIRED"] } } }),
-      db.automationDelivery.count({ where: { agencyId, creatorId, moduleKey: SFS_MODULE_KEY, actionType: SFS_COMMENT_POST_ACTION_TYPE, status: "COMPLETED", finishedAt: { gte: today } } }),
-      db.automationDelivery.count({ where: { agencyId, creatorId, moduleKey: SFS_MODULE_KEY, actionType: SFS_LIKE_COMMENT_ACTION_TYPE, status: "COMPLETED", finishedAt: { gte: today } } }),
-      db.automationDelivery.count({ where: { agencyId, creatorId, moduleKey: SFS_MODULE_KEY, actionType: SFS_UNFOLLOW_TARGET_ACTION_TYPE, status: "COMPLETED", finishedAt: { gte: today } } }),
+      db.automationDelivery.count({ where: { agencyId, creatorId, moduleKey: SFS_MODULE_KEY, actionType: SFS_COMMENT_POST_ACTION_TYPE, status: "COMPLETED", finishedAt: dayRange } }),
+      db.automationDelivery.count({ where: { agencyId, creatorId, moduleKey: SFS_MODULE_KEY, actionType: SFS_LIKE_COMMENT_ACTION_TYPE, status: "COMPLETED", finishedAt: dayRange } }),
+      db.automationDelivery.count({ where: { agencyId, creatorId, moduleKey: SFS_MODULE_KEY, actionType: SFS_UNFOLLOW_TARGET_ACTION_TYPE, status: "COMPLETED", finishedAt: dayRange } }),
       db.automationDelivery.count({ where: { agencyId, creatorId, moduleKey: SFS_MODULE_KEY, actionType: SFS_UNFOLLOW_TARGET_ACTION_TYPE, status: "COMPLETED", finishedAt: { gte: month } } }),
       db.automationDelivery.count({ where: { agencyId, creatorId, moduleKey: SFS_MODULE_KEY, status: "FAILED" } }),
     ]),
@@ -805,7 +805,7 @@ async function listSfs({ agencyId, creatorId, search = "", state = null, offset 
     };
   });
   return {
-    ok: true, creatorId, control, settings, worker: { ready: ready > 0, readyDevices: ready }, discovery,
+    ok: true, creatorId, control, settings, quotas, worker: { ready: ready > 0, readyDevices: ready }, discovery,
     metrics: { candidates, used, recoveryRequired, queued, running, commentsToday, likesToday, targetsToday, targetsMonth, failed },
     items: decisionRows,
     count, offset: skip, nextOffset: skip + items.length, hasMore: skip + items.length < count,

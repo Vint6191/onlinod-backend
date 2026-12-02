@@ -139,7 +139,8 @@ for (const [name, method] of [["follow-back", "ensureAutomaticFollowBack"], ["fo
   test(`actual ${name} wrapper carries fan refresh failures through to scheduler while preserving contract rejection`, async () => {
     const service = loadService(`./${name}-service`, {
       "./automation-control-service": controlAdapter,
-      "./db-transaction-service": { withDbAdvisoryXactLock: async () => ({ ok: true, summary: { created: 0 }, planned: 0, refreshFanIds: ["42"] }) },
+      "./db-transaction-service": { runDbTransaction: async (db, work) => work(db), withDbAdvisoryXactLock: async () => ({ ok: true, summary: { created: 0 }, planned: 0, refreshFanIds: ["42"] }) },
+      "./sfs-mutation-authority-service": { lockSfsScope: async () => {} },
     });
     const db = { subscriberDirectoryState: { findFirst: async () => ({ currentRunId: "run" }) }, deviceCreatorBinding: { count: async () => 1 } };
     const error = temporary();
@@ -159,7 +160,8 @@ test("actual Bumps source aggregation retains every source cause, including a no
   let calls = 0;
   const service = loadService("./bump-service", {
     "./automation-control-service": controlAdapter,
-    "./db-transaction-service": { withDbAdvisoryXactLock: async () => { throw errors[calls++]; } },
+    "./db-transaction-service": { runDbTransaction: async (db, work) => work(db), withDbAdvisoryXactLock: async () => { throw errors[calls++]; } },
+    "./sfs-mutation-authority-service": { lockSfsScope: async () => {} },
   });
   const outcome = await schedulerOutcome(() => service.ensureAutomaticBumps({ ...scope, db: { deviceCreatorBinding: { count: async () => 1 } } }));
   assert.equal(calls, 2);

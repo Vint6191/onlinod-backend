@@ -4,11 +4,13 @@ const { attachSchedulerFailureCause, inheritSchedulerFailureCauses } = require("
 const prisma = require("../prisma");
 const { readSubscriberConsumerPage } = require("./fan-consumer-cursor-service");
 const { assertAutomationDeliveryAdoption } = require("./automation-delivery-adoption-guard");
-const { withDbAdvisoryXactLock } = require("./db-transaction-service");
+const { runDbTransaction, withDbAdvisoryXactLock } = require("./db-transaction-service");
+const { lockSfsScope } = require("./sfs-mutation-authority-service");
 const { runWithAutomationWriteCommitFence } = require("./automation-write-commit-fence-service");
 const { projectFanObservationBatch, scheduleFanDataPointRefresh, scheduleDurableFanDataRefreshDebt, fanDataPointRefreshDecisionDurable, FAN_DATA_OBSERVATION_BATCH_MAX } = require("./fan-data-authority-service");
 const { dbAuthorityNow } = require("./db-time-authority-service");
 const { onlineObservationFresh } = require("./bump-write-window-service");
+const { readDailyQuota } = require("./automation-daily-quota-service");
 const { assertSubscriberPublicationIdle, validateSubscriberPublicationIdle } = require("./subscriber-publication-fence-service");
 const { PRECOMMIT_MUTABLE_STATUSES, ACTIVE_WRITE_WORKFLOW_STATUSES } = require("./automation-delivery-statuses");
 const { nextAutomationWriteSlot } = require("./automation-pacing-service");
@@ -245,7 +247,12 @@ async function scheduleBumpCurrentRefresh({
 async function planBumps({ agencyId, creatorId, userId = null, source = "manual", fanIds = [], limit = null, manual = false, db = prisma, scheduleFanRefresh = (args) => scheduleFanDataPointRefresh({ ...args, db }) }) {
   const normalizedSource = sourceKey(source);
   await requireCreator(agencyId, creatorId, db);
-  const result = await withDbAdvisoryXactLock({ db, key: `p11:bumps:${agencyId}:${creatorId}`, work: async (tx) => {
+  const result = await runDbTransaction(db, async (scoped) => {
+    // This shared scope prefix takes lifecycle/billing and Creator SHARE before
+    // the model fence, matching writers that own Creator UPDATE before the fence.
+    // Later delivery inserts therefore cannot invert their Creator FK row lock.
+    await lockSfsScope(scoped, { agencyId, creatorId });
+    return withDbAdvisoryXactLock({ db: scoped, key: `p11:bumps:${agencyId}:${creatorId}`, work: async (tx) => {
     const control = await assertAutomationEnabled({ agencyId, creatorId, moduleKey: BUMPS_MODULE_KEY, db: tx });
     const settings = control.modules.bumps.settings;
     const sourceEnabled = normalizedSource === "online" ? settings.onlineEnabled
@@ -279,16 +286,9 @@ async function planBumps({ agencyId, creatorId, userId = null, source = "manual"
       fanIds: candidates.map((candidate) => candidate.fanId),
     });
 
-    const reservedToday = await tx.automationDelivery.count({
-      where: {
-        agencyId, creatorId, moduleKey: BUMPS_MODULE_KEY, actionType: SEND_ACTION,
-        OR: [
-          { status: "COMPLETED", finishedAt: { gte: dayStart() } },
-          { status: { in: ACTIVE_ACTION_STATUSES }, createdAt: { gte: dayStart() } },
-        ],
-      },
-    });
-    let remaining = Math.max(0, settings.dailyLimit - reservedToday);
+    const quota = await readDailyQuota({ db: tx, agencyId, creatorId,
+      quotaKind: "BUMPS_SEND", limit: settings.dailyLimit });
+    let remaining = quota.planningRemaining;
     let slot = await nextAutomationWriteSlot({
       agencyId, creatorId, actionType: SEND_ACTION,
       workspaceSettings: control.workspace.settings, actionSettings: settings, now: new Date(), db: tx,
@@ -394,6 +394,7 @@ async function planBumps({ agencyId, creatorId, userId = null, source = "manual"
       refreshFields: [...refreshFields],
     };
   }, options: { timeout: 30_000 } });
+  }, { timeout: 30_000 });
   const fanRefresh = await scheduleBumpCurrentRefresh({
     agencyId,
     creatorId,
@@ -1198,6 +1199,8 @@ async function getBumpOverview({ agencyId, creatorId, db = prisma }) {
   const control = await getAutomationControlSnapshot({ agencyId, creatorId, db });
   const now = new Date();
   const settings = control.modules.bumps.settings;
+  const quota = await readDailyQuota({ db, agencyId, creatorId, quotaKind: "BUMPS_SEND", limit: settings.dailyLimit });
+  const dayRange = { gte: new Date(quota.periodStart), lt: new Date(quota.periodEnd) };
   const snapshot = await currentSubscriberRun({ agencyId, creatorId, db });
   const snapshotSources = configuredSnapshotSources(settings);
   const [templates, fanStates, queued, claimed, running, completed, failed, replied, canceled, readyDevices] = await Promise.all([
@@ -1206,8 +1209,8 @@ async function getBumpOverview({ agencyId, creatorId, db = prisma }) {
     db.automationDelivery.count({ where: { agencyId, creatorId, moduleKey: BUMPS_MODULE_KEY, status: { in: ["QUEUED", "RETRY_SCHEDULED"] } } }),
     db.automationDelivery.count({ where: { agencyId, creatorId, moduleKey: BUMPS_MODULE_KEY, status: "CLAIMED" } }),
     db.automationDelivery.count({ where: { agencyId, creatorId, moduleKey: BUMPS_MODULE_KEY, status: { in: ["RUNNING", "COMMITTING", "RECONCILE_REQUIRED"] } } }),
-    db.automationDelivery.count({ where: { agencyId, creatorId, moduleKey: BUMPS_MODULE_KEY, actionType: SEND_ACTION, status: "COMPLETED", finishedAt: { gte: dayStart(now) } } }),
-    db.automationDelivery.count({ where: { agencyId, creatorId, moduleKey: BUMPS_MODULE_KEY, status: "FAILED", updatedAt: { gte: dayStart(now) } } }),
+    db.automationDelivery.count({ where: { agencyId, creatorId, moduleKey: BUMPS_MODULE_KEY, actionType: SEND_ACTION, status: "COMPLETED", finishedAt: dayRange } }),
+    db.automationDelivery.count({ where: { agencyId, creatorId, moduleKey: BUMPS_MODULE_KEY, status: "FAILED", updatedAt: dayRange } }),
     db.bumpDeliveryStat.aggregate({ where: { agencyId, creatorId }, _sum: { replied: true } }),
     db.bumpDeliveryStat.aggregate({ where: { agencyId, creatorId }, _sum: { canceled: true } }),
     sessionWriteWorkerCount({ agencyId, creatorId, db }),
@@ -1259,7 +1262,7 @@ async function getBumpOverview({ agencyId, creatorId, db = prisma }) {
   if (!readyDevices) reasons.push("no_ready_worker");
 
   return {
-    ok: true, creatorId, control,
+    ok: true, creatorId, control, quota,
     worker: { ready: readyDevices > 0, readyDevices },
     planning: {
       ready: reasons.length === 0,

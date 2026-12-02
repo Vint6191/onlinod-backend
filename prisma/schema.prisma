@@ -7046,3 +7046,44 @@ model CreatorBillingRecoverySnapshot {
   receiptId String
   proof Json
 }
+
+// Immutable daily permissions; boundaries belong to the agency calendar.
+model AutomationDailyQuotaCalendar {
+  agencyId String @id
+  periodId String
+  timezone String
+  day String
+  periodStart DateTime
+  periodEnd DateTime
+  windowStart DateTime
+  pendingTimezone String?
+  pendingTimezoneEffectiveAt DateTime?
+  seededAt DateTime
+  updatedAt DateTime
+}
+
+model AutomationDailyQuotaGrant {
+  id String @id
+  agencyId String
+  creatorId String
+  deliveryId String
+  writeCommitRevision Int
+  quotaKind String
+  quotaKey String @default("")
+  periodId String
+  day String
+  timezone String
+  chargedAt DateTime
+  validUntil DateTime
+  weight Int @default(1)
+  legacy Boolean @default(false)
+  userId String?
+  deviceId String?
+  gatePermitId String?
+  unusedGateCanceledAt DateTime?
+  releasedAt DateTime?
+  evidence Json @default("{}")
+
+  @@unique([agencyId, creatorId, deliveryId, writeCommitRevision, quotaKind, quotaKey], map: "AutomationDailyQuotaGrant_attempt_key")
+  // Partial window/gate/proof indexes and CHECK constraints live in SQL.
+}

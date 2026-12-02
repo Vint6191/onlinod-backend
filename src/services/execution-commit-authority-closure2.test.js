@@ -95,11 +95,20 @@ function loadPlanningServices(rootDb) {
 }
 
 test("Closure2 TransactionClient without $transaction supports SFS completion and Likes/SFS/Bumps planning", async () => {
+  const authorityNow = new Date();
+  const periodStart = new Date(authorityNow); periodStart.setUTCHours(0, 0, 0, 0);
+  const periodEnd = new Date(periodStart.getTime() + 86_400_000);
   const tx = {
     $queryRawUnsafe: async (sql, id, agencyId) => {
       if (/pg_advisory_xact_lock/.test(String(sql))) throw new Error("void deserialization");
       if (/FROM "Agency"/.test(sql)) return [{ id, deletedAt: null, status: "ACTIVE" }];
       if (/FROM "CreatorAccount"/.test(sql)) return [{ id, agencyId, deletedAt: null }];
+      if (sql.includes('clock_timestamp() AS "authorityNow"')) return [{ authorityNow }];
+      if (sql.includes('SELECT * FROM "AutomationDailyQuotaCalendar"')) return [{
+        agencyId: id, periodId: "fixture-day", timezone: "UTC", day: periodStart.toISOString().slice(0, 10),
+        periodStart, periodEnd, windowStart: periodStart, pendingTimezone: null,
+      }];
+      if (sql.includes('COALESCE(sum(g.weight),0)') || sql.includes('count(d.id)::bigint AS pending')) return [{ ordinal: 0, used: 0n, pending: 0n, conservative: false }];
       return [];
     },
     $executeRawUnsafe: async () => 1,
@@ -194,6 +203,8 @@ function actionFixture() {
     },
   ];
   const db = {
+    // Empty quota-grant recovery is read through the billing fixture below.
+    $executeRawUnsafe: async (sql) => { assert.match(sql, /pg_advisory_xact_lock|^SELECT set_config|^SET CONSTRAINTS ALL IMMEDIATE$/); return 1; },
     workerDevice: { findUnique: async () => ({ id: "device-1", userId: "user-1", agencyId: "agency-1", lastSeenAt: new Date() }) },
     agencyMember: { findFirst: async () => ({ id: "member-1", agencyId: "agency-1", accessEpoch: 7, role: "OWNER", assignedCreators: "all" }) },
     creatorAccount: { findMany: async () => [{ id: "creator-1" }] },

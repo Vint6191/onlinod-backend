@@ -31,6 +31,8 @@ const { isCommentDelivery, preserveCommentSettlement, mintActionCommentSettlemen
 const { CREATOR_WRITE_LANE_STATUSES } = require("./automation-delivery-statuses");
 const { deliveryRequiresReconciliation, unresolvedDeliveryWhere, deliveryOutcomeSnapshotWhere } = require("./automation-outcome-contract");
 const { claimPacingRetryAt } = require("./automation-pacing-service");
+const { DAILY_QUOTA_PROTOCOL, reserveDailyQuota, releaseUnusedDailyQuota,
+  findProvablyUnusedDailyQuotaGrants } = require("./automation-daily-quota-service");
 const {
   FAILURE_CATEGORIES, SAFE_RETRY_CATEGORIES, normalizeFailureCategory, classifyAutomationFailure, automationActionWriteSemantics,
 } = require("./automation-failure-taxonomy");
@@ -282,6 +284,7 @@ async function sweepExpiredAutomationLeases(input = new Date()) {
   const now = options.now instanceof Date ? options.now : new Date(options.now || Date.now());
   const agencyId = clean(options.agencyId, 180);
   const creatorIds = Array.isArray(options.creatorIds) ? [...new Set(options.creatorIds.map(String).filter(Boolean))] : null;
+  const unusedQuotaRecovery = await recoverUnusedDailyQuotaWrites({ db: client, agencyId, creatorIds });
   const scopeWhere = {
     originKind: "AUTOMATION",
     ...(agencyId ? { agencyId } : {}),
@@ -294,7 +297,7 @@ async function sweepExpiredAutomationLeases(input = new Date()) {
     where: { ...scopeWhere, status: { in: ["PAUSED", "CANCELED", "FAILED"] }, ...unresolvedDeliveryWhere() },
     orderBy: { id: "asc" }, take: 100,
   });
-  let changed = 0;
+  let changed = unusedQuotaRecovery.recovered;
   for (const row of strandedControls) {
     if (!deliveryRequiresReconciliation(row)) continue;
     const repaired = await runDbTransaction(client, async (tx) => {
@@ -1204,6 +1207,131 @@ async function validateActionDelivery(input) {
   return { ok: true, id: delivery.id, status: delivery.status, leaseRevision: delivery.leaseRevision, control: control.effective };
 }
 
+function dailyQuotaKind(delivery) {
+  if (delivery?.originKind !== "AUTOMATION") return null;
+  if (delivery.moduleKey === "bumps" && delivery.actionType === "SEND_MESSAGE") return "BUMPS_SEND";
+  if (delivery.moduleKey !== SFS_MODULE_KEY) return null;
+  return ({ SFS_FOLLOW_TARGET: "SFS_FOLLOW", SFS_LIKE_COMMENT: "SFS_COMMENT_LIKE",
+    SFS_COMMENT_POST: "SFS_COMMENT_TEMPLATE" })[delivery.actionType] || null;
+}
+
+async function dailyQuotaDefinition({ db, delivery, control }) {
+  const quotaKind = dailyQuotaKind(delivery);
+  if (!quotaKind) return null;
+  if (quotaKind === "BUMPS_SEND") return { quotaKind, limit: control.modules.bumps.settings.dailyLimit };
+  const settings = control.modules.sfs.settings;
+  if (quotaKind === "SFS_FOLLOW") return { quotaKind, limit: settings.dailyLimit };
+  if (quotaKind === "SFS_COMMENT_LIKE") return { quotaKind, limit: settings.commentLikesDailyCap,
+    unlimited: settings.commentLikesDailyCap === 0 };
+  const templateId = clean(object(delivery.payload).templateId, 160);
+  const tasks = templateId ? await db.$queryRawUnsafe(`SELECT "id","rules" FROM "AutomationTask"
+    WHERE "id"=$1 AND "agencyId"=$2 AND "creatorId"=$3 AND "type"='sfs_comment' FOR SHARE`,
+  templateId, delivery.agencyId, delivery.creatorId) : [];
+  if (!tasks.length) throw new ActionDeliveryError("DAILY_QUOTA_TEMPLATE_REQUIRED", "The queued SFS comment has no authoritative template quota");
+  const value = Number(object(tasks[0].rules).dailyUseLimit);
+  const limit = Number.isFinite(value) ? Math.max(1, Math.min(100, Math.floor(value))) : 20;
+  return { quotaKind, quotaKey: templateId, limit };
+}
+
+async function deferDailyQuotaDelivery({ db, delivery, admission }) {
+  const now = new Date(admission.quota.serverNow);
+  const retryAt = new Date(admission.retryAt || admission.quota.nextResetAt);
+  const changed = await db.automationDelivery.updateMany({
+    where: { id: delivery.id, status: "RUNNING", leaseRevision: delivery.leaseRevision,
+      writeCommitRevision: delivery.writeCommitRevision, claimedByDeviceId: delivery.claimedByDeviceId,
+      leaseTokenHash: delivery.leaseTokenHash },
+    data: { status: "RETRY_SCHEDULED", notBefore: retryAt, lastCheckedAt: now, finishedAt: null,
+      failureCode: "daily_limit", failureCategory: null, reportedFailureCategory: null, lastError: null,
+      claimedByDeviceId: null, claimedAt: null, claimUntil: null, leaseTokenHash: null,
+      leaseRevision: { increment: 1 }, attempts: Math.max(0, delivery.attempts - 1),
+      result: { ...object(delivery.result), dailyQuota: admission.quota,
+        quotaWait: { code: "daily_limit", retryAt: retryAt.toISOString() } } },
+  });
+  if (!changed.count) throw new ActionDeliveryError("DELIVERY_LEASE_STALE", "Delivery changed before its daily quota deferral");
+  if (typeof db.fanObservationReadLease?.deleteMany === "function") await db.fanObservationReadLease.deleteMany({ where: { deliveryId: delivery.id } });
+  const current = await db.automationDelivery.findUnique({ where: { id: delivery.id } });
+  await updateModuleCandidateProgress(current, "RETRY_SCHEDULED", "daily_limit", db);
+  return { ok: true, protocol: DAILY_QUOTA_PROTOCOL, decision: "WAITING", code: "daily_limit",
+    id: delivery.id, deliveryStatus: "RETRY_SCHEDULED", retryAt, quota: admission.quota };
+}
+
+async function releaseUnusedWriteInTransaction({ db, input, system = false }) {
+  const initial = await db.automationDelivery.findUnique({ where: { id: input.deliveryId } });
+  if (!initial || !dailyQuotaKind(initial)) throw new ActionDeliveryError("DELIVERY_NOT_FOUND", "Quota delivery not found", 404);
+  if (!system) {
+    const { device, member } = await requireOwnedSeniorDevice({ userId: input.userId, deviceId: input.deviceId, db });
+    if (device.agencyId !== initial.agencyId) throw new ActionDeliveryError("DELIVERY_DEVICE_AGENCY_MISMATCH", "Delivery belongs to another agency", 403);
+    await requireCreatorAccess({ agencyId: initial.agencyId, member, creatorId: initial.creatorId, db });
+  }
+  await lockCleanupMutation(db, initial);
+  await lockAutomationWriteCommitFence({ db, agencyId: initial.agencyId, creatorId: initial.creatorId });
+  await db.$queryRawUnsafe('SELECT "id" FROM "AutomationDelivery" WHERE "id"=$1 FOR UPDATE', initial.id);
+  const delivery = await db.automationDelivery.findUnique({ where: { id: initial.id } });
+  const released = await releaseUnusedDailyQuota({ db, agencyId: delivery.agencyId, creatorId: delivery.creatorId,
+    deliveryId: delivery.id, writeCommitRevision: input.writeCommitRevision,
+    grantId: input.quotaGrantId, gatePermitId: input.gatePermitId, userId: input.userId, deviceId: input.deviceId });
+  if (released.duplicate) return { ok: true, protocol: DAILY_QUOTA_PROTOCOL, decision: "WAITING",
+    code: "quota_grant_unused", duplicate: true, deliveryStatus: delivery.status,
+    willRetry: delivery.status === "RETRY_SCHEDULED",
+    id: delivery.id, quotaGrantId: input.quotaGrantId, gatePermitId: input.gatePermitId,
+    writeCommitRevision: input.writeCommitRevision,
+    ...(released.quota ? { quota: released.quota } : {}) };
+  if (delivery.status === "COMPLETED") throw new ActionDeliveryError("DAILY_QUOTA_ALREADY_COMPLETED", "A completed write cannot be released as unused");
+  const now = await dbAuthorityNow({ db, fallbackNow: new Date() });
+  const prior = object(delivery.result);
+  const { messageSettlement: _message, commentSettlement: _comment, reconciliationStartedAt: _reconciliation,
+    quotaWait: _wait, ...rest } = prior;
+  const stopped = delivery.status === "CANCELED" || delivery.status === "PAUSED" || prior.stopAfterReconciliation === true;
+  const closedUnknown = delivery.status === "FAILED" && (delivery.failureCode === "outcome_unresolved_do_not_retry"
+    || prior.outcomeState === "UNRESOLVED_DO_NOT_RETRY");
+  const retry = !stopped && (["COMMITTING", "RECONCILE_REQUIRED", "RUNNING"].includes(delivery.status) || closedUnknown);
+  const status = retry ? "RETRY_SCHEDULED" : delivery.status;
+  const changed = await db.automationDelivery.updateMany({
+    where: { id: delivery.id, status: delivery.status, writeCommitRevision: input.writeCommitRevision,
+      leaseRevision: delivery.leaseRevision },
+    data: { status, writeCommitAt: null, failureCode: retry ? "quota_grant_unused" : delivery.failureCode,
+      failureCategory: null, reportedFailureCategory: null, lastError: retry ? null : delivery.lastError,
+      notBefore: retry ? now : delivery.notBefore, finishedAt: retry ? null : delivery.finishedAt,
+      claimedByDeviceId: null, claimedAt: null, claimUntil: null, leaseTokenHash: null,
+      leaseRevision: { increment: 1 }, attempts: Math.max(0, delivery.attempts - 1), lastCheckedAt: now,
+      result: { ...rest, outcomeState: "PROVEN_NO_EFFECT", writeReachedWire: false, provenNoEffect: true,
+        quotaNoStart: { grantId: input.quotaGrantId, gatePermitId: input.gatePermitId,
+          writeCommitRevision: input.writeCommitRevision, releasedAt: now.toISOString() },
+        ...(released.quota ? { dailyQuota: released.quota } : {}) } },
+  });
+  if (!changed.count) throw new ActionDeliveryError("DELIVERY_LEASE_STALE", "Delivery changed before unused write recovery");
+  if (typeof db.fanObservationReadLease?.deleteMany === "function") await db.fanObservationReadLease.deleteMany({ where: { deliveryId: delivery.id } });
+  const current = await db.automationDelivery.findUnique({ where: { id: delivery.id } });
+  if (retry) await updateModuleCandidateProgress(current, "RETRY_SCHEDULED", "quota_grant_unused", db);
+  return { ok: true, protocol: DAILY_QUOTA_PROTOCOL, decision: "WAITING", code: "quota_grant_unused",
+    duplicate: false, deliveryStatus: status, willRetry: status === "RETRY_SCHEDULED", retryAt: retry ? now : null,
+    id: delivery.id, quotaGrantId: input.quotaGrantId, gatePermitId: input.gatePermitId,
+    writeCommitRevision: input.writeCommitRevision,
+    ...(released.quota ? { quota: released.quota } : {}) };
+}
+
+async function releaseUnusedWriteActionDelivery(input) {
+  if (input.quotaProtocol !== DAILY_QUOTA_PROTOCOL) throw new ActionDeliveryError("DAILY_QUOTA_VERSION_REQUIRED", "Update Desktop to use execution-day quota admission", 426);
+  return runDbTransaction(prisma, db => releaseUnusedWriteInTransaction({ db, input }), { timeout: 30_000 });
+}
+
+async function recoverUnusedDailyQuotaWrites({ db = prisma, agencyId = null, creatorIds = null } = {}) {
+  const rows = await findProvablyUnusedDailyQuotaGrants({ db, agencyId, creatorIds, limit: 100 });
+  let recovered = 0;
+  for (const row of rows) {
+    try {
+      const result = await runDbTransaction(db, tx => releaseUnusedWriteInTransaction({ db: tx, system: true,
+        input: { deliveryId: row.deliveryId, writeCommitRevision: row.writeCommitRevision,
+          quotaGrantId: row.grantId, gatePermitId: row.gatePermitId, userId: row.userId, deviceId: row.deviceId } }), { timeout: 30_000 });
+      if (!result.duplicate) recovered += 1;
+    } catch (error) {
+      // A concurrent settlement/recovery may win after the bounded discovery.
+      if (!["DELIVERY_NOT_FOUND", "DELIVERY_LEASE_STALE", "AUTOMATION_QUOTA_DELIVERY_STALE", "DAILY_QUOTA_ALREADY_COMPLETED"].includes(error?.code)) throw error;
+    }
+  }
+  return { recovered };
+}
+
 async function prepareWriteActionDelivery(input) {
   try {
     const outcome = await runDbTransaction(prisma, async (tx) => {
@@ -1213,6 +1341,11 @@ async function prepareWriteActionDelivery(input) {
     // lease after acquiring it so a queued control/revoke transition cannot
     // race a stale pre-lock delivery snapshot into COMMITTING.
     delivery = await requireLease({ ...input, db: tx, lockAccess: true });
+    const quotaKind = dailyQuotaKind(delivery);
+    if (quotaKind && input.quotaProtocol !== DAILY_QUOTA_PROTOCOL) {
+      throw new ActionDeliveryError("DAILY_QUOTA_VERSION_REQUIRED", "Update Desktop before issuing an execution-day write permit", 426);
+    }
+    if (quotaKind && !clean(input.gatePermitId, 200)) throw new ActionDeliveryError("DAILY_QUOTA_GATE_PERMIT_REQUIRED", "Execution-day admission requires an unused provider gate permit", 400);
     if (input.messageSettlementVersion === 1 && !isMessageDelivery(delivery)) {
       throw new ActionDeliveryError("ACTION_MESSAGE_SETTLEMENT_SCOPE_INVALID", "Message receipt protocol requires a Bump send", 400);
     }
@@ -1223,12 +1356,13 @@ async function prepareWriteActionDelivery(input) {
       throw new ActionDeliveryError("ACTION_COMMENT_SETTLEMENT_VERSION_REQUIRED", "Update Desktop before issuing another SFS comment: durable exact receipts are required", 409);
     }
     if (delivery.status === "COMMITTING" && delivery.writeCommitAt) {
-      if (input.messageSettlementVersion === 1 || input.commentSettlementVersion === 1) throw new ActionDeliveryError("DELIVERY_ALREADY_COMMITTING", "Send already crossed the write commit boundary");
+      if (quotaKind || input.messageSettlementVersion === 1 || input.commentSettlementVersion === 1) throw new ActionDeliveryError("DELIVERY_ALREADY_COMMITTING", "Send already crossed the write commit boundary");
       return { ok: true, duplicate: true, id: delivery.id, status: delivery.status, leaseRevision: delivery.leaseRevision, writeCommitRevision: delivery.writeCommitRevision, writeCommitAt: delivery.writeCommitAt };
     }
     if (deliveryRequiresReconciliation(delivery)) throw new ActionDeliveryError("DELIVERY_RECONCILIATION_REQUIRED", "Delivery must prove the previous external write outcome before another write permit");
     if (delivery.status !== "RUNNING") throw new ActionDeliveryError("DELIVERY_NOT_RUNNING", `Delivery status is ${delivery.status}`);
     const control = await assertDeliveryControl(delivery, { db: tx });
+    const quotaDefinition = await dailyQuotaDefinition({ db: tx, delivery, control });
     let now = (await assertBillingWriteAdmission({ db: tx, agencyId: delivery.agencyId, creatorId: delivery.creatorId })).now;
     let fanCurrentFence = null;
     if (delivery.moduleKey === "follow_back") {
@@ -1295,29 +1429,50 @@ async function prepareWriteActionDelivery(input) {
       "phase3_fan_consumer_v1_current_bounded",
     );
 
+    // Online TTL/CAS reads the DB clock after its row locks. The quota clock is
+    // sampled afterwards; a denied budget rolls this private transition back.
+    if (quotaDefinition) await tx.$executeRawUnsafe("SAVEPOINT automation_daily_quota_prepare");
+    let committing;
     if (isOnlineBumpSend(delivery)) {
-      const committing = await commitOnlineBumpWrite({ db: tx, delivery,
+      committing = await commitOnlineBumpWrite({ db: tx, delivery,
         deviceId: input.deviceId, leaseToken: input.leaseToken, leaseRevision: input.leaseRevision,
         ttlMs: control.modules.bumps.settings.onlineObservationTtlMs });
       if (!committing) throw new ActionDeliveryError("DELIVERY_COMMIT_PERMIT_STALE", "Delivery changed before write commit permit");
       if (committing.status === "SKIPPED") {
+        if (quotaDefinition) await tx.$executeRawUnsafe("RELEASE SAVEPOINT automation_daily_quota_prepare");
         await finalizeBumpTerminal({ delivery: committing, status: "SKIPPED", failureCode: "stale_candidate", db: tx });
         return { bumpDenied: { ok: false, terminal: true, status: "SKIPPED", code: "stale_candidate" }, delivery };
       }
-      return { ok: true, duplicate: false, id: committing.id, status: committing.status,
-        leaseRevision: committing.leaseRevision, writeCommitRevision: committing.writeCommitRevision, writeCommitAt: committing.writeCommitAt,
-        ...(input.messageSettlementVersion === 1 ? await mintActionMessageSettlement({ db: tx, delivery: committing, deviceId: input.deviceId }) : {}) };
+    } else {
+      const changed = await tx.automationDelivery.updateMany({
+        where: { id: delivery.id, status: "RUNNING", claimedByDeviceId: input.deviceId, leaseTokenHash: hashToken(input.leaseToken), leaseRevision: input.leaseRevision, claimUntil: { gt: now } },
+        data: { status: "COMMITTING", writeCommitRevision: { increment: 1 }, writeCommitAt: now, lastCheckedAt: now,
+          result: { ...object(delivery.result), writeCommitGrantedAt: now.toISOString(), writeCommitLeaseRevision: delivery.leaseRevision } },
+      });
+      if (!changed.count) throw new ActionDeliveryError("DELIVERY_COMMIT_PERMIT_STALE", "Delivery changed before write commit permit");
+      committing = await tx.automationDelivery.findUnique({ where: { id: delivery.id } });
     }
-    const changed = await tx.automationDelivery.updateMany({
-      where: { id: delivery.id, status: "RUNNING", claimedByDeviceId: input.deviceId, leaseTokenHash: hashToken(input.leaseToken), leaseRevision: input.leaseRevision, claimUntil: { gt: now } },
-      data: {
-        status: "COMMITTING", writeCommitRevision: { increment: 1 }, writeCommitAt: now, lastCheckedAt: now,
-        result: { ...object(delivery.result), writeCommitGrantedAt: now.toISOString(), writeCommitLeaseRevision: delivery.leaseRevision },
-      },
-    });
-    if (!changed.count) throw new ActionDeliveryError("DELIVERY_COMMIT_PERMIT_STALE", "Delivery changed before write commit permit");
-    const committing = await tx.automationDelivery.findUnique({ where: { id: delivery.id } });
-    return { ok: true, duplicate: false, id: committing.id, status: committing.status, leaseRevision: committing.leaseRevision, writeCommitRevision: committing.writeCommitRevision, writeCommitAt: committing.writeCommitAt,
+    let admission = null;
+    if (quotaDefinition) {
+      admission = await reserveDailyQuota({ db: tx, agencyId: delivery.agencyId, creatorId: delivery.creatorId,
+        deliveryId: delivery.id, writeCommitRevision: committing.writeCommitRevision,
+        gatePermitId: input.gatePermitId, userId: input.userId, deviceId: input.deviceId, ...quotaDefinition });
+      if (!admission.ok) {
+        await tx.$executeRawUnsafe("ROLLBACK TO SAVEPOINT automation_daily_quota_prepare");
+        await tx.$executeRawUnsafe("RELEASE SAVEPOINT automation_daily_quota_prepare");
+        if (admission.terminal && admission.code === "stale_candidate") {
+          const validation = { ok: false, terminal: true, status: "SKIPPED", code: "stale_candidate" };
+          await applyBumpValidationTransition(delivery, validation, new Date(admission.quota.serverNow), null, tx);
+          return { bumpDenied: validation, delivery };
+        }
+        if (admission.waiting || admission.code === "daily_limit") return deferDailyQuotaDelivery({ db: tx, delivery, admission });
+        throw new ActionDeliveryError(admission.code || "DAILY_QUOTA_ADMISSION_FAILED", "Execution-day quota admission was not granted");
+      }
+      await tx.$executeRawUnsafe("RELEASE SAVEPOINT automation_daily_quota_prepare");
+    }
+    return { ok: true, duplicate: false, id: committing.id, status: committing.status,
+      leaseRevision: committing.leaseRevision, writeCommitRevision: committing.writeCommitRevision, writeCommitAt: committing.writeCommitAt,
+      ...(admission ? { protocol: DAILY_QUOTA_PROTOCOL, decision: "GRANTED", grant: admission.grant, quota: admission.quota } : {}),
       ...(input.messageSettlementVersion === 1 ? await mintActionMessageSettlement({ db: tx, delivery: committing, deviceId: input.deviceId }) : {}),
       ...(input.commentSettlementVersion === 1 ? await mintActionCommentSettlement({ db: tx, delivery: committing, deviceId: input.deviceId }) : {}) };
     }, { timeout: 30_000 });
@@ -1911,6 +2066,8 @@ module.exports = {
   startActionDelivery,
   validateActionDelivery,
   prepareWriteActionDelivery,
+  releaseUnusedWriteActionDelivery,
+  recoverUnusedDailyQuotaWrites,
   completeActionDelivery,
   failActionDelivery,
   releaseActionDelivery,

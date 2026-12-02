@@ -1,5 +1,5 @@
 {
-  "version": "nod_current_v46_provider_gate_rate_limit",
+  "version": "nod_current_v47_automation_daily_quota",
   "migrations": [
     {
       "migration": "20261014000000_notification_source_ledger",
@@ -204,6 +204,10 @@
     {
       "migration": "20261201000000_provider_gate_rate_limit",
       "checksum": "08981f40c1e9b11075c2ad81c1965bad3e512d7d077d3531c6b3ce8dffb32966"
+    },
+    {
+      "migration": "20261201010000_automation_daily_quota",
+      "checksum": "1b22b39bbc481164221a1287b7c50537131e9a8ba0b1a2408d54dcb130de138d"
     }
   ],
   "extension": {
@@ -398,6 +402,14 @@
       },
       {
         "name": "OfProviderRequestGateRateLimit",
+        "persistence": "p"
+      },
+      {
+        "name": "AutomationDailyQuotaCalendar",
+        "persistence": "p"
+      },
+      {
+        "name": "AutomationDailyQuotaGrant",
         "persistence": "p"
       }
     ],
@@ -4401,6 +4413,254 @@
         "udt_name": "text",
         "is_nullable": "YES",
         "column_default": null
+      },
+      {
+        "table": "AutomationDailyQuotaCalendar",
+        "name": "agencyId",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "AutomationDailyQuotaCalendar",
+        "name": "periodId",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "AutomationDailyQuotaCalendar",
+        "name": "timezone",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "AutomationDailyQuotaCalendar",
+        "name": "day",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "AutomationDailyQuotaCalendar",
+        "name": "periodStart",
+        "data_type": "timestamp without time zone",
+        "udt_name": "timestamp",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "AutomationDailyQuotaCalendar",
+        "name": "periodEnd",
+        "data_type": "timestamp without time zone",
+        "udt_name": "timestamp",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "AutomationDailyQuotaCalendar",
+        "name": "windowStart",
+        "data_type": "timestamp without time zone",
+        "udt_name": "timestamp",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "AutomationDailyQuotaCalendar",
+        "name": "pendingTimezone",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "YES",
+        "column_default": null
+      },
+      {
+        "table": "AutomationDailyQuotaCalendar",
+        "name": "pendingTimezoneEffectiveAt",
+        "data_type": "timestamp without time zone",
+        "udt_name": "timestamp",
+        "is_nullable": "YES",
+        "column_default": null
+      },
+      {
+        "table": "AutomationDailyQuotaCalendar",
+        "name": "seededAt",
+        "data_type": "timestamp without time zone",
+        "udt_name": "timestamp",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "AutomationDailyQuotaCalendar",
+        "name": "updatedAt",
+        "data_type": "timestamp without time zone",
+        "udt_name": "timestamp",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "AutomationDailyQuotaGrant",
+        "name": "id",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "AutomationDailyQuotaGrant",
+        "name": "agencyId",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "AutomationDailyQuotaGrant",
+        "name": "creatorId",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "AutomationDailyQuotaGrant",
+        "name": "deliveryId",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "AutomationDailyQuotaGrant",
+        "name": "writeCommitRevision",
+        "data_type": "integer",
+        "udt_name": "int4",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "AutomationDailyQuotaGrant",
+        "name": "quotaKind",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "AutomationDailyQuotaGrant",
+        "name": "quotaKey",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "NO",
+        "column_default": "''::text"
+      },
+      {
+        "table": "AutomationDailyQuotaGrant",
+        "name": "periodId",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "AutomationDailyQuotaGrant",
+        "name": "day",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "AutomationDailyQuotaGrant",
+        "name": "timezone",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "AutomationDailyQuotaGrant",
+        "name": "chargedAt",
+        "data_type": "timestamp without time zone",
+        "udt_name": "timestamp",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "AutomationDailyQuotaGrant",
+        "name": "validUntil",
+        "data_type": "timestamp without time zone",
+        "udt_name": "timestamp",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "AutomationDailyQuotaGrant",
+        "name": "weight",
+        "data_type": "integer",
+        "udt_name": "int4",
+        "is_nullable": "NO",
+        "column_default": "1"
+      },
+      {
+        "table": "AutomationDailyQuotaGrant",
+        "name": "legacy",
+        "data_type": "boolean",
+        "udt_name": "bool",
+        "is_nullable": "NO",
+        "column_default": "false"
+      },
+      {
+        "table": "AutomationDailyQuotaGrant",
+        "name": "userId",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "YES",
+        "column_default": null
+      },
+      {
+        "table": "AutomationDailyQuotaGrant",
+        "name": "deviceId",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "YES",
+        "column_default": null
+      },
+      {
+        "table": "AutomationDailyQuotaGrant",
+        "name": "gatePermitId",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "YES",
+        "column_default": null
+      },
+      {
+        "table": "AutomationDailyQuotaGrant",
+        "name": "unusedGateCanceledAt",
+        "data_type": "timestamp without time zone",
+        "udt_name": "timestamp",
+        "is_nullable": "YES",
+        "column_default": null
+      },
+      {
+        "table": "AutomationDailyQuotaGrant",
+        "name": "releasedAt",
+        "data_type": "timestamp without time zone",
+        "udt_name": "timestamp",
+        "is_nullable": "YES",
+        "column_default": null
+      },
+      {
+        "table": "AutomationDailyQuotaGrant",
+        "name": "evidence",
+        "data_type": "jsonb",
+        "udt_name": "jsonb",
+        "is_nullable": "NO",
+        "column_default": "'{}'::jsonb"
       }
     ],
     "enums": [],
@@ -4575,6 +4835,11 @@
         "name": "onlinod_subscription_page_receipt_immutable_v1",
         "args": "",
         "hash": "f05ddb3f0bddc5ab8d8a93f69f179b033332676ad45c4a45dc36cefa9c8554ee"
+      },
+      {
+        "name": "onlinod_snapshot_daily_quota_unused_gate",
+        "args": "",
+        "hash": "e24aa1bd7d9c50677dcb2621b21c44b71011fec9a158bf141d7951965a5d516a"
       }
     ],
     "triggers": [
@@ -5097,6 +5362,14 @@
         "definition": "CREATE TRIGGER \"CreatorSubscriptionPageReceipt_immutable_v1\" BEFORE UPDATE ON public.\"CreatorSubscriptionPageReceipt\" FOR EACH ROW EXECUTE FUNCTION onlinod_subscription_page_receipt_immutable_v1()",
         "args": "",
         "function": "onlinod_subscription_page_receipt_immutable_v1"
+      },
+      {
+        "table": "OfProviderRequestGatePermit",
+        "name": "onlinod_daily_quota_unused_gate",
+        "type": 17,
+        "definition": "CREATE TRIGGER onlinod_daily_quota_unused_gate AFTER UPDATE OF \"canceledAt\" ON public.\"OfProviderRequestGatePermit\" FOR EACH ROW EXECUTE FUNCTION onlinod_snapshot_daily_quota_unused_gate()",
+        "args": "",
+        "function": "onlinod_snapshot_daily_quota_unused_gate"
       }
     ],
     "constraints": [
@@ -6347,6 +6620,46 @@
         "deferrable": false,
         "deferred": false,
         "definition": "PRIMARY KEY (\"creatorId\", \"permitId\")"
+      },
+      {
+        "table": "AutomationDailyQuotaCalendar",
+        "name": "AutomationDailyQuotaCalendar_pkey",
+        "type": "p",
+        "deferrable": false,
+        "deferred": false,
+        "definition": "PRIMARY KEY (\"agencyId\")"
+      },
+      {
+        "table": "AutomationDailyQuotaCalendar",
+        "name": "AutomationDailyQuotaCalendar_window_check",
+        "type": "c",
+        "deferrable": false,
+        "deferred": false,
+        "definition": "CHECK (((\"windowStart\" <= \"periodStart\") AND (\"periodStart\" < \"periodEnd\")))"
+      },
+      {
+        "table": "AutomationDailyQuotaGrant",
+        "name": "AutomationDailyQuotaGrant_attempt_key",
+        "type": "u",
+        "deferrable": false,
+        "deferred": false,
+        "definition": "UNIQUE (\"agencyId\", \"creatorId\", \"deliveryId\", \"writeCommitRevision\", \"quotaKind\", \"quotaKey\")"
+      },
+      {
+        "table": "AutomationDailyQuotaGrant",
+        "name": "AutomationDailyQuotaGrant_pkey",
+        "type": "p",
+        "deferrable": false,
+        "deferred": false,
+        "definition": "PRIMARY KEY (id)"
+      },
+      {
+        "table": "AutomationDailyQuotaGrant",
+        "name": "AutomationDailyQuotaGrant_weight_check",
+        "type": "c",
+        "deferrable": false,
+        "deferred": false,
+        "definition": "CHECK (((weight > 0) AND (\"writeCommitRevision\" >= 0)))"
       }
     ],
     "indexes": [
@@ -7843,6 +8156,60 @@
         "options": "0 0 0",
         "expressions": null,
         "predicate": null
+      },
+      {
+        "table": "AutomationDailyQuotaCalendar",
+        "name": "AutomationDailyQuotaCalendar_pkey",
+        "unique": true,
+        "keys": "1",
+        "options": "0",
+        "expressions": null,
+        "predicate": null
+      },
+      {
+        "table": "AutomationDailyQuotaGrant",
+        "name": "AutomationDailyQuotaGrant_attempt_key",
+        "unique": true,
+        "keys": "2 3 4 5 6 7",
+        "options": "0 0 0 0 0 0",
+        "expressions": null,
+        "predicate": null
+      },
+      {
+        "table": "AutomationDailyQuotaGrant",
+        "name": "AutomationDailyQuotaGrant_gate_idx",
+        "unique": true,
+        "keys": "17",
+        "options": "0",
+        "expressions": null,
+        "predicate": "(\"gatePermitId\" IS NOT NULL)"
+      },
+      {
+        "table": "AutomationDailyQuotaGrant",
+        "name": "AutomationDailyQuotaGrant_pkey",
+        "unique": true,
+        "keys": "1",
+        "options": "0",
+        "expressions": null,
+        "predicate": null
+      },
+      {
+        "table": "AutomationDailyQuotaGrant",
+        "name": "AutomationDailyQuotaGrant_unused_idx",
+        "unique": false,
+        "keys": "18 1",
+        "options": "0 0",
+        "expressions": null,
+        "predicate": "((\"releasedAt\" IS NULL) AND (\"unusedGateCanceledAt\" IS NOT NULL))"
+      },
+      {
+        "table": "AutomationDailyQuotaGrant",
+        "name": "AutomationDailyQuotaGrant_window_idx",
+        "unique": false,
+        "keys": "2 3 6 7 11",
+        "options": "0 0 0 0 0",
+        "expressions": null,
+        "predicate": "(\"releasedAt\" IS NULL)"
       }
     ]
   }

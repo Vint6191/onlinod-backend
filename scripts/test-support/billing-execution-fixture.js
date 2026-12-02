@@ -5,6 +5,9 @@
 function installTrialBillingRows(db, { clock = null, billing = {} } = {}) {
   const query = db.$queryRawUnsafe?.bind(db);
   db.$queryRawUnsafe = async (sql, ...args) => {
+    // These legacy scheduler/billing fixtures contain no daily-quota grants.
+    // The common lease sweep now checks bounded server-proven unused grants.
+    if (sql.includes('SELECT g.id AS "grantId"') && sql.includes('FROM "AutomationDailyQuotaGrant" g JOIN "AutomationDelivery" d')) return [];
     if (sql.includes('/* phase4_action_fairness */')) {
       const [agencyId, ids, types, now, paid] = args;
       const rows = await db.automationDelivery.findMany({ where: { agencyId, creatorId: { in: ids }, originKind: "AUTOMATION", actionType: { in: types }, status: { in: ["QUEUED", "RETRY_SCHEDULED", "RECONCILE_REQUIRED"] }, notBefore: { lte: now } } });

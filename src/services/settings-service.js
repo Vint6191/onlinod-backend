@@ -1,6 +1,8 @@
 "use strict";
 const { currentCommitContext } = require("./db-commit-kernel");
 const { runDbTransaction, lockDbAdvisoryXact } = require("./db-transaction-service");
+const { lockAutomationWriteCommitFence } = require("./automation-write-commit-fence-service");
+const { queueDailyQuotaTimezoneChange } = require("./automation-daily-quota-service");
 
 const { effectiveBillingState, liveEntitlementEnd, scopedEntitlement } = require("./billing-state-service");
 
@@ -465,6 +467,12 @@ async function updateWorkspaceSettings({ agencyId, actorUserId, member, patch, e
     await assertManagementCommitAuthority({
       tx, agencyId, actorMember: member, permissionKey: "workspace.manage_settings",
     });
+    if (Object.prototype.hasOwnProperty.call(values, "timezone")) {
+      // A quota period retains its established boundaries. Publish the next zone
+      // under the same workspace fence that excludes every model's write grant.
+      await lockAutomationWriteCommitFence({ db: tx, agencyId });
+      await queueDailyQuotaTimezoneChange({ db: tx, agencyId, timezone: values.timezone });
+    }
     if (Object.prototype.hasOwnProperty.call(values, "vaultUploadRecipient")) {
       // Workspace relay recipient is part of the immutable per-submission execution
       // profile. Publish it through the same transaction fence used by first pinning
