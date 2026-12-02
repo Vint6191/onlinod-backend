@@ -224,6 +224,7 @@ function serializeOrder(row, now = new Date()) {
     type,
     contentKind: type === "CONTENT" ? normalizeContentKind(row.contentKind || "BOTH") : null,
     status,
+    ...(row.requiresDecision ? { requiresDecision: row.requiresDecision } : {}),
     dueAt: dueAt ? dueAt.toISOString() : null,
     scheduledAt: scheduledAt ? scheduledAt.toISOString() : null,
     durationMinutes: row.durationMinutes == null ? null : Number(row.durationMinutes),
@@ -303,6 +304,18 @@ async function listCustomOrders({ agencyId, member, creatorId = null, dialogId =
   const overdueCount = Number(contentOverdueCount || 0) + Number(oldCallOverdueCount || 0) + recentCallOverdueCount;
   const dueSoonCount = Number(contentDueSoonCount || 0) + Number(upcomingCallCount || 0) + callDueNowCount;
   await attachInstructionSummaries({ rows: items, agencyId, member, db: client });
+  const pendingContent = items.filter((row) => row.type === "CONTENT" && row.status === "PENDING" && !row.fanDeliveredAt);
+  if (pendingContent.length) {
+    const blocks = await require("./vault-list-resolution-service").listCurrentCustomVaultCreationBlocks({ db: client, agencyId, creatorIds: [...new Set(pendingContent.map((row) => row.creatorId))] });
+    if (blocks.length) {
+      const byCreator = new Map(blocks.map((item) => [item.creatorId, item]));
+      const submissions = await client.customContentSubmission.findMany({ where: { agencyId, customOrderId: { in: pendingContent.map((row) => row.id) } }, select: { customOrderId: true, executionPinnedAt: true } });
+      for (const row of pendingContent) {
+        const block = byCreator.get(row.creatorId), related = submissions.filter((item) => item.customOrderId === row.id);
+        if (block && (!related.length || related.some((item) => !item.executionPinnedAt))) row.requiresDecision = { reason: block.reason, writeId: block.writeId };
+      }
+    }
+  }
   return { ok: true, items: items.map((row) => serializeOrder(row, now)), count, nextOffset: skip + items.length, hasMore: skip + items.length < count, counts: { pending: pendingCount, completed: completedCount, missed: missedCount, cancelled: cancelledCount, overdue: overdueCount, dueSoon: dueSoonCount }, serverNow: now.toISOString() };
 }
 

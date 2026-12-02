@@ -27,6 +27,7 @@ const controlKey = (c) =>
       ? `creator:${c.targetId}`
       : `creator:${c.targetId}:module:${c.payload.moduleKey}`;
 function permission(c) {
+  if (c.action === "custom.destination.resolveCandidate" && c.payload.decision === "ACCEPT_EXISTING") return "content.resolve_vault_creation";
   return c.action === "claims.tip"
     ? c.payload.action === "claim"
       ? "money.claim"
@@ -228,6 +229,12 @@ async function apply(tx, agencyId, userId, member, c, context, deviceId) {
       agencyId, member, creatorId: c.targetId, input: p, now: await dbAuthorityNow({ db: tx }), db: tx });
     return { ...value, humanReference: { intentId: value.intentId } };
   }
+  if (c.action === "custom.destination.resolveCandidate") {
+    value = await require("./vault-list-resolution-service").resolveCustomVaultCandidate({
+      db: tx, agencyId, userId, member, creatorId: c.targetId, deviceId, commandId: c.commandId, ...p,
+    });
+    return { ...value, humanReference: { outcome: value } };
+  }
   if (c.action === "custom.destination") {
     value = await destination.setCustomVaultDestination({
       agencyId,
@@ -356,6 +363,7 @@ async function current(tx, agencyId, member, c, ref) {
       now: new Date(ref.humanReference.readAt),
       db: tx,
     });
+  if (c.action === "custom.destination.resolveCandidate") return ref.humanReference?.outcome || null;
   if (c.action === "custom.destination")
     return destination.getCustomVaultDestination({ agencyId, member, creatorId: c.targetId, db: tx });
   return null;

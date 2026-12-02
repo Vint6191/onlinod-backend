@@ -148,6 +148,15 @@ function profileDb({ folder = "vault-a", recipient = "relay_a", relayRows = [] }
     relayRows: relayRows.map((row) => structuredClone(row)),
   };
   const db = {
+    // These recipient/default fixtures contain no Vault creation intents. Keep
+    // the new scoped read real at the call boundary; unknown SQL is not success.
+    $queryRawUnsafe: async (sql, agencyId, creatorId) => {
+      assert.match(String(sql), /SELECT d\.\* FROM "AutomationDelivery" d[\s\S]*d\."actionType"='VAULT_CREATE_LIST'/);
+      assert.equal(agencyId, state.creator.agencyId);
+      assert.equal(creatorId, state.creator.id);
+      assert.equal(state.relayRows.some((row) => row.actionType === "VAULT_CREATE_LIST"), false);
+      return [];
+    },
     $executeRawUnsafe: async (sql) => { if (sql === "SET CONSTRAINTS ALL IMMEDIATE") return 0; assert.match(String(sql), /pg_advisory_xact_lock/); return 0; },
     creatorAccount: { findFirst: async () => ({ ...state.creator }) },
     workspaceSetting: { findUnique: async () => state.recipient == null ? null : { value: state.recipient } },

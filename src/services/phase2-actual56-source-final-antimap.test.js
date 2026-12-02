@@ -97,6 +97,9 @@ test("SOURCE FINAL anti-map: every CreatorAccount storage mutator is classified"
     "src/services/custom-vault-destination-service.js",
     "src/services/phase2-destructive-delete-authority-service.js",
     "src/services/telegram-account-retirement-fanout-service.js",
+    // Group 2: ManagementCommand owns live actor/creator authority; candidate
+    // acceptance uses the Creator fence, writer-generation GUC and revision CAS.
+    "src/services/vault-list-resolution-service.js",
   ], "A new CreatorAccount writer must join C5/M1 authority classification");
 });
 

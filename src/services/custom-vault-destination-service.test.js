@@ -10,6 +10,30 @@ function fakeDb(initial = null, currentMember = null) {
   let row = { id: "creator-1", agencyId: "agency-1", deletedAt: null, customsVaultFolderId: initial, customsVaultRevision: 0, updatedAt: new Date("2026-08-21T12:00:00.000Z") };
   const canonicalMember = currentMember || member;
   const db = {
+    // Explicit relational port for this no-Vault-history fixture. The unit
+    // still checks destination/CAS/permissions; Group2 SQL tests seed candidates.
+    $queryRawUnsafe: async (sql, ...args) => {
+      const query = String(sql);
+      if (/FROM "AutomationDelivery"/.test(query) && /VAULT_CREATE_LIST/.test(query)) {
+        assert.equal(args[0], "agency-1"); assert.equal(args[1], "creator-1"); return [];
+      }
+      if (/FROM "Agency"/.test(query)) {
+        assert.equal(args[0], "agency-1"); return [{ id: "agency-1", deletedAt: null, status: "ACTIVE" }];
+      }
+      if (/FROM "CreatorAccount"[\s\S]*FOR UPDATE/.test(query)) {
+        assert.equal(args[0], "creator-1"); assert.equal(args[1], "agency-1"); return row ? [{ ...row }] : [];
+      }
+      if (/FROM "User"[\s\S]*FOR SHARE/.test(query)) {
+        assert.equal(args[0], canonicalMember.userId); return [{ id: canonicalMember.userId }];
+      }
+      if (/FROM "AgencyMember"[\s\S]*FOR SHARE/.test(query)) {
+        assert.deepEqual(args, [canonicalMember.id, canonicalMember.userId, canonicalMember.agencyId]); return [{ ...canonicalMember }];
+      }
+      if (/^SELECT set_config\(/.test(query)) {
+        assert.equal(args[0], "onlinod.phase2_creator_writer_generation"); return [{ value: args[1] }];
+      }
+      throw new Error(`Unexpected destination fixture SQL: ${query}`);
+    },
     auditLog: { create: async ({ data }) => { assert.equal(data.agencyId, 'agency-1'); return { id: 'audit-1', ...data }; } },
     $executeRawUnsafe: async (sql) => { if (sql === "SET CONSTRAINTS ALL IMMEDIATE") return 0; assert.match(String(sql), /pg_advisory_xact_lock/); return 0; },
     // Production Custom management writes now join the Agency lifecycle fence before
@@ -49,7 +73,7 @@ test("get/set stores only the folder id and supports explicit clear", async () =
   const { getCustomVaultDestination, setCustomVaultDestination } = require("./custom-vault-destination-service");
   const db = fakeDb();
   const empty = await getCustomVaultDestination({ agencyId: "agency-1", member, creatorId: "creator-1", db: commitDatabaseFixture(db) });
-  assert.deepEqual(empty, { ok: true, creatorId: "creator-1", folderId: null, configured: false, revision: 0 });
+  assert.deepEqual(empty, { ok: true, creatorId: "creator-1", folderId: null, configured: false, revision: 0, reconciliation: null, verification: { state: "VERIFIED", reason: null, sourceWriteId: null }, possibleDuplicate: false });
   const saved = await setCustomVaultDestination({ agencyId: "agency-1", member, creatorId: "creator-1", folderId: "987654", expectedRevision: 0, expectedFolderId: null, db: commitDatabaseFixture(db) });
   assert.equal(saved.revision, 1); assert.equal(saved.folderId, "987654"); assert.equal(db._row().customsVaultFolderId, "987654");
   const cleared = await setCustomVaultDestination({ agencyId: "agency-1", member, creatorId: "creator-1", folderId: null, expectedRevision: 1, expectedFolderId: "987654", db: commitDatabaseFixture(db) });

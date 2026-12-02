@@ -18,6 +18,7 @@ const inputs = {
  "media.delete":["c",{mediaIds:["m"]}],
  "custom.update":["c",{orderId:"o",expectedUpdatedAt:"2026-09-29T00:00:00.000Z",patch:{internalNote:"new"}}],
  "custom.destination":["c",{folderId:"f",expectedFolderId:null,expectedRevision:0}],
+ "custom.destination.resolveCandidate":["c",{decision:"ACCEPT_EXISTING",writeId:"w",writeCommitRevision:1,payloadFingerprint:"a".repeat(64),clientRequestId:"request",folderId:"f",expectedFolderId:null,expectedRevision:0}],
  "creator.retire":["c",{expectedUpdatedAt:"2026-09-29T00:00:00.000Z",phrase:"DELETE @c",acknowledgeAgencyRemoval:true,acknowledgeSessionRevocation:true}],
   "billing.preferences": ["c", { expectedRevision: "a".repeat(64), aiChatterEnabled: false, outreachEnabled: true }],
   "billing.start": ["c", { expectedRevision: "a".repeat(64), testMode: true, expectedActive: false, expectedChargeCents: 2000 }],

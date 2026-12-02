@@ -940,7 +940,8 @@ async function discoverBlockedPipelineRows({ agencyId, scope, limit, currentReci
       const historicalEntry = !row.executionPinnedAt ? historical.get(String(row.id)) : null;
       const availableRecipient = String(row.executionRelayRecipient || historicalEntry?.recipient || currentRecipient || "").trim();
       let code = null;
-      if (activeIncomplete && (!String(row.telegramSourceAccountId || "").trim() || !/^\d{1,20}$/.test(String(row.telegramSourceUserId || "").trim()))) code = "CUSTOM_SUBMISSION_SOURCE_IDENTITY_REQUIRED";
+      if (!row.executionPinnedAt && creator.vaultCreationDecision) code = "CUSTOM_VAULT_CREATION_REQUIRES_DECISION";
+      else if (activeIncomplete && (!String(row.telegramSourceAccountId || "").trim() || !/^\d{1,20}$/.test(String(row.telegramSourceUserId || "").trim()))) code = "CUSTOM_SUBMISSION_SOURCE_IDENTITY_REQUIRED";
       else if ((dispositionValue === ACTIVE || current.length > 0) && !String(row.executionVaultFolderId || creator.customsVaultFolderId || "").trim()) code = "CUSTOM_SUBMISSION_VAULT_RELAY_REQUIRED";
       else if (activeIncomplete && historicalEntry?.error) code = String(historicalEntry.error.code || "CUSTOM_SUBMISSION_EXECUTION_PROFILE_LEGACY_BINDING_CONFLICT");
       else if (activeIncomplete && !availableRecipient) code = "CUSTOM_SUBMISSION_VAULT_RECIPIENT_REQUIRED";
@@ -967,7 +968,9 @@ async function loadPipelinePageContext({ db, agencyId, rows }) {
       take: orderIds.length,
     }) : Promise.resolve(null),
   ]);
-  const creatorById = new Map((creators || []).map((creator) => [String(creator.id), creator]));
+  const vaultBlocks = await require("./vault-list-resolution-service").listCurrentCustomVaultCreationBlocks({ db, agencyId, creatorIds });
+  const vaultBlockByCreator = new Map(vaultBlocks.map((item) => [item.creatorId, item]));
+  const creatorById = new Map((creators || []).map((creator) => [String(creator.id), { ...creator, vaultCreationDecision: vaultBlockByCreator.get(String(creator.id)) || null }]));
   const liveOrderIds = liveOrders === null ? null : new Set((liveOrders || []).map((order) => String(order.id)));
   return { creatorById, liveOrderIds };
 }

@@ -42,6 +42,9 @@ test("preset role overrides and granular overrides are resolved server-side", as
   assert.equal(role.access.money, "full");
   assert.equal(role.permissions["money.override_attribution"], true);
   assert.equal(role.permissionDetails["money.override_attribution"].source, "override");
+  assert.equal(role.permissions["content.resolve_vault_creation"], false, "full Content access alone does not grant candidate acceptance");
+  const chatter = await resolveRoleDefinition({ agencyId: "a", roleKey: "chatter", db: db() });
+  assert.equal(chatter.permissions["content.resolve_vault_creation"], false);
 });
 
 test("direct member override wins over role but does not infer Team function", async () => {
@@ -70,7 +73,8 @@ test("V8 only exposes enforceable Content/Automation/Creator controls", () => {
 
   assert.equal(content?.label, "Content");
   assert.deepEqual(content?.levels, []);
-  assert.deepEqual(content?.permissions.map((permission) => permission.key), ["content.review_customs", "content.manage_vault", "message_library.manage"]);
+  assert.deepEqual(content?.permissions.map((permission) => permission.key), ["content.review_customs", "content.manage_vault", "content.resolve_vault_creation", "message_library.manage"]);
+  assert.equal(content?.permissions.find((permission) => permission.key === "content.resolve_vault_creation")?.requiredLevel, "destructive");
   assert.equal(content?.permissions.some((permission) => permission.key === "content.manage"), false);
   assert.equal(content?.permissions.some((permission) => permission.key === "content.manage_vault"), true);
   assert.equal(content?.permissions.some((permission) => permission.key === "content.delete_posts"), false);

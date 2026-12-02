@@ -23,6 +23,34 @@ const {
 } = require("./custom-content-submissions-service");
 const { vaultSettlementFingerprint } = require("./custom-content-pipeline-authority-service");
 
+// This file deliberately tests the legacy ORM discovery adapter. Giving its DB
+// a raw-query method would also switch unrelated finalization/A36 claims to SQL.
+// Adapt only the storage dependency of the new Vault-history reads instead:
+// execute the ORIGINAL resolution functions against a scoped empty-history port.
+// Their real PostgreSQL behavior and nonempty histories are tested by Group2's
+// PGlite/Prisma integration suite, not by these preexisting memory fixtures.
+const vaultResolution = require("./vault-list-resolution-service");
+for (const [method, batch] of [["assertCustomVaultCreationResolved", false], ["listCurrentCustomVaultCreationBlocks", true]]) {
+  const original = vaultResolution[method];
+  test.mock.method(vaultResolution, method, async (input) => {
+    if (typeof input.db?.$queryRawUnsafe === "function") return original(input);
+    assert.ok(Array.isArray(input.db?._relayProofs), "Only this file's explicit ORM fixture may use the Vault-history port");
+    assert.equal(input.db._relayProofs.some((row) => row.actionType === "VAULT_CREATE_LIST"), false,
+      "A fixture containing Vault creation intents needs the real SQL integration harness");
+    const db = { $queryRawUnsafe: async (sql, ...args) => {
+      const query = String(sql);
+      assert.match(query, batch ? /^SELECT DISTINCT ON \(d\."creatorId"\) d\.\* FROM "AutomationDelivery" d/ : /^SELECT d\.\* FROM "AutomationDelivery" d/);
+      assert.match(query, /d\."actionType"='VAULT_CREATE_LIST'/);
+      assert.match(query, /customDestination,expectedRevision/);
+      assert.match(query, /customDestination,expectedFolderId/);
+      assert.deepEqual(args, [input.agencyId, batch ? input.creatorIds : input.creatorId]);
+      return []; // This fixture has relay rows, and explicitly no Vault intents.
+    } };
+    return original({ ...input, db });
+  });
+}
+test.after(() => test.mock.restoreAll());
+
 function settlementReceipt(folderId, profileRevision, mediaIds, at = new Date("2026-08-21T12:00:00.000Z")) {
   return {
     vaultSettlementFolderId: folderId,
@@ -809,6 +837,9 @@ test("relay reservation binds canonical CUSTOM_RELAY_SEND payload to the full Te
   db.$transaction = async (work) => work(db);
   db.$queryRawUnsafe = async (sql, id, agencyId) => {
     const text = String(sql);
+    if (/SELECT d\.\* FROM "AutomationDelivery" d[\s\S]*d\."actionType"='VAULT_CREATE_LIST'/.test(text)) {
+      assert.equal(id, "agency-1"); assert.equal(agencyId, "creator-1"); return [];
+    }
     if (/clock_timestamp\(\)/.test(text)) return [{ authorityNow: new Date("2026-08-21T13:00:00.000Z") }];
     if (/FROM "Agency"/.test(text)) return [{ id, deletedAt: null, status: "ACTIVE" }];
     if (/CreatorAccount[\s\S]*FOR UPDATE/.test(text)) return [{ id, agencyId, deletedAt: null, status: "READY" }];
@@ -857,10 +888,16 @@ test("rolling cutover adopts the exact pre-cutover relay fingerprint without wea
   db.$transaction = async (work) => work(db);
   db.$queryRawUnsafe = async (sql, id, agencyId) => {
     const text = String(sql);
+    if (/SELECT d\.\* FROM "AutomationDelivery" d[\s\S]*d\."actionType"='VAULT_CREATE_LIST'/.test(text)) {
+      assert.equal(id, "agency-1"); assert.equal(agencyId, "creator-1"); return [];
+    }
     if (/clock_timestamp\(\)/.test(text)) return [{ authorityNow: new Date("2026-08-21T13:00:00.000Z") }];
     if (/FROM "Agency"/.test(text)) return [{ id, deletedAt: null, status: "ACTIVE" }];
     if (/CreatorAccount[\s\S]*FOR UPDATE/.test(text)) return [{ id, agencyId, deletedAt: null, status: "READY" }];
     if (/FROM "DomainWorkItem"[\s\S]*FOR UPDATE/.test(text)) return [clone(db._domainWorkItems.find((row) => row.id === id))];
+    assert.match(text, /CustomContentSubmission[\s\S]*FOR UPDATE/);
+    assert.equal(id, "legacy-relay");
+    assert.equal(agencyId, "agency-1");
     return [{ id }];
   };
   let captured = null;

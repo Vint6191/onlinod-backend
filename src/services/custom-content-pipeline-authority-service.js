@@ -264,7 +264,7 @@ async function readExecutionDefaults({ db, agencyId, creatorId }) {
   const [creator, recipientRow] = await Promise.all([
     db.creatorAccount.findFirst({
       where: { id: creatorId, agencyId, deletedAt: null },
-      select: { id: true, customsVaultFolderId: true },
+      select: { id: true, customsVaultFolderId: true, customsVaultRevision: true },
     }),
     db.workspaceSetting?.findUnique
       ? db.workspaceSetting.findUnique({
@@ -274,6 +274,7 @@ async function readExecutionDefaults({ db, agencyId, creatorId }) {
       : Promise.resolve(null),
   ]);
   if (!creator) throw fail("CREATOR_NOT_FOUND", "Creator not found", 404);
+  await require("./vault-list-resolution-service").assertCustomVaultCreationResolved({ db, agencyId, creatorId, revision: creator.customsVaultRevision });
   return {
     vaultFolderId: clean(creator.customsVaultFolderId, 240) || null,
     relayRecipient: relayRecipient(recipientRow?.value),
@@ -398,7 +399,12 @@ async function ensureSubmissionExecutionProfile({ db, agencyId, submission, now 
     for (const dependency of [folderDependency, recipientDependency]) {
       dependency.dependencyRevision = await currentDependencyRevision({ db: lockedDb, agencyId, ...dependency });
     }
-    const defaults = await readExecutionDefaults({ db: lockedDb, agencyId, creatorId: String(base.creatorId) });
+    let defaults;
+    try { defaults = await readExecutionDefaults({ db: lockedDb, agencyId, creatorId: String(base.creatorId) }); }
+    catch (error) {
+      if (error?.code === "CUSTOM_VAULT_CREATION_REQUIRES_DECISION") error.domainWorkDependency = folderDependency;
+      throw error;
+    }
     // Rolling-cutover safety: pre-cutover CUSTOM_RELAY_SEND rows already pinned
     // their recipient in the durable write payload even though the submission had
     // no execution-profile columns yet. That historical execution fact outranks

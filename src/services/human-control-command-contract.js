@@ -96,6 +96,11 @@ const payloads = {
   "custom.destination": z
     .object({ folderId: id.nullable(), expectedFolderId: id.nullable(), expectedRevision: z.number().int().min(0) })
     .strict(),
+  "custom.destination.resolveCandidate": z.object({
+    decision: z.enum(["ACCEPT_EXISTING", "CREATE_NEW", "DEFER"]),
+    writeId: id, writeCommitRevision: z.number().int().min(1), payloadFingerprint: id, clientRequestId: id,
+    folderId: id.nullable(), expectedFolderId: id.nullable(), expectedRevision: z.number().int().min(0),
+  }).strict(),
   "creator.retire": z
     .object({
       expectedUpdatedAt: stamp,
@@ -118,6 +123,7 @@ const permissions = {
   "custom.update": null,
   "custom.continueInstruction": "content.review_customs",
   "custom.destination": "content.manage_vault",
+  "custom.destination.resolveCandidate": "content.manage_vault",
   "creator.retire": "creators.manage",
 };
 module.exports = { payloads, permissions };

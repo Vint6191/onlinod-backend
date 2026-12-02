@@ -95,9 +95,22 @@ router.get("/operations/non-content", async (req, res) => {
   } catch (err) { return sendError(res, err, "CUSTOM_NONCONTENT_OPERATIONS_FAILED"); }
 });
 
+router.get("/vault-destination/review", async (req, res) => {
+  try {
+    const member = req.auth.membership || req.member;
+    const { allowedCreatorScope, requireCreatorAccess } = require("../middleware/automation-permissions");
+    const scope = await allowedCreatorScope({ agencyId: req.auth.agencyId, member, db: prisma });
+    const focused = String(req.query.creatorId || "").trim();
+    if (focused) await requireCreatorAccess({ agencyId: req.auth.agencyId, member, creatorId: focused, db: prisma });
+    return res.json(await require("../services/vault-list-resolution-service").listUnverifiedCustomVaultDestinations({
+      db: prisma, agencyId: req.auth.agencyId, creatorIds: focused ? [focused] : scope.broad ? null : scope.creatorIds,
+    }));
+  } catch (err) { return sendError(res, err, "CUSTOM_VAULT_DESTINATION_REVIEW_FAILED"); }
+});
+
 router.get("/vault-destination", async (req, res) => {
   try {
-    return res.json(await getCustomVaultDestination({ agencyId: req.auth.agencyId, member: req.auth.membership || req.member, creatorId: req.query.creatorId, db: prisma }));
+    return res.json(await getCustomVaultDestination({ agencyId: req.auth.agencyId, member: req.auth.membership || req.member, creatorId: req.query.creatorId, clientRequestId: req.query.clientRequestId, db: prisma }));
   } catch (err) { return sendError(res, err, "CUSTOM_VAULT_DESTINATION_GET_FAILED"); }
 });
 

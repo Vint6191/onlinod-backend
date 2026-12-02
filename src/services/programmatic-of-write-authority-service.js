@@ -311,7 +311,7 @@ const CLIENT_RESULT_FIELDS = Object.freeze({
   MASS_QUEUE_CANCEL: Object.freeze({ checkpoint: [], complete: ["queueId", "alreadyAbsent"], reconcile: ["queueId", "alreadyAbsent"] }),
   MASS_NATIVE_QUEUE_CREATE: Object.freeze({ checkpoint: [], complete: [], reconcile: [] }),
   MASS_NATIVE_QUEUE_CANCEL: Object.freeze({ checkpoint: [], complete: [], reconcile: [] }),
-  VAULT_CREATE_LIST: Object.freeze({ checkpoint: ["vaultListPreflight"], complete: ["list", "folderId", "vaultListPreflight", "clientRequestId"], reconcile: ["list", "folderId", "vaultListPreflight", "clientRequestId", "vaultListProofKind", "vaultListReason", "vaultListCandidateIds", "vaultListNewIds", "reconciliationEvidenceInsufficient", "negativeObservationIsNotProof"] }),
+  VAULT_CREATE_LIST: Object.freeze({ checkpoint: ["vaultListPreflight"], complete: ["list", "folderId", "vaultListPreflight", "clientRequestId"], reconcile: ["list", "folderId", "vaultListPreflight", "clientRequestId", "vaultListProofKind", "vaultListCandidates", "vaultListReason", "vaultListCandidateIds", "vaultListNewIds", "reconciliationEvidenceInsufficient", "negativeObservationIsNotProof"] }),
   VAULT_RELAY_SEND: Object.freeze({ checkpoint: ["relayPreflight"], complete: ["mediaId", "mediaType", "mediaIsReady", "messageId", "relayPreflight"], reconcile: ["mediaId", "mediaType", "mediaIsReady", "messageId", "relayPreflight", "relayReconcileReason", "relayReadbackError", "relayReadbackCovered", "relayCandidateCount", "relayUncertainCandidateCount", "relayApproximateMatchIsNotProof", "negativeObservationIsNotProof"] }),
   CUSTOM_RELAY_SEND: Object.freeze({ checkpoint: ["relayPreflight"], complete: ["mediaId", "mediaType", "mediaIsReady", "messageId", "relayPreflight"], reconcile: ["mediaId", "mediaType", "mediaIsReady", "messageId", "relayPreflight", "relayReconcileReason", "relayReadbackError", "relayReadbackCovered", "relayCandidateCount", "relayUncertainCandidateCount", "relayApproximateMatchIsNotProof", "negativeObservationIsNotProof"] }),
   CUSTOM_MANUAL_SEND: Object.freeze({ checkpoint: [], complete: [], reconcile: [] }),
@@ -321,7 +321,15 @@ function sanitizeClientResult(delivery, value, phase) {
   const source = object(value);
   const kind = storedProgrammaticKind(delivery);
   const allowed = new Set(CLIENT_RESULT_FIELDS[kind]?.[phase] || []);
-  return Object.fromEntries(Object.entries(source).filter(([key]) => allowed.has(key)));
+  const sanitized = Object.fromEntries(Object.entries(source).filter(([key]) => allowed.has(key)));
+  if (kind === "VAULT_CREATE_LIST" && phase === "reconcile") {
+    // Readback describes candidates, never the exact result of the lost POST.
+    sanitized.vaultListCandidates = require("./vault-list-resolution-service").mergeVaultListCandidates(delivery.result, sanitized);
+    delete sanitized.folderId;
+    delete sanitized.list;
+    delete sanitized.vaultListProofKind;
+  }
+  return sanitized;
 }
 
 async function sweepExpiredProgrammaticWriteLeases({ db = prisma, agencyId, creatorId = null, creatorIds = null, now = new Date() } = {}) {
@@ -1021,6 +1029,11 @@ async function reserveProgrammaticWrite(input, { db = prisma } = {}) {
     }
     await assertDevice({ db: tx, agencyId, userId, deviceId });
     await assertLiveActor({ db: tx, agencyId, userId, memberId, accessEpoch, creatorId, permissionKey: input.permissionKeyOverride === undefined ? config.permissionKey : input.permissionKeyOverride });
+    // Default publication and first-profile pinning serialize before any model
+    // fence reached by lease sweeping. Never acquire defaults after model.
+    if (kind === "VAULT_CREATE_LIST" && object(input.payload).customDestination) {
+      await require("./custom-content-pipeline-authority-service").lockCustomExecutionDefaults({ db: tx, agencyId });
+    }
     // The creator write lane is global across origins. Before a programmatic
     // reserve tries to acquire it, clear expired Automation precommit leases
     // with Automation semantics, then clear/transition expired programmatic
@@ -1030,6 +1043,9 @@ async function reserveProgrammaticWrite(input, { db = prisma } = {}) {
     await sweepExpiredProgrammaticWriteLeases({ db: tx, agencyId, creatorId, now });
     let delivery = await tx.automationDelivery.findUnique({ where: { idempotencyKey } });
     const replay = Boolean(delivery);
+    if (kind === "VAULT_CREATE_LIST" && (!delivery || ["QUEUED", "RETRY_SCHEDULED", "CLAIMED", "RUNNING"].includes(delivery.status))) {
+      await require("./vault-list-resolution-service").assertCustomVaultReserveContext({ db: tx, agencyId, creatorId, payload: input.payload, deliveryId: delivery?.id });
+    }
     if (isMassQueueCreateKind(kind) && (!delivery || ["QUEUED", "RETRY_SCHEDULED", "CLAIMED", "RUNNING"].includes(delivery.status))) {
       await assertMassCreateAdmission({ db: tx, agencyId, creatorId });
     }
@@ -1291,6 +1307,10 @@ async function prepareProgrammaticWrite(input) {
   return runDbTransaction(prisma, async (tx) => {
     await lockBillingWriteAdmission({ db: tx, agencyId: input.agencyId });
     let delivery = await requireProgrammaticLease(input, { db: tx, lock: true });
+    if (storedProgrammaticKind(delivery) === "VAULT_CREATE_LIST" && object(delivery.payload).customDestination && delivery.status === "RUNNING") {
+      await require("./custom-content-pipeline-authority-service").lockCustomExecutionDefaults({ db: tx, agencyId: delivery.agencyId });
+      await require("./vault-list-resolution-service").assertCustomVaultReserveContext({ db: tx, agencyId: delivery.agencyId, creatorId: delivery.creatorId, payload: delivery.payload, deliveryId: delivery.id });
+    }
     await lockAutomationWriteCommitFence({ db: tx, agencyId: delivery.agencyId, creatorId: delivery.creatorId });
     delivery = await requireProgrammaticLease(input, { db: tx, lock: true });
     const exactReceipt = input.exactReceiptProtocol === EXACT_OF_RECEIPT_PROTOCOL;
@@ -1365,7 +1385,7 @@ function exactReceiptAcknowledgement(delivery, receipt, duplicate) {
     receiptDigest: exactReceiptDigest(receipt), duplicate,
     // Equal content is not proof of a shared parent task. Product consumers own
     // explicit old-intent/replacement relationships and the corresponding warning.
-    possibleDuplicate: false, canonicalDelivery: publicDelivery(delivery),
+    possibleDuplicate: object(delivery.result).possibleDuplicate === true, canonicalDelivery: publicDelivery(delivery),
   };
 }
 
@@ -1404,10 +1424,13 @@ async function settleExactProgrammaticWrite(input) {
     }
     const unknownClosed = delivery.status === "FAILED" && delivery.failureCode === "outcome_unresolved_do_not_retry";
     const alreadyCompleted = delivery.status === "COMPLETED";
+    const legacyHeuristic = alreadyCompleted && binding.kind === "VAULT_CREATE_LIST"
+      && result.vaultListProofKind === "FULL_READBACK_SINGLE_NEW_ID_EXACT_NAME" && result.exactResponseProof !== true;
+    const preserveCompletedProof = alreadyCompleted && !legacyHeuristic;
     if (!["COMMITTING", "RECONCILE_REQUIRED"].includes(delivery.status) && !unknownClosed && !alreadyCompleted) {
       throw new ProgrammaticOfWriteAuthorityError("EXACT_RECEIPT_NOT_SETTLEABLE", "The physical commit has a different proven terminal outcome", 409);
     }
-    if (alreadyCompleted && receipt.outcome === "PROVEN_SUCCESS") {
+    if (preserveCompletedProof && receipt.outcome === "PROVEN_SUCCESS") {
       const field = binding.kind === "MASS_QUEUE_CREATE" ? "queueId" : binding.kind === "VAULT_CREATE_LIST" ? "folderId" : "mediaId";
       const knownMessageId = clean(result.messageId || delivery.messageId, 180);
       const knownMediaType = clean(result.mediaType, 80);
@@ -1420,25 +1443,35 @@ async function settleExactProgrammaticWrite(input) {
     const now = await dbAuthorityNow({ db: tx, fallbackNow: new Date() });
     const success = receipt.outcome === "PROVEN_SUCCESS";
     const exactReceipt = { digest: receiptDigest, receipt, acceptedAt: now.toISOString() };
+    const vaultChoice = object(result.vaultListManualAcceptance), vaultDecision = object(result.vaultListDecision);
+    const vaultChoiceConflict = binding.kind === "VAULT_CREATE_LIST" && success && vaultChoice.folderId && vaultChoice.folderId !== receipt.result.folderId;
+    const vaultReplacementExists = binding.kind === "VAULT_CREATE_LIST" && success && vaultDecision.decision === "CREATE_NEW";
+    const historicalChoiceConflict = legacyHeuristic && success && result.folderId && result.folderId !== receipt.result.folderId;
+    const vaultWarning = vaultChoiceConflict || vaultReplacementExists || historicalChoiceConflict ? {
+      possibleDuplicate: true,
+      ...(historicalChoiceConflict ? { vaultListHistoricalAssignment: { folderId: result.folderId, proofKind: result.vaultListProofKind, correctedAt: now.toISOString() } } : {}),
+      vaultListManualChoiceConflict: { acceptedFolderId: vaultChoice.folderId || (historicalChoiceConflict ? result.folderId : null), exactFolderId: receipt.result.folderId,
+        commandId: vaultChoice.commandId || vaultDecision.commandId, replacementClientRequestId: vaultDecision.replacementClientRequestId || null, detectedAt: now.toISOString() },
+    } : {};
     // Attaching an older HTTP observation must not roll back later readback or
     // manual proof (message identity, readiness, completion time, queue lifecycle).
     // Null/omitted optional receipt fields mean unknown, not deletion.
     const completedResult = { ...result };
-    if (alreadyCompleted) {
+    if (preserveCompletedProof) {
       for (const [key, value] of Object.entries(receipt.result)) {
         if (completedResult[key] == null && value != null) completedResult[key] = value;
       }
       const messageId = clean(result.messageId || delivery.messageId || receipt.result.messageId, 180);
       if (messageId) completedResult.messageId = messageId;
     }
-    const data = alreadyCompleted ? {
-      result: { ...completedResult, ...(success ? { exactResponseProof: true } : {}), exactReceipt },
+    const data = preserveCompletedProof ? {
+      result: { ...completedResult, ...(success ? { exactResponseProof: true } : {}), ...vaultWarning, exactReceipt },
       ...(["VAULT_RELAY_SEND", "CUSTOM_RELAY_SEND"].includes(binding.kind)
         ? { messageId: clean(completedResult.messageId || delivery.messageId, 180) } : {}),
       lastCheckedAt: now,
     } : {
       result: {
-        ...result, ...(success ? receipt.result : {}),
+        ...result, ...(success ? receipt.result : {}), ...vaultWarning,
         outcomeState: success ? "PROVEN_SUCCESS" : unknownClosed ? "UNRESOLVED_DO_NOT_RETRY" : "RECONCILE_REQUIRED",
         ...(success ? { completedAt: now.toISOString(), exactResponseProof: true } : { reconciliationStartedAt: result.reconciliationStartedAt || delivery.writeCommitAt.toISOString() }),
         exactReceipt,
@@ -1454,6 +1487,8 @@ async function settleExactProgrammaticWrite(input) {
     };
     const changed = await tx.automationDelivery.updateMany({ where: { id: delivery.id, status: delivery.status, writeCommitRevision: binding.writeCommitRevision }, data });
     if (!changed.count) throw new ProgrammaticOfWriteAuthorityError("EXACT_RECEIPT_SETTLEMENT_RACE", "Physical commit changed before exact receipt settlement", 409);
+    if (success && binding.kind === "VAULT_CREATE_LIST" && object(delivery.payload).customDestination && !preserveCompletedProof)
+      await require("./vault-list-resolution-service").wakeCustomVaultCreationDependents({ db: tx, agencyId: delivery.agencyId, creatorId: delivery.creatorId });
     return exactReceiptAcknowledgement(await tx.automationDelivery.findUnique({ where: { id: delivery.id } }), receipt, false);
   }, { timeout: 30_000 });
 }
@@ -1527,6 +1562,8 @@ async function completeProgrammaticWrite(input) {
       },
     });
     if (!changed.count) throw new ProgrammaticOfWriteAuthorityError("PROGRAMMATIC_WRITE_COMPLETE_RACE", "Programmatic write changed before completion", 409);
+    if (kind === "VAULT_CREATE_LIST" && object(delivery.payload).customDestination)
+      await require("./vault-list-resolution-service").wakeCustomVaultCreationDependents({ db: tx, agencyId: delivery.agencyId, creatorId: delivery.creatorId });
     if (isMassQueueCancelKind(kind)) {
       const queueId = clean(result.queueId, 180);
       if (queueId) {
@@ -1600,6 +1637,8 @@ async function failProgrammaticWrite(input) {
       },
     });
     if (!changed.count) throw new ProgrammaticOfWriteAuthorityError("PROGRAMMATIC_WRITE_FAIL_RACE", "Programmatic write changed before failure settlement", 409);
+    if (nextStatus === "FAILED" && storedKind === "VAULT_CREATE_LIST" && object(delivery.payload).customDestination)
+      await require("./vault-list-resolution-service").wakeCustomVaultCreationDependents({ db: tx, agencyId: delivery.agencyId, creatorId: delivery.creatorId });
     const current = await tx.automationDelivery.findUnique({ where: { id: delivery.id } });
     return {
       ok: true,
@@ -1621,6 +1660,25 @@ async function reconcileProgrammaticWrite(input) {
       throw new ProgrammaticOfWriteAuthorityError("PROGRAMMATIC_WRITE_RECONCILE_OUTCOME_INVALID", "Reconciliation outcome is invalid", 400);
     }
     const reconciliationKind = storedProgrammaticKind(delivery);
+    if (reconciliationKind === "VAULT_CREATE_LIST" && (outcome === "MATCHED"
+        || (outcome === "WAIT_FOR_READBACK" && require("./vault-list-resolution-service").vaultListCandidates(input.result).length > 0))) {
+      // Business rejection with a canonical terminal UNKNOWN is intentional:
+      // older Desktop sees terminalChunk and stops, rather than retrying a 409.
+      await require("./custom-content-pipeline-authority-service").lockCustomExecutionDefaults({ db: tx, agencyId: delivery.agencyId });
+      const now = await dbAuthorityNow({ db: tx, fallbackNow: new Date() });
+      const evidence = sanitizeClientResult(delivery, input.result, "reconcile");
+      const closed = await tx.automationDelivery.updateMany({
+        where: { id: delivery.id, status: "RECONCILE_REQUIRED", leaseRevision: delivery.leaseRevision, claimedByDeviceId: input.deviceId, leaseTokenHash: hashToken(input.leaseToken) },
+        data: { status: "FAILED", failureCode: "outcome_unresolved_do_not_retry", failureCategory: FAILURE_CATEGORIES.TERMINAL,
+          result: { ...object(delivery.result), ...evidence, outcomeState: "UNRESOLVED_DO_NOT_RETRY", vaultListReason: "MANUAL_DECISION_REQUIRED",
+            unresolvedClosedAt: now.toISOString(), unresolvedCloseReason: "VAULT_LIST_CORRELATION_PROOF_REQUIRED" },
+          lastError: "Folder readback is a candidate, not proof of the original POST; explicit decision required",
+          finishedAt: now, claimUntil: null, leaseTokenHash: null, lastCheckedAt: now },
+      });
+      if (!closed.count) throw new ProgrammaticOfWriteAuthorityError("PROGRAMMATIC_WRITE_RECONCILE_RACE", "Vault creation changed while recording candidates", 409);
+      return { ok: true, matched: false, correlationRejected: true, candidateOnly: true, unresolved: true, reconciliationRequired: false, lease: null,
+        delivery: publicDelivery(await tx.automationDelivery.findUnique({ where: { id: delivery.id } })) };
+    }
     if (reconciliationKind === "CUSTOM_MANUAL_SEND" && outcome !== "WAIT_FOR_READBACK") {
       throw new ProgrammaticOfWriteAuthorityError("PROGRAMMATIC_WRITE_PRODUCT_SETTLEMENT_REQUIRED", "CUSTOM_MANUAL_SEND success can settle only through canonical Custom delivery/Team-event authority", 409);
     }
@@ -1759,6 +1817,7 @@ async function resolveProgrammaticWriteUnresolvedMatched(input, { db = prisma } 
     const storedKind = storedProgrammaticKind(delivery);
     const { key: kind, config } = productKind(input.kind || storedKind);
     if (storedKind !== kind || delivery.actionType !== config.actionType) throw new ProgrammaticOfWriteAuthorityError("PROGRAMMATIC_WRITE_KIND_MISMATCH", "Programmatic write kind does not match the durable operation", 409);
+    if (kind === "VAULT_CREATE_LIST") throw new ProgrammaticOfWriteAuthorityError("VAULT_LIST_EXPLICIT_CANDIDATE_DECISION_REQUIRED", "Manual folder acceptance is a separate product decision and cannot prove the original POST", 409);
     if (kind === "CUSTOM_MANUAL_SEND") throw new ProgrammaticOfWriteAuthorityError("PROGRAMMATIC_WRITE_PRODUCT_SETTLEMENT_REQUIRED", "CUSTOM_MANUAL_SEND unresolved success can settle only through canonical Custom delivery/Team-event authority", 409);
     if (kind === "MASS_QUEUE_CREATE") throw new ProgrammaticOfWriteAuthorityError("MASS_QUEUE_CORRELATION_PROOF_REQUIRED", "MASS_QUEUE_CREATE unresolved success cannot be matched from queue shape or a manually supplied queueId without provider correlation", 409);
     if (input.expectedIdempotencyKey && delivery.idempotencyKey !== input.expectedIdempotencyKey) throw new ProgrammaticOfWriteAuthorityError("PROGRAMMATIC_WRITE_IDEMPOTENCY_MISMATCH", "Programmatic write does not belong to the requested product operation", 409);

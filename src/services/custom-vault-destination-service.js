@@ -27,13 +27,15 @@ function serialize(row) {
   return { ok: true, creatorId: String(row?.id || ""), folderId: value, configured: Boolean(value), revision: Number(row?.customsVaultRevision || 0) };
 }
 
-async function getCustomVaultDestination({ agencyId, member, creatorId: rawCreatorId, db = null } = {}) {
+async function getCustomVaultDestination({ agencyId, member, creatorId: rawCreatorId, clientRequestId = null, db = null } = {}) {
   const client = db || require("../prisma");
   const cid = creatorId(rawCreatorId);
   await requireCreatorAccess({ agencyId, member, creatorId: cid, db: client });
   const row = await client.creatorAccount.findFirst({ where: { id: cid, agencyId, deletedAt: null }, select: { id: true, customsVaultFolderId: true, customsVaultRevision: true } });
   if (!row) throw fail("CUSTOM_VAULT_CREATOR_NOT_FOUND", "Creator not found", 404);
-  return serialize(row);
+  return { ...serialize(row), ...await require("./vault-list-resolution-service").getVaultListResolution({
+    db: client, agencyId, creatorId: cid, member, clientRequestId, currentFolderId: row.customsVaultFolderId || null, currentRevision: row.customsVaultRevision,
+  }) };
 }
 
 async function setCustomVaultDestination({ agencyId, member, creatorId: rawCreatorId, folderId: rawFolderId, expectedRevision, expectedFolderId, db = null } = {}) {
@@ -65,10 +67,14 @@ async function setCustomVaultDestination({ agencyId, member, creatorId: rawCreat
     if (previousFolderId === nextFolderId) {
       return { previousFolderId, creator: { id: cid, customsVaultFolderId: nextFolderId, customsVaultRevision: current.customsVaultRevision } };
     }
+    await require("./vault-list-resolution-service").assertOrdinaryDestinationSelection({ db: tx, agencyId, creatorId: cid, folderId: nextFolderId });
     await authorizeCreatorAccountWrite(tx);
     const changed = await tx.creatorAccount.updateMany({ where: { id: cid, agencyId, deletedAt: null, updatedAt: current.updatedAt }, data: { customsVaultFolderId: nextFolderId, customsVaultRevision: {increment:1} } });
     if (Number(changed?.count || 0) !== 1) throw fail("CUSTOM_VAULT_DESTINATION_CONFLICT", "Creator Vault destination changed concurrently; reload and retry", 409);
     await lockCustomExecutionDefaults({ db: tx, agencyId });
+    // Recheck the original snapshot after waiting: readback can have published
+    // a candidate while this setter was queued at the shared defaults fence.
+    await require("./vault-list-resolution-service").assertOrdinaryDestinationSelection({ db: tx, agencyId, creatorId: cid, folderId: nextFolderId, expectedRevision, expectedFolderId });
     return { previousFolderId, creator: { id: cid, customsVaultFolderId: nextFolderId, customsVaultRevision:current.customsVaultRevision+1 } };
   };
 
