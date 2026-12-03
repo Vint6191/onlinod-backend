@@ -105,6 +105,7 @@ function makeDb() {
   };
   const billing = {};
   require("../../scripts/test-support/billing-execution-fixture").installTrialBillingRows(db, { billing });
+  require("../../scripts/test-support/custom-manual-attempt-fixture").installCustomManualAttemptRows(db);
   return { db, billing, getRow: () => row };
 }
 

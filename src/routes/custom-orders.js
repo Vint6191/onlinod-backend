@@ -468,6 +468,7 @@ router.post("/ready-deliveries/commit", async (req, res) => {
       priceCents: req.body?.priceCents,
       currency: req.body?.currency,
       networkRequestId: req.body?.networkRequestId,
+      permissionRequestId: req.body?.permissionRequestId,
       overrideReason: req.body?.overrideReason,
       duplicateOverride: bool(req.body?.duplicateOverride),
       priceMismatchOverride: bool(req.body?.priceMismatchOverride),

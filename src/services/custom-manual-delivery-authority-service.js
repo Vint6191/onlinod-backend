@@ -12,7 +12,9 @@ const {
   prepareProgrammaticWrite,
   failProgrammaticWrite,
   attachCustomManualSettlementCapability,
+  recoverCustomManualPermission,
 } = require("./programmatic-of-write-authority-service");
+const { permissionIdentity, ATTEMPT_PROTOCOL } = require("./custom-manual-attempt-service");
 
 
 function fail(code, message, status = 409) { return Object.assign(new Error(message), { code, status }); }
@@ -149,6 +151,7 @@ async function prepareCustomManualDeliveryCommit({
   priceCents,
   currency,
   networkRequestId,
+  permissionRequestId = null,
   overrideReason = null,
   duplicateOverride = false,
   priceMismatchOverride = false,
@@ -169,6 +172,12 @@ async function prepareCustomManualDeliveryCommit({
   }
   const requestId = clean(networkRequestId, 220);
   if (!requestId) throw fail("CUSTOM_DELIVERY_NETWORK_REQUEST_REQUIRED", "Exact Network request identity is required", 409);
+  const permission = permissionIdentity({ permissionRequestId, creatorId, dialogId, mediaIds, priceCents, networkRequestId: requestId, overrideReason, duplicateOverride, priceMismatchOverride });
+  const ops = authority || { reserveProgrammaticWrite, startProgrammaticWrite, prepareProgrammaticWrite, failProgrammaticWrite, attachCustomManualSettlementCapability, recoverCustomManualPermission };
+  if (requestedAuthorityVersion === "CUSTOM_MANUAL_V2" && typeof ops.recoverCustomManualPermission === "function") {
+    const recovered = await ops.recoverCustomManualPermission({ ...permission, agencyId, creatorId, userId: actorUserId, memberId: actorMemberId, accessEpoch: epoch, deviceId: boundDeviceId });
+    if (recovered) return recovered;
+  }
 
   // Product exact read is intentionally repeated here after the user has made
   // any price/duplicate override decision. The generic commit authority repeats
@@ -191,7 +200,7 @@ async function prepareCustomManualDeliveryCommit({
   });
   const key = `custom-manual:${payload.customOrderId}:${payload.submissionId}:${payload.deliveryPhase}`;
   const fingerprint = payloadFingerprint(payload);
-  const ops = authority || { reserveProgrammaticWrite, startProgrammaticWrite, prepareProgrammaticWrite, failProgrammaticWrite, attachCustomManualSettlementCapability };
+  if (requestedAuthorityVersion === "CUSTOM_MANUAL_V2") Object.assign(payload, permission);
 
   let reserved = null;
   let lease = null;
@@ -249,12 +258,14 @@ async function prepareCustomManualDeliveryCommit({
     }
     return {
       ok: true,
+      ...(requestedAuthorityVersion === "CUSTOM_MANUAL_V2" ? { protocol: ATTEMPT_PROTOCOL, permissionRequestId: permission.permissionRequestId } : {}),
       allow: true,
       code: null,
       item,
       attemptedCustomMediaIds: payload.attemptedMediaIds,
       commit: {
         authorityVersion: requestedAuthorityVersion,
+        ...(requestedAuthorityVersion === "CUSTOM_MANUAL_V2" ? { permissionRequestId: permission.permissionRequestId } : {}),
         writeId: String(prepared.delivery.id),
         idempotencyKey: key,
         writeCommitRevision,
@@ -273,13 +284,15 @@ async function prepareCustomManualDeliveryCommit({
       const attached = await ops.attachCustomManualSettlementCapability({
         agencyId, creatorId: payload.creatorId, deviceId: boundDeviceId, userId: actorUserId,
         idempotencyKey: key, payloadFingerprint: fingerprint, networkRequestId: requestId, writeCommitRevision: 0,
+        ...permission,
       });
       const recoveredToken = clean(attached?.settlementToken, 500) || null;
       if (!recoveredToken) throw fail("CUSTOM_DELIVERY_SETTLEMENT_CAPABILITY_INVALID", "Recovered Custom V2 commit permit is missing its settlement capability", 500);
       return {
-        ok: true, allow: true, code: null, item, attemptedCustomMediaIds: payload.attemptedMediaIds,
+        ok: true, protocol: ATTEMPT_PROTOCOL, permissionRequestId: permission.permissionRequestId, allow: true, code: null, item, attemptedCustomMediaIds: payload.attemptedMediaIds,
         commit: {
           authorityVersion: "CUSTOM_MANUAL_V2", writeId: String(attached.writeId), idempotencyKey: key,
+          permissionRequestId: permission.permissionRequestId,
           writeCommitRevision: Number(attached.writeCommitRevision), writeCommitAt: attached.writeCommitAt || null, settlementToken: recoveredToken,
         },
       };

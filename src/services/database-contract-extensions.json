@@ -1,5 +1,5 @@
 {
-  "version": "nod_current_v47_automation_daily_quota",
+  "version": "nod_current_v48_custom_manual_attempt_history",
   "migrations": [
     {
       "migration": "20261014000000_notification_source_ledger",
@@ -208,6 +208,10 @@
     {
       "migration": "20261201010000_automation_daily_quota",
       "checksum": "1b22b39bbc481164221a1287b7c50537131e9a8ba0b1a2408d54dcb130de138d"
+    },
+    {
+      "migration": "20261203130000_custom_manual_attempt_history",
+      "checksum": "1b48f0f7a49ad2dc0b5ecf7e1c1abbf6be9a4ff8e8b116d2142a49de72c771c0"
     }
   ],
   "extension": {
@@ -410,6 +414,14 @@
       },
       {
         "name": "AutomationDailyQuotaGrant",
+        "persistence": "p"
+      },
+      {
+        "name": "CustomManualPermissionRequest",
+        "persistence": "p"
+      },
+      {
+        "name": "CustomManualWriteAttempt",
         "persistence": "p"
       }
     ],
@@ -4661,6 +4673,206 @@
         "udt_name": "jsonb",
         "is_nullable": "NO",
         "column_default": "'{}'::jsonb"
+      },
+      {
+        "table": "CustomManualPermissionRequest",
+        "name": "agencyId",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "CustomManualPermissionRequest",
+        "name": "deviceId",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "CustomManualPermissionRequest",
+        "name": "permissionRequestId",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "CustomManualPermissionRequest",
+        "name": "creatorId",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "CustomManualPermissionRequest",
+        "name": "actorUserId",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "CustomManualPermissionRequest",
+        "name": "requestDigest",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "CustomManualPermissionRequest",
+        "name": "writeId",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "CustomManualPermissionRequest",
+        "name": "writeCommitRevision",
+        "data_type": "integer",
+        "udt_name": "int4",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "CustomManualPermissionRequest",
+        "name": "grantedAt",
+        "data_type": "timestamp without time zone",
+        "udt_name": "timestamp",
+        "is_nullable": "NO",
+        "column_default": "CURRENT_TIMESTAMP"
+      },
+      {
+        "table": "CustomManualWriteAttempt",
+        "name": "writeId",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "CustomManualWriteAttempt",
+        "name": "writeCommitRevision",
+        "data_type": "integer",
+        "udt_name": "int4",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "CustomManualWriteAttempt",
+        "name": "agencyId",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "CustomManualWriteAttempt",
+        "name": "creatorId",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "CustomManualWriteAttempt",
+        "name": "deviceId",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "CustomManualWriteAttempt",
+        "name": "actorUserId",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "CustomManualWriteAttempt",
+        "name": "actorMemberId",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "CustomManualWriteAttempt",
+        "name": "permissionRequestId",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "CustomManualWriteAttempt",
+        "name": "requestDigest",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "CustomManualWriteAttempt",
+        "name": "binding",
+        "data_type": "jsonb",
+        "udt_name": "jsonb",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "CustomManualWriteAttempt",
+        "name": "tokenHashes",
+        "data_type": "jsonb",
+        "udt_name": "jsonb",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "CustomManualWriteAttempt",
+        "name": "receipt",
+        "data_type": "jsonb",
+        "udt_name": "jsonb",
+        "is_nullable": "YES",
+        "column_default": null
+      },
+      {
+        "table": "CustomManualWriteAttempt",
+        "name": "acknowledgement",
+        "data_type": "jsonb",
+        "udt_name": "jsonb",
+        "is_nullable": "YES",
+        "column_default": null
+      },
+      {
+        "table": "CustomManualWriteAttempt",
+        "name": "settledAt",
+        "data_type": "timestamp without time zone",
+        "udt_name": "timestamp",
+        "is_nullable": "YES",
+        "column_default": null
+      },
+      {
+        "table": "CustomManualWriteAttempt",
+        "name": "clientAcknowledgedAt",
+        "data_type": "timestamp without time zone",
+        "udt_name": "timestamp",
+        "is_nullable": "YES",
+        "column_default": null
+      },
+      {
+        "table": "CustomManualWriteAttempt",
+        "name": "createdAt",
+        "data_type": "timestamp without time zone",
+        "udt_name": "timestamp",
+        "is_nullable": "NO",
+        "column_default": "CURRENT_TIMESTAMP"
       }
     ],
     "enums": [],
@@ -4840,6 +5052,16 @@
         "name": "onlinod_snapshot_daily_quota_unused_gate",
         "args": "",
         "hash": "e24aa1bd7d9c50677dcb2621b21c44b71011fec9a158bf141d7951965a5d516a"
+      },
+      {
+        "name": "onlinod_custom_manual_attempt_immutable",
+        "args": "",
+        "hash": "d6f00b9dc135317d95fcc104c5520c7395da80a411092fcbc2e8c744911a6a06"
+      },
+      {
+        "name": "onlinod_custom_manual_permission_immutable",
+        "args": "",
+        "hash": "69830248bae1741f939b06b5405233e662e989a30d0174f965afd96a48e71f24"
       }
     ],
     "triggers": [
@@ -5370,6 +5592,22 @@
         "definition": "CREATE TRIGGER onlinod_daily_quota_unused_gate AFTER UPDATE OF \"canceledAt\" ON public.\"OfProviderRequestGatePermit\" FOR EACH ROW EXECUTE FUNCTION onlinod_snapshot_daily_quota_unused_gate()",
         "args": "",
         "function": "onlinod_snapshot_daily_quota_unused_gate"
+      },
+      {
+        "table": "CustomManualPermissionRequest",
+        "name": "onlinod_custom_manual_permission_immutable",
+        "type": 19,
+        "definition": "CREATE TRIGGER onlinod_custom_manual_permission_immutable BEFORE UPDATE ON public.\"CustomManualPermissionRequest\" FOR EACH ROW EXECUTE FUNCTION onlinod_custom_manual_permission_immutable()",
+        "args": "",
+        "function": "onlinod_custom_manual_permission_immutable"
+      },
+      {
+        "table": "CustomManualWriteAttempt",
+        "name": "onlinod_custom_manual_attempt_immutable",
+        "type": 19,
+        "definition": "CREATE TRIGGER onlinod_custom_manual_attempt_immutable BEFORE UPDATE ON public.\"CustomManualWriteAttempt\" FOR EACH ROW EXECUTE FUNCTION onlinod_custom_manual_attempt_immutable()",
+        "args": "",
+        "function": "onlinod_custom_manual_attempt_immutable"
       }
     ],
     "constraints": [
@@ -6660,6 +6898,86 @@
         "deferrable": false,
         "deferred": false,
         "definition": "CHECK (((weight > 0) AND (\"writeCommitRevision\" >= 0)))"
+      },
+      {
+        "table": "CustomManualPermissionRequest",
+        "name": "CustomManualPermissionRequest_agencyId_fkey",
+        "type": "f",
+        "deferrable": false,
+        "deferred": false,
+        "definition": "FOREIGN KEY (\"agencyId\") REFERENCES \"Agency\"(id) ON UPDATE CASCADE ON DELETE CASCADE"
+      },
+      {
+        "table": "CustomManualPermissionRequest",
+        "name": "CustomManualPermissionRequest_attempt_key",
+        "type": "u",
+        "deferrable": false,
+        "deferred": false,
+        "definition": "UNIQUE (\"writeId\", \"writeCommitRevision\")"
+      },
+      {
+        "table": "CustomManualPermissionRequest",
+        "name": "CustomManualPermissionRequest_pkey",
+        "type": "p",
+        "deferrable": false,
+        "deferred": false,
+        "definition": "PRIMARY KEY (\"agencyId\", \"deviceId\", \"permissionRequestId\")"
+      },
+      {
+        "table": "CustomManualPermissionRequest",
+        "name": "CustomManualPermissionRequest_revision_check",
+        "type": "c",
+        "deferrable": false,
+        "deferred": false,
+        "definition": "CHECK ((\"writeCommitRevision\" > 0))"
+      },
+      {
+        "table": "CustomManualWriteAttempt",
+        "name": "CustomManualWriteAttempt_agencyId_fkey",
+        "type": "f",
+        "deferrable": false,
+        "deferred": false,
+        "definition": "FOREIGN KEY (\"agencyId\") REFERENCES \"Agency\"(id) ON UPDATE CASCADE ON DELETE CASCADE"
+      },
+      {
+        "table": "CustomManualWriteAttempt",
+        "name": "CustomManualWriteAttempt_json_check",
+        "type": "c",
+        "deferrable": false,
+        "deferred": false,
+        "definition": "CHECK (((jsonb_typeof(binding) = 'object'::text) AND (jsonb_typeof(\"tokenHashes\") = 'array'::text)))"
+      },
+      {
+        "table": "CustomManualWriteAttempt",
+        "name": "CustomManualWriteAttempt_permission_key",
+        "type": "u",
+        "deferrable": false,
+        "deferred": false,
+        "definition": "UNIQUE (\"agencyId\", \"deviceId\", \"permissionRequestId\")"
+      },
+      {
+        "table": "CustomManualWriteAttempt",
+        "name": "CustomManualWriteAttempt_pkey",
+        "type": "p",
+        "deferrable": false,
+        "deferred": false,
+        "definition": "PRIMARY KEY (\"writeId\", \"writeCommitRevision\")"
+      },
+      {
+        "table": "CustomManualWriteAttempt",
+        "name": "CustomManualWriteAttempt_receipt_check",
+        "type": "c",
+        "deferrable": false,
+        "deferred": false,
+        "definition": "CHECK ((((receipt IS NULL) AND (acknowledgement IS NULL) AND (\"settledAt\" IS NULL) AND (\"clientAcknowledgedAt\" IS NULL)) OR ((receipt IS NOT NULL) AND (acknowledgement IS NOT NULL) AND (\"settledAt\" IS NOT NULL))))"
+      },
+      {
+        "table": "CustomManualWriteAttempt",
+        "name": "CustomManualWriteAttempt_revision_check",
+        "type": "c",
+        "deferrable": false,
+        "deferred": false,
+        "definition": "CHECK ((\"writeCommitRevision\" > 0))"
       }
     ],
     "indexes": [
@@ -8210,6 +8528,69 @@
         "options": "0 0 0 0 0",
         "expressions": null,
         "predicate": "(\"releasedAt\" IS NULL)"
+      },
+      {
+        "table": "CustomManualPermissionRequest",
+        "name": "CustomManualPermissionRequest_attempt_key",
+        "unique": true,
+        "keys": "7 8",
+        "options": "0 0",
+        "expressions": null,
+        "predicate": null
+      },
+      {
+        "table": "CustomManualPermissionRequest",
+        "name": "CustomManualPermissionRequest_pkey",
+        "unique": true,
+        "keys": "1 2 3",
+        "options": "0 0 0",
+        "expressions": null,
+        "predicate": null
+      },
+      {
+        "table": "CustomManualWriteAttempt",
+        "name": "CustomManualWriteAttempt_permission_key",
+        "unique": true,
+        "keys": "3 5 8",
+        "options": "0 0 0",
+        "expressions": null,
+        "predicate": null
+      },
+      {
+        "table": "CustomManualWriteAttempt",
+        "name": "CustomManualWriteAttempt_pkey",
+        "unique": true,
+        "keys": "1 2",
+        "options": "0 0",
+        "expressions": null,
+        "predicate": null
+      },
+      {
+        "table": "CustomManualWriteAttempt",
+        "name": "CustomManualWriteAttempt_retention_idx",
+        "unique": false,
+        "keys": "0 1 2",
+        "options": "0 0 0",
+        "expressions": "GREATEST(\"clientAcknowledgedAt\", \"settledAt\")",
+        "predicate": "((receipt IS NOT NULL) AND (acknowledgement IS NOT NULL) AND (\"settledAt\" IS NOT NULL) AND (\"clientAcknowledgedAt\" IS NOT NULL))"
+      },
+      {
+        "table": "CustomManualWriteAttempt",
+        "name": "CustomManualWriteAttempt_scope_idx",
+        "unique": false,
+        "keys": "3 4 1 2",
+        "options": "0 0 0 0",
+        "expressions": null,
+        "predicate": null
+      },
+      {
+        "table": "ProviderOperationalDebt",
+        "name": "CustomManualAttempt_projection_debt_idx",
+        "unique": false,
+        "keys": "2 4 7",
+        "options": "0 0 0",
+        "expressions": null,
+        "predicate": "((\"debtClass\" = 'CUSTOM_EXTERNAL_PROJECTION_DEBT'::text) AND (\"objectType\" = 'AutomationDelivery'::text))"
       }
     ]
   }

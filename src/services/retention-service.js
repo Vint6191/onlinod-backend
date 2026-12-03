@@ -15,6 +15,7 @@ const prisma = require("../prisma");
 const runRetentionMutation = (work, db = prisma) => runRetentionMutationWithDb(work, db);
 const { runTeamLedgerRetentionPage } = require("./team-ledger-retention-service");
 const { compactAutomationDeliveries } = require("./automation-history-service");
+const { runCustomManualAttemptRetention } = require("./custom-manual-attempt-retention-service");
 const { lockDbAdvisoryXact } = require("./db-transaction-service");
 const { lockRetentionCommit } = require("./retention-commit-guard-service");
 const { dbAuthorityNow } = require("./db-time-authority-service");
@@ -648,6 +649,8 @@ async function runAutomationRetentionSweep(options = {}) {
   const authorityNow = sweepNow(options);
   const cfg = await resolveSweepConfig(options);
   const out = [];
+
+  out.push(await runCustomManualAttemptRetention({ db: options.db || prisma, authorityNow }));
 
   out.push(await compactAutomationDeliveries({
     olderThan: daysAgo(cfg.automationDeliveryDetailedDays, authorityNow),

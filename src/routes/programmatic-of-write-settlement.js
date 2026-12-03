@@ -8,7 +8,7 @@ const {
   completeMassWriteWithSettlementToken,
   settleNativeMassWriteProvenNoEffect,
 } = require("../services/programmatic-of-write-authority-service");
-const { settleCustomManualDeliveryWithCapability } = require("../services/custom-content-delivery-tracking-service");
+const { settleCustomManualDeliveryWithCapability, acknowledgeCustomManualAttempt } = require("../services/custom-content-delivery-tracking-service");
 
 const router = express.Router();
 
@@ -76,6 +76,19 @@ router.post("/custom-manual/:writeId/settle", async (req, res) => {
   } catch (error) {
     if (error instanceof z.ZodError) return res.status(400).json({ ok: false, code: "VALIDATION_ERROR", error: error.issues?.[0]?.message || "Validation error" });
     return sendError(res, error, "CUSTOM_MANUAL_SETTLEMENT_FAILED");
+  }
+});
+
+router.post("/custom-manual/:writeId/acknowledge", async (req, res) => {
+  try {
+    const input = z.object({
+      authorityVersion: z.literal("CUSTOM_MANUAL_V2"), settlementToken: z.string().min(20).max(500), deviceId: z.string().min(1).max(180),
+      networkRequestId: z.string().min(1).max(220), writeCommitRevision: z.number().int().min(1),
+    }).strict().parse(req.body || {});
+    return res.json(await acknowledgeCustomManualAttempt({ ...input, writeId: req.params.writeId }));
+  } catch (error) {
+    if (error instanceof z.ZodError) return res.status(400).json({ ok: false, code: "VALIDATION_ERROR", error: error.issues?.[0]?.message || "Validation error" });
+    return sendError(res, error, "CUSTOM_MANUAL_ACKNOWLEDGEMENT_FAILED");
   }
 });
 

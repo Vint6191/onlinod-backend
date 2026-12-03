@@ -2,7 +2,6 @@
 const { runDbTransaction } = require("./db-transaction-service");
 
 
-const crypto = require("node:crypto");
 const { audit } = require("./audit-service");
 const { requireCreatorAccess } = require("../middleware/automation-permissions");
 const { canUsePermission } = require("./team-access-control");
@@ -12,6 +11,7 @@ const { FAILURE_CATEGORIES } = require("./automation-failure-taxonomy");
 const { isProviderStatusProvenNoEffect, isProviderStatusProvenSuccess } = require("./provider-http-outcome-proof");
 const { createCustomDeliveryReceipt } = require("./custom-delivery-receipt-authority-service");
 const { uniqueDeliveryMessageIds } = require("./custom-delivery-message-history");
+const customAttempts = require("./custom-manual-attempt-service");
 
 function fail(code, message, status = 400) { return Object.assign(new Error(message), { code, status }); }
 function object(value) { return value && typeof value === "object" && !Array.isArray(value) ? value : {}; }
@@ -42,11 +42,6 @@ function arraysEqualAsSet(a, b) {
 }
 function intersection(a, b) { const set = new Set(uniqueIds(b)); return uniqueIds(a).filter((id) => set.has(id)); }
 function allDelivered(approved, delivered) { const set = new Set(uniqueIds(delivered)); const ids = uniqueIds(approved); return ids.length > 0 && ids.every((id) => set.has(id)); }
-function tokenHash(value) { return crypto.createHash("sha256").update(String(value || "")).digest("hex"); }
-function tokenMatches(value, expected) {
-  const actual = Buffer.from(tokenHash(value)); const wanted = Buffer.from(String(expected || ""));
-  return actual.length === wanted.length && actual.length > 0 && crypto.timingSafeEqual(actual, wanted);
-}
 
 async function requireDirectAccess({ agencyId, member, creatorId, db }) {
   if (!agencyId || !member?.id) throw fail("CUSTOM_DELIVERY_ACTOR_REQUIRED", "Agency membership is required", 403);
@@ -447,20 +442,6 @@ async function settleCustomManualDeliveryWriteFromTeamEvent({ client, row, proje
 }
 
 
-function customManualSettlementAcknowledgement(delivery) {
-  const result = object(delivery.result);
-  return {
-    authorityVersion: "CUSTOM_MANUAL_V2",
-    writeId: delivery.id,
-    writeCommitRevision: Number(delivery.writeCommitRevision),
-    kind: "CUSTOM_MANUAL_SEND",
-    deviceId: delivery.sourceDeviceId,
-    networkRequestId: clean(object(delivery.payload).networkRequestId, 220),
-    outcome: result.outcomeState,
-    providerStatus: result.providerStatus,
-  };
-}
-
 async function settleCustomManualDeliveryWithCapability(input, { db = null } = {}) {
   const client = db || require("../prisma");
   const writeId = clean(input?.writeId, 180);
@@ -480,33 +461,48 @@ async function settleCustomManualDeliveryWithCapability(input, { db = null } = {
   if (outcome === "PROVEN_SUCCESS" && !isProviderStatusProvenSuccess(providerStatus)) throw fail("CUSTOM_DELIVERY_SETTLEMENT_STATUS_INVALID", `HTTP ${providerStatus} does not prove Custom send success`, 409);
   if (outcome === "PROVEN_NO_EFFECT" && !isProviderStatusProvenNoEffect(providerStatus)) throw fail("CUSTOM_DELIVERY_SETTLEMENT_STATUS_AMBIGUOUS", `HTTP ${providerStatus} does not prove that no Custom send effect occurred`, 409);
 
+  const receipt = customAttempts.canonicalReceipt({ ...input, outcome, providerStatus, messageId });
   const settle = async (tx) => {
-    const initial = await tx.automationDelivery.findUnique({ where: { id: writeId } });
-    if (!initial) throw fail("CUSTOM_DELIVERY_WRITE_NOT_FOUND", "Physical Custom delivery commit authority was not found", 404);
-    await lockAutomationWriteCommitFence({ db: tx, agencyId: initial.agencyId, creatorId: initial.creatorId });
-    const delivery = await tx.automationDelivery.findUnique({ where: { id: writeId } });
-    if (!delivery) throw fail("CUSTOM_DELIVERY_WRITE_NOT_FOUND", "Physical Custom delivery commit authority was not found", 404);
-    const payload = object(delivery.payload); const result = object(delivery.result);
-    const hashes = (Array.isArray(result.customManualSettlementTokenHashes) ? result.customManualSettlementTokenHashes : []).map((value) => clean(value, 200)).filter(Boolean);
-    const bindingValid = String(delivery.actionType || "") === "CUSTOM_MANUAL_SEND"
-      && String(delivery.originKind || "") === "INTERACTIVE"
-      && String(result.programmaticWriteKind || "") === "CUSTOM_MANUAL_SEND"
-      && String(delivery.sourceDeviceId || "") === deviceId
-      && clean(payload.networkRequestId, 220) === networkRequestId
-      && Number(delivery.writeCommitRevision || 0) === revision
-      && hashes.some((hash) => tokenMatches(settlementToken, hash));
-    if (!bindingValid) throw fail("CUSTOM_DELIVERY_WRITE_BINDING_MISMATCH", "Custom settlement capability does not match the committed physical request", 403);
+    let attempt = await customAttempts.readAttempt(tx, writeId, revision);
+    const initial = attempt ? null : await tx.automationDelivery.findUnique({ where: { id: writeId } });
+    if (!attempt && !initial) throw fail("CUSTOM_DELIVERY_WRITE_NOT_FOUND", "Physical Custom delivery commit authority was not found", 404);
+    const scope = attempt || initial;
+    await lockAutomationWriteCommitFence({ db: tx, agencyId: scope.agencyId, creatorId: scope.creatorId });
+    let delivery = await tx.automationDelivery.findUnique({ where: { id: writeId } });
+    attempt = await customAttempts.readAttempt(tx, writeId, revision, true);
+    if (!attempt && delivery && Number(delivery.writeCommitRevision) === revision
+        && delivery.actionType === "CUSTOM_MANUAL_SEND" && delivery.originKind === "INTERACTIVE"
+        && object(delivery.result).programmaticWriteKind === "CUSTOM_MANUAL_SEND") {
+      attempt = await customAttempts.ensureAttempt(tx, delivery);
+    }
+    customAttempts.assertCapability(attempt, { settlementToken, deviceId, networkRequestId, writeCommitRevision: revision });
+    if (attempt.receipt) {
+      customAttempts.assertSameReceipt(attempt, receipt);
+      return { ...attempt.acknowledgement, duplicate: true };
+    }
 
+    const binding = object(attempt.binding), payload = object(binding.payload), legacy = object(binding.legacyOutcome);
+    // Only a verifiable pre-upgrade CURRENT tuple can be imported. A known
+    // historical terminal fact is replayed without touching any newer attempt.
+    if (["PROVEN_SUCCESS", "PROVEN_NO_EFFECT"].includes(legacy.outcome)) {
+      if (legacy.outcome !== outcome || (legacy.providerStatus != null && Number(legacy.providerStatus) !== providerStatus)
+          || (outcome === "PROVEN_SUCCESS" && clean(legacy.messageId, 220) !== messageId)) {
+        throw fail("CUSTOM_DELIVERY_WRITE_RESULT_CONFLICT", "Custom receipt conflicts with the known legacy attempt outcome", 409);
+      }
+      const ack = customAttempts.acknowledgement(attempt, receipt);
+      await customAttempts.acceptReceipt(tx, attempt, receipt, ack, legacy.settledAt ? new Date(legacy.settledAt) : new Date());
+      return { ...ack, duplicate: true };
+    }
+    if (!delivery || Number(delivery.writeCommitRevision) !== revision || !delivery.writeCommitAt) {
+      throw fail("CUSTOM_DELIVERY_WRITE_BINDING_MISMATCH", "Unsettled historical Custom attempt has no matching physical commit", 403);
+    }
+    if (!["COMMITTING", "RECONCILE_REQUIRED"].includes(String(delivery.status || ""))
+        && !(String(delivery.status || "") === "FAILED" && String(delivery.failureCode || "") === "outcome_unresolved_do_not_retry")) {
+      throw fail("CUSTOM_DELIVERY_WRITE_STATE_INVALID", `Physical Custom delivery authority is ${String(delivery.status || "UNKNOWN")}, not settleable`, 409);
+    }
+    const result = object(delivery.result);
+    const now = new Date();
     if (outcome === "PROVEN_NO_EFFECT") {
-      if (String(delivery.status || "") === "RETRY_SCHEDULED" && String(delivery.failureCode || "") === "provider_rejected_no_effect") {
-        return { ok: true, duplicate: true, provenNoEffect: true, ...customManualSettlementAcknowledgement(delivery) };
-      }
-      if (!delivery.writeCommitAt) throw fail("CUSTOM_DELIVERY_WRITE_BINDING_MISMATCH", "Custom rejection belongs to a request that is no longer physically committed", 403);
-      if (!["COMMITTING", "RECONCILE_REQUIRED"].includes(String(delivery.status || ""))
-          && !(String(delivery.status || "") === "FAILED" && String(delivery.failureCode || "") === "outcome_unresolved_do_not_retry")) {
-        throw fail("CUSTOM_DELIVERY_WRITE_STATE_INVALID", `Physical Custom delivery authority is ${String(delivery.status || "UNKNOWN")}, not settleable`, 409);
-      }
-      const now = new Date();
       const changed = await tx.automationDelivery.updateMany({
         where: { id: writeId, status: String(delivery.status), writeCommitRevision: revision },
         data: {
@@ -517,36 +513,22 @@ async function settleCustomManualDeliveryWithCapability(input, { db = null } = {
         },
       });
       if (Number(changed?.count || 0) !== 1) throw fail("CUSTOM_DELIVERY_WRITE_SETTLE_RACE", "Physical Custom delivery authority changed while rejection proof was settling", 409);
-      const settled = await tx.automationDelivery.findUnique({ where: { id: writeId } });
-      return { ok: true, provenNoEffect: true, ...customManualSettlementAcknowledgement(settled) };
-    }
-
-    if (String(delivery.status || "") === "COMPLETED") {
-      const completedMessageId = clean(delivery.messageId || result.messageId, 220);
-      if (completedMessageId !== messageId) throw fail("CUSTOM_DELIVERY_WRITE_RESULT_CONFLICT", "Physical Custom delivery authority already completed with another provider message", 409);
-      return { ok: true, duplicate: true, provenSuccess: true, ...customManualSettlementAcknowledgement(delivery), messageId: completedMessageId };
-    }
-    if (!delivery.writeCommitAt) throw fail("CUSTOM_DELIVERY_WRITE_BINDING_MISMATCH", "Custom success belongs to a request that is no longer physically committed", 403);
-    if (!["COMMITTING", "RECONCILE_REQUIRED"].includes(String(delivery.status || ""))
-        && !(String(delivery.status || "") === "FAILED" && String(delivery.failureCode || "") === "outcome_unresolved_do_not_retry")) {
-      throw fail("CUSTOM_DELIVERY_WRITE_STATE_INVALID", `Physical Custom delivery authority is ${String(delivery.status || "UNKNOWN")}, not settleable`, 409);
+      return customAttempts.acceptReceipt(tx, attempt, receipt, customAttempts.acknowledgement(attempt, receipt), now);
     }
     const mediaIds = uniqueIds(payload.attemptedMediaIds);
     if (!mediaIds.length) throw fail("CUSTOM_DELIVERY_WRITE_PROOF_INVALID", "Committed Custom delivery has no bound media ids", 409);
     const guardMetadata = {
       customOrderId: clean(payload.customOrderId, 180), overrideReason: clean(payload.overrideReason, 500) || null,
       duplicateOverride: payload.duplicateOverride === true, priceMismatchOverride: payload.priceMismatchOverride === true,
-      authorityVersion: "CUSTOM_MANUAL_V2", writeId, idempotencyKey: String(delivery.idempotencyKey || ""), writeCommitRevision: revision,
+      authorityVersion: "CUSTOM_MANUAL_V2", writeId, idempotencyKey: String(binding.idempotencyKey || ""), writeCommitRevision: revision,
     };
     const projection = await recordCustomDeliverySendInClient({
-      agencyId: delivery.agencyId, actorMemberId: delivery.leaseMemberId || clean(payload.actorMemberId, 180) || null,
-      actorUserId: delivery.createdByUserId || clean(payload.actorUserId, 180) || null,
-      customOrderId: clean(payload.customOrderId, 180), creatorId: delivery.creatorId, dialogId: clean(payload.dialogId || delivery.dialogId, 180),
+      agencyId: attempt.agencyId, actorMemberId: attempt.actorMemberId, actorUserId: attempt.actorUserId,
+      customOrderId: clean(payload.customOrderId, 180), creatorId: attempt.creatorId, dialogId: clean(payload.dialogId, 180),
       messageId, mediaIds, priceCents: nonNegativeInt(payload.actualPriceCents, 0), occurredAt,
       guardMetadata, enforceAccess: false, db: tx,
     });
     if (!projection?.matched) throw fail("CUSTOM_DELIVERY_WRITE_PROJECTION_REQUIRED", "Settlement proof did not project to its reserved Custom order", 409);
-    const now = new Date();
     const changed = await tx.automationDelivery.updateMany({
       where: { id: writeId, status: String(delivery.status), writeCommitRevision: revision },
       data: {
@@ -556,8 +538,9 @@ async function settleCustomManualDeliveryWithCapability(input, { db = null } = {
       },
     });
     if (Number(changed?.count || 0) !== 1) throw fail("CUSTOM_DELIVERY_WRITE_SETTLE_RACE", "Physical Custom delivery authority changed while exact proof was settling", 409);
-    const settled = await tx.automationDelivery.findUnique({ where: { id: writeId } });
-    return { ok: true, provenSuccess: true, ...customManualSettlementAcknowledgement(settled), messageId: settled.messageId, projection };
+    const ack = customAttempts.acknowledgement(attempt, receipt, { projection: publicProjection(projection) });
+    await customAttempts.acceptReceipt(tx, attempt, receipt, ack, now);
+    return { ...ack, projection };
   };
   if (typeof client.$transaction === "function") {
     const result = await runDbTransaction(client, settle, { timeout: 30_000 });
@@ -568,6 +551,23 @@ async function settleCustomManualDeliveryWithCapability(input, { db = null } = {
   const result = await runDbTransaction(client, settle, { timeout: 30_000 });
   if (result?.projection) result.projection = publicProjection(result.projection);
   return result;
+}
+
+async function acknowledgeCustomManualAttempt(input, { db = null } = {}) {
+  const client = db || require("../prisma");
+  const writeId = clean(input?.writeId, 180), revision = Number(input?.writeCommitRevision);
+  return runDbTransaction(client, async tx => {
+    const initial = await customAttempts.readAttempt(tx, writeId, revision);
+    if (!initial) throw fail("CUSTOM_DELIVERY_ATTEMPT_HISTORY_EXPIRED", "Consumed Custom attempt history is no longer retained", 410);
+    await lockAutomationWriteCommitFence({ db: tx, agencyId: initial.agencyId, creatorId: initial.creatorId });
+    const attempt = await customAttempts.readAttempt(tx, writeId, revision, true);
+    if (!attempt) throw fail("CUSTOM_DELIVERY_ATTEMPT_HISTORY_EXPIRED", "Consumed Custom attempt history is no longer retained", 410);
+    customAttempts.assertCapability(attempt, input);
+    if (!attempt.receipt || !attempt.acknowledgement) throw fail("CUSTOM_DELIVERY_ATTEMPT_NOT_SETTLED", "An unaccepted provider receipt cannot be acknowledged as consumed", 409);
+    await tx.$executeRawUnsafe(`UPDATE "CustomManualWriteAttempt" SET "clientAcknowledgedAt"=COALESCE("clientAcknowledgedAt",clock_timestamp() AT TIME ZONE 'UTC') WHERE "writeId"=$1 AND "writeCommitRevision"=$2`, writeId, revision);
+    return { ok: true, acknowledged: true, authorityVersion: "CUSTOM_MANUAL_V2", writeId, writeCommitRevision: revision,
+      deviceId: attempt.deviceId, networkRequestId: attempt.binding.networkRequestId };
+  }, { timeout: 30_000 });
 }
 
 async function projectCustomDeliveryFromTeamEvent(row, { db = null } = {}) {
@@ -611,4 +611,5 @@ module.exports = {
   recordCustomDeliverySend,
   settleCustomManualDeliveryWriteFromTeamEvent,
   settleCustomManualDeliveryWithCapability,
+  acknowledgeCustomManualAttempt,
 };

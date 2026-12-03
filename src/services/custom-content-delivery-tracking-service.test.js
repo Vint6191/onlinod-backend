@@ -48,12 +48,14 @@ function fixture() {
     auditLog: { create: async ({ data }) => { audits.push(data); return { id: `audit-${audits.length}`, ...data }; } },
     $executeRawUnsafe: async () => 1,
   };
+  require("../../scripts/test-support/custom-manual-attempt-fixture").installCustomManualAttemptRows(db);
   return { order, submission, db: commitDatabaseFixture(db), audits, receipts };
 }
 
 function installManualWrite(db, overrides = {}) {
   let write = {
     id: "write-manual-1", agencyId: "agency-1", creatorId: "creator-1",
+    createdByUserId: "user-1", leaseMemberId: "member-1",
     actionType: "CUSTOM_MANUAL_SEND", originKind: "INTERACTIVE",
     idempotencyKey: "custom-manual:custom-1:sub-1:0", targetId: "custom-1",
     status: "COMMITTING", writeCommitRevision: 1, failureCode: null, messageId: null,

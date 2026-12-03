@@ -13,6 +13,7 @@ const { isProviderStatusProvenNoEffect } = require("./provider-http-outcome-proo
 const { isMass, lockMassDeliveryScope, assertMassCreateAdmission } = require("./mass-delivery-scope-service");
 const { dbAuthorityNow } = require("./db-time-authority-service");
 const { EXACT_OF_RECEIPT_PROTOCOL, EXACT_RECEIPT_KINDS, exactReceiptDigest, sameExactReceiptBinding, validateExactReceipt } = require("./exact-of-receipt-contract");
+const customAttempts = require("./custom-manual-attempt-service");
 
 const ACTIVE_LEASE_STATUSES = new Set(["CLAIMED", "RUNNING", "COMMITTING", "RECONCILE_REQUIRED"]);
 const TERMINAL_STATUSES = new Set(["COMPLETED", "FAILED", "SKIPPED", "CANCELED"]);
@@ -669,14 +670,45 @@ async function readBoundNativeMassCommitGrant(input) {
 async function appendCustomManualSettlementCapabilityTx(tx, delivery) {
   const settlement = mintWriteSettlementToken();
   const currentResult = object(delivery.result);
-  const priorHashes = (Array.isArray(currentResult.customManualSettlementTokenHashes) ? currentResult.customManualSettlementTokenHashes : [])
-    .map((value) => clean(value, 200)).filter(Boolean);
+  const attempt = await customAttempts.ensureAttempt(tx, delivery);
+  if (!attempt) throw new ProgrammaticOfWriteAuthorityError("CUSTOM_MANUAL_ATTEMPT_HISTORY_REQUIRED", "The current Custom attempt has no verifiable binding", 409);
+  const priorHashes = attempt.tokenHashes;
+  await customAttempts.appendAttemptToken(tx, attempt, settlement.hash);
   const changed = await tx.automationDelivery.updateMany({
     where: { id: delivery.id, status: "COMMITTING", writeCommitRevision: delivery.writeCommitRevision },
     data: { result: { ...currentResult, customManualSettlementTokenHashes: [...priorHashes, settlement.hash] } },
   });
   if (!changed.count) throw new ProgrammaticOfWriteAuthorityError("CUSTOM_MANUAL_SETTLEMENT_CAPABILITY_RACE", "Custom manual write changed before settlement capability could be attached", 409);
   return settlement;
+}
+
+async function recoverCustomManualPermission(input) {
+  return runDbTransaction(prisma, async (tx) => {
+    const permission = await customAttempts.readPermission(tx, input);
+    if (!permission) return null;
+    // A replay can recover a previously granted attempt, but cannot bypass the
+    // authenticated principal or make a different request share its identity.
+    await assertExecutionMemberFence({ db: tx, agencyId: input.agencyId, userId: input.userId, memberId: input.memberId, accessEpoch: input.accessEpoch, lock: true });
+    await assertDevice({ db: tx, agencyId: input.agencyId, userId: input.userId, deviceId: input.deviceId });
+    if (permission.creatorId !== input.creatorId || permission.actorUserId !== input.userId || permission.requestDigest !== input.requestDigest) {
+      throw new ProgrammaticOfWriteAuthorityError("CUSTOM_DELIVERY_PERMISSION_REQUEST_CONFLICT", "Permission request identity is already bound to another immutable request", 409);
+    }
+    await lockAutomationWriteCommitFence({ db: tx, agencyId: permission.agencyId, creatorId: permission.creatorId });
+    const attempt = await customAttempts.readAttempt(tx, permission.writeId, permission.writeCommitRevision, true);
+    if (!attempt) throw new ProgrammaticOfWriteAuthorityError("CUSTOM_DELIVERY_ATTEMPT_HISTORY_EXPIRED", "The consumed attempt history has expired; this request identity cannot authorize another physical write", 410);
+    const binding = object(attempt.binding);
+    const commit = { authorityVersion: "CUSTOM_MANUAL_V2", writeId: attempt.writeId, writeCommitRevision: Number(attempt.writeCommitRevision),
+      idempotencyKey: binding.idempotencyKey, writeCommitAt: binding.writeCommitAt, permissionRequestId: attempt.permissionRequestId };
+    const response = { ok: true, protocol: customAttempts.ATTEMPT_PROTOCOL, permissionRequestId: attempt.permissionRequestId, commit };
+    if (attempt.acknowledgement) return { ...response, allow: false, code: "CUSTOM_DELIVERY_ATTEMPT_SETTLED", settlementAcknowledgement: { ...attempt.acknowledgement, duplicate: true } };
+    const delivery = await tx.automationDelivery.findUnique({ where: { id: attempt.writeId } });
+    if (!delivery || delivery.status !== "COMMITTING" || Number(delivery.writeCommitRevision) !== Number(attempt.writeCommitRevision) || !delivery.writeCommitAt) {
+      return { ...response, allow: false, code: "CUSTOM_DELIVERY_OUTCOME_UNRESOLVED", error: "The original physical request cannot be released again; its outcome requires settlement" };
+    }
+    await assertLiveActor({ db: tx, agencyId: input.agencyId, userId: input.userId, memberId: input.memberId, accessEpoch: input.accessEpoch, creatorId: input.creatorId, permissionKey: "chats.reply" });
+    const settlement = await appendCustomManualSettlementCapabilityTx(tx, delivery);
+    return { ...response, allow: true, code: null, commit: { ...commit, settlementToken: settlement.token } };
+  }, { timeout: 30_000 });
 }
 
 async function attachCustomManualSettlementCapability(input) {
@@ -699,7 +731,7 @@ async function attachCustomManualSettlementCapability(input) {
       : await tx.automationDelivery.findUnique({ where: { idempotencyKey } });
     const payload = object(delivery?.payload);
     if (!delivery || delivery.agencyId !== agencyId || delivery.creatorId !== creatorId
-        || delivery.sourceDeviceId !== deviceId || delivery.createdByUserId !== userId
+        || delivery.sourceDeviceId !== deviceId || clean(payload.actorUserId || delivery.createdByUserId, 180) !== userId
         || storedProgrammaticKind(delivery) !== "CUSTOM_MANUAL_SEND"
         || clean(delivery.idempotencyKey, 500) !== idempotencyKey
         || (payloadFingerprint && clean(delivery.payloadFingerprint, 200) !== payloadFingerprint)
@@ -715,6 +747,11 @@ async function attachCustomManualSettlementCapability(input) {
           : `Custom manual write status is ${delivery.status}; no settlement capability can be minted`,
         409,
       );
+    }
+    const attempt = await customAttempts.ensureAttempt(tx, delivery);
+    if ((input.permissionRequestId && attempt?.permissionRequestId !== input.permissionRequestId)
+        || (input.requestDigest && attempt?.requestDigest !== input.requestDigest)) {
+      throw new ProgrammaticOfWriteAuthorityError("CUSTOM_DELIVERY_PERMISSION_REQUEST_CONFLICT", "A different permission request cannot recover this physical attempt", 409);
     }
     const settlement = await appendCustomManualSettlementCapabilityTx(tx, delivery);
     return {
@@ -1064,17 +1101,25 @@ async function reserveProgrammaticWrite(input, { db = prisma } = {}) {
       }
       if (["QUEUED", "RETRY_SCHEDULED", "CLAIMED", "RUNNING"].includes(delivery.status)) assertProgrammaticWriteDue(delivery, now);
       const sameFingerprint = clean(delivery.payloadFingerprint, 200) === payloadFingerprint;
-      if (!sameFingerprint) {
+      const customPhysicalRebind = kind === "CUSTOM_MANUAL_SEND" && !delivery.writeCommitAt
+        && ["QUEUED", "RETRY_SCHEDULED", "CLAIMED", "RUNNING"].includes(delivery.status)
+        && (clean(object(delivery.payload).networkRequestId, 220) !== clean(object(input.payload).networkRequestId, 220)
+          || delivery.sourceDeviceId !== deviceId
+          || clean(object(delivery.payload).permissionRequestId, 180) !== clean(object(input.payload).permissionRequestId, 180));
+      if (!sameFingerprint || customPhysicalRebind) {
         const safeRebind = config.allowPrecommitPayloadRebind === true
           && !delivery.writeCommitAt
           && ["QUEUED", "RETRY_SCHEDULED"].includes(String(delivery.status || ""));
         if (!safeRebind) assertPayloadBinding(delivery, { agencyId, creatorId, payloadFingerprint }, config);
+        if (kind === "CUSTOM_MANUAL_SEND") await customAttempts.ensureAttempt(tx, delivery);
         const rebound = await tx.automationDelivery.updateMany({
           where: { id: delivery.id, status: delivery.status, writeCommitAt: null, leaseRevision: delivery.leaseRevision },
           data: {
             payloadFingerprint, payload: object(input.payload), targetId: clean(input.targetId, 180), fanId: clean(input.fanId, 180), dialogId: clean(input.dialogId, 180),
             sourceDeviceId: deviceId, failureCode: null, failureCategory: null, lastError: null, lastCheckedAt: now,
-            result: { ...object(delivery.result), precommitPayloadReboundAt: now.toISOString() },
+            result: kind === "CUSTOM_MANUAL_SEND"
+              ? { programmaticWriteKind: "CUSTOM_MANUAL_SEND", precommitPayloadReboundAt: now.toISOString() }
+              : { ...object(delivery.result), precommitPayloadReboundAt: now.toISOString() },
           },
         });
         if (!rebound.count) throw new ProgrammaticOfWriteAuthorityError("PROGRAMMATIC_WRITE_RESERVE_RACE", "Programmatic write changed while rebinding proven-precommit payload", 409);
@@ -1349,8 +1394,7 @@ async function prepareProgrammaticWrite(input) {
       requestKey: delivery.idempotencyKey, payloadFingerprint: delivery.payloadFingerprint,
       writeCommitRevision: Number(delivery.writeCommitRevision || 0) + 1,
     } : null;
-    const priorCustomHashes = (Array.isArray(currentResult.customManualSettlementTokenHashes) ? currentResult.customManualSettlementTokenHashes : [])
-      .map((value) => clean(value, 200)).filter(Boolean);
+    if (wantsCustomSettlement) await customAttempts.ensureAttempt(tx, delivery);
     const changed = await tx.automationDelivery.updateMany({
       where: { id: delivery.id, status: "RUNNING", claimedByDeviceId: input.deviceId, leaseRevision: delivery.leaseRevision, leaseTokenHash: hashToken(input.leaseToken), claimUntil: { gt: now } },
       data: {
@@ -1361,7 +1405,7 @@ async function prepareProgrammaticWrite(input) {
         result: {
           ...currentResult,
           writeCommitGrantedAt: now.toISOString(), writeCommitLeaseRevision: delivery.leaseRevision,
-          ...(customSettlement ? { customManualSettlementTokenHashes: [...priorCustomHashes, customSettlement.hash] } : {}),
+          ...(customSettlement ? { customManualSettlementTokenHashes: [customSettlement.hash] } : {}),
           ...(massSettlement ? { massSettlementTokenHash: massSettlement.hash, massSettlementDeviceId: input.deviceId } : {}),
           ...(receiptBinding ? { exactReceiptBinding: receiptBinding } : {}),
         },
@@ -1369,6 +1413,10 @@ async function prepareProgrammaticWrite(input) {
     });
     if (!changed.count) throw new ProgrammaticOfWriteAuthorityError("PROGRAMMATIC_WRITE_COMMIT_PERMIT_STALE", "Programmatic write changed before commit permit", 409);
     delivery = await tx.automationDelivery.findUnique({ where: { id: delivery.id } });
+    if (customSettlement) {
+      const attempt = await customAttempts.ensureAttempt(tx, delivery, { tokenHashes: [customSettlement.hash], legacy: false });
+      if (!attempt) throw new ProgrammaticOfWriteAuthorityError("CUSTOM_MANUAL_ATTEMPT_HISTORY_REQUIRED", "Custom physical grant requires an immutable attempt record", 409);
+    }
     return { ok: true, duplicate: false, writeCommitRevision: delivery.writeCommitRevision, writeCommitAt: delivery.writeCommitAt, delivery: publicDelivery(delivery), ...(customSettlement ? { settlementToken: customSettlement.token } : massSettlement ? { settlementToken: massSettlement.token } : {}), ...(receiptBinding ? { protocol: EXACT_OF_RECEIPT_PROTOCOL, receiptBinding } : {}) };
   }, { timeout: 30_000 });
 }
@@ -1904,6 +1952,7 @@ module.exports = {
   reconcileMassRemoteQueueSnapshot,
   authorizeNativeMassWrite,
   attachCustomManualSettlementCapability,
+  recoverCustomManualPermission,
   completeNativeMassWrite,
   completeNativeMassWriteWithSettlementToken,
   completeMassWriteWithSettlementToken,

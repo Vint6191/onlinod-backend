@@ -346,6 +346,8 @@ model Agency {
   customOrders                          CustomOrder[]
   customContentSubmissions              CustomContentSubmission[]
   customDeliveryReceipts                CustomDeliveryReceipt[]
+  customManualWriteAttempts             CustomManualWriteAttempt[]
+  customManualPermissionRequests        CustomManualPermissionRequest[]
   phase2DomainWorkItems                 DomainWorkItem[]
   phase2WorkCoverages                   Phase2WorkCoverage[]
   phase2DependencyStates                Phase2DependencyState[]
@@ -7086,4 +7088,43 @@ model AutomationDailyQuotaGrant {
 
   @@unique([agencyId, creatorId, deliveryId, writeCommitRevision, quotaKind, quotaKey], map: "AutomationDailyQuotaGrant_attempt_key")
   // Partial window/gate/proof indexes and CHECK constraints live in SQL.
+}
+
+
+model CustomManualPermissionRequest {
+  agencyId String
+  deviceId String
+  permissionRequestId String
+  creatorId String
+  actorUserId String
+  requestDigest String
+  writeId String
+  writeCommitRevision Int
+  grantedAt DateTime @default(now())
+  agency Agency @relation(fields: [agencyId], references: [id], onDelete: Cascade)
+  @@id([agencyId, deviceId, permissionRequestId])
+  @@unique([writeId, writeCommitRevision], map: "CustomManualPermissionRequest_attempt_key")
+}
+
+model CustomManualWriteAttempt {
+  writeId String
+  writeCommitRevision Int
+  agencyId String
+  creatorId String
+  deviceId String
+  actorUserId String
+  actorMemberId String
+  permissionRequestId String
+  requestDigest String
+  binding Json
+  tokenHashes Json
+  receipt Json?
+  acknowledgement Json?
+  settledAt DateTime?
+  clientAcknowledgedAt DateTime?
+  createdAt DateTime @default(now())
+  agency Agency @relation(fields: [agencyId], references: [id], onDelete: Cascade)
+  @@id([writeId, writeCommitRevision])
+  @@unique([agencyId, deviceId, permissionRequestId], map: "CustomManualWriteAttempt_permission_key")
+  @@index([agencyId, creatorId, writeId, writeCommitRevision], map: "CustomManualWriteAttempt_scope_idx")
 }
