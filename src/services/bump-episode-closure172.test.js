@@ -14,8 +14,12 @@ function fixture() {
   const sentAt = new Date('2026-10-23T12:00:00Z');
   const state = { id:'state', agencyId:'a',creatorId:'c',fanId:'f',pendingMessageId:'100',pendingDeliveryId:'send',lastSentAt:sentAt,lastBumpSentAt:sentAt,counters:{} };
   let stats = 0, changes = 0;
+  const facts = new Set();
   const send = { id:'send',agencyId:'a',creatorId:'c',fanId:'f',sentAt,payload:{timing:{}},result:{} };
-  const db = { automationBumpFanState:{findUnique:async()=>({...state}),updateMany:async({where,data})=>{
+  const db = {
+    automationControlState: { findFirst: async () => ({ settings: {} }) },
+    $queryRawUnsafe: async (_sql, deliveryId, kind) => { const key = `${deliveryId}:${kind}`; if (facts.has(key)) return []; facts.add(key); return [{ deliveryId }]; },
+    automationBumpFanState:{findUnique:async()=>({...state}),upsert:async({update})=>{Object.assign(state,update);return {...state};},updateMany:async({where,data})=>{
     if(state.pendingMessageId!==where.pendingMessageId)return {count:0};Object.assign(state,data);changes++;return {count:1};
   }},automationDelivery:{findFirst:async()=>null,findUnique:async()=>send,update:async()=>{}},bumpDeliveryStat:{upsert:async()=>{stats++;}}};
   return {db,state,send,sentAt,stats:()=>stats,changes:()=>changes};

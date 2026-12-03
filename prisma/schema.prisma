@@ -4509,6 +4509,7 @@ model ContentUsageEvent {
 }
 
 model AutomationDelivery {
+  bumpFinalizationFacts AutomationBumpFinalizationFact[]
   id                        String    @id @default(cuid())
   agencyId                  String
   creatorId                 String
@@ -7127,4 +7128,78 @@ model CustomManualWriteAttempt {
   @@id([writeId, writeCommitRevision])
   @@unique([agencyId, deviceId, permissionRequestId], map: "CustomManualWriteAttempt_permission_key")
   @@index([agencyId, creatorId, writeId, writeCommitRevision], map: "CustomManualWriteAttempt_scope_idx")
+}
+
+// Pair heads fence physical Vault membership attempts, independently per media/folder.
+model VaultFolderPair {
+  agencyId String
+  creatorId String
+  mediaId String
+  folderId String
+  revision Int @default(0)
+  present Boolean?
+  activeIntentId String?
+  updatedAt DateTime @default(now()) @db.Timestamp(3)
+  @@id([agencyId, creatorId, mediaId, folderId])
+}
+model VaultFolderIntent {
+  agencyId String
+  creatorId String
+  intentId String
+  folderId String
+  action String
+  deviceId String
+  userId String
+  submissionId String?
+  gatePermitId String @unique
+  requestDigest String
+  expected Json
+  createdAt DateTime @default(now()) @db.Timestamp(3)
+  pairs VaultFolderIntentPair[]
+  @@id([agencyId, creatorId, intentId])
+}
+model VaultFolderIntentPair {
+  agencyId String
+  creatorId String
+  intentId String
+  mediaId String
+  revision Int
+  state String
+  grantExpiresAt DateTime? @db.Timestamp(3)
+  receipt Json?
+  acknowledgement Json?
+  resolution Json?
+  resolutionFence String?
+  resolutionFenceAt DateTime? @db.Timestamp(3)
+  updatedAt DateTime @default(now()) @db.Timestamp(3)
+  intent VaultFolderIntent @relation(fields: [agencyId,creatorId,intentId], references: [agencyId,creatorId,intentId], onDelete: Restrict)
+  @@id([agencyId,creatorId,intentId,mediaId])
+}
+
+model AutomationBumpFinalizationFact {
+  deliveryId String
+  kind String
+  agencyId String
+  creatorId String
+  fanId String
+  occurredAt DateTime @db.Timestamp(3)
+  createdAt DateTime @default(now()) @db.Timestamp(3)
+  delivery AutomationDelivery @relation(fields: [deliveryId], references: [id], onDelete: Cascade, onUpdate: Cascade)
+  @@id([deliveryId, kind])
+  @@index([creatorId,fanId])
+}
+
+model VaultFolderObservation {
+  agencyId String
+  creatorId String
+  mediaId String
+  folderId String
+  revision Int
+  observedPresent Boolean
+  observedJobId String
+  observedAt DateTime @default(now()) @db.Timestamp(3)
+  resolutionFence String?
+  resolutionFenceAt DateTime? @db.Timestamp(3)
+  resolution Json?
+  @@id([agencyId,creatorId,mediaId,folderId,revision])
 }

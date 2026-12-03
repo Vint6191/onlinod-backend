@@ -267,6 +267,20 @@ test("folder membership mutation rejects removing live CUSTOM media from its pin
   const assets = [{ id: "asset-custom", mediaId: "9001", source: "CUSTOM", customSubmissionId: "sub-live", folderIds: ["vault-pinned", "other"] }];
   const submission = { id: "sub-live", executionVaultFolderId: "vault-pinned" };
   const tx = {
+    // Pair authority is a SQL fence even for the unrelated-folder success
+    // control. This fixture has no managed heads; real SQL behavior is covered
+    // by a244-vault-legacy-fence / a244-vault-pair-sql integration tests.
+    $executeRawUnsafe: async (sql, key) => {
+      if (sql === "SET CONSTRAINTS ALL IMMEDIATE") { assert.equal(key, undefined); return 0; }
+      assert.equal(sql, "SELECT pg_advisory_xact_lock(hashtext($1))");
+      assert.equal(key, JSON.stringify(["vault-folder", "agency-1", "creator-1", "9001", "other"]));
+      return 1;
+    },
+    $queryRawUnsafe: async (sql, ...args) => {
+      assert.match(sql, /FROM "VaultFolderPair"/);
+      assert.deepEqual(args, ["agency-1", "creator-1", "other", ["9001"]]);
+      return [];
+    },
     creatorMediaAsset: {
       findMany: async () => assets.map((row) => ({ ...row })),
       update: async ({ where, data }) => { const row = assets.find((item) => item.id === where.id); Object.assign(row, data); return row; },

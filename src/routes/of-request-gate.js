@@ -22,6 +22,7 @@ const scopeSchema = z.object({
 });
 const acquireSchema = scopeSchema.extend({
   protocol: z.literal(PROVIDER_GATE_COOLDOWN_PROTOCOL).optional(),
+  vaultMembershipProtocol: z.string().max(120).optional(),
   priority: z.enum(["critical_write", "interactive", "realtime", "normal", "background"]),
   operation: z.string().min(1).max(160),
   source: z.string().max(240).optional().nullable(),

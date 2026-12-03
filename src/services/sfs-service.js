@@ -8,7 +8,7 @@ const { assertAutomationDeliveryAdoption } = require("./automation-delivery-adop
 const { nextAutomationWriteSlot } = require("./automation-pacing-service");
 const { ensurePlannedJob, createPlannedJobIfAbsent } = require("./job-planning-repository");
 const { runDbTransaction, withDbAdvisoryXactLock } = require("./db-transaction-service");
-const { lockSfsScope, sfsCandidateWhere } = require("./sfs-mutation-authority-service");
+const { lockSfsScope, sfsCandidateWhere, readSfsProjectionAuthority } = require("./sfs-mutation-authority-service");
 const { readDailyQuota, readDailyQuotaBatch } = require("./automation-daily-quota-service");
 const { projectFanObservationBatch, scheduleFanDataPointRefresh, scheduleDurableFanDataRefreshDebt } = require("./fan-data-authority-service");
 const { consumeFanObservationToken } = require("./fan-observation-token-service");
@@ -274,7 +274,7 @@ async function recordSfsJobFailure({ job, error, terminal = true, db = prisma })
       const updated = await db.sfsTargetCandidate.updateMany({
         where: {
           id: candidateId, agencyId: job.agencyId, creatorId: job.creatorId,
-          generation: candidateGeneration, scanJobId: job.id, completedAt: null, state: { not: "COMPLETED" },
+          generation: candidateGeneration, scanJobId: job.id, phase: "SCAN", completedAt: null, state: { not: "COMPLETED" },
         },
         data: { state: terminal ? "RECOVERY_REQUIRED" : "SCAN_RETRY", phase: "SCAN", latestError: clean(error, 1000) },
       });
@@ -380,7 +380,7 @@ async function planSfsTargets({ agencyId, creatorId, userId = null, candidateId 
         delivery = await tx.automationDelivery.create({ data: {
           agencyId, creatorId, originKind: "AUTOMATION", moduleKey: SFS_MODULE_KEY, actionType: SFS_FOLLOW_TARGET_ACTION_TYPE,
           targetId: candidate.targetUserId, fanId: candidate.targetUserId, idempotencyKey, generation, priority,
-          payload: { candidateId: candidate.id, username: candidate.username, source, requestedByUserId: userId, originalFollowing: eligibility.current?.relationship?.creatorFollowsFan === true },
+          payload: { candidateId: candidate.id, sfsActionOrdinal: 0, username: candidate.username, source, requestedByUserId: userId, originalFollowing: eligibility.current?.relationship?.creatorFollowsFan === true },
           status: "QUEUED", scheduledAt: new Date(), notBefore, maxAttempts: settings.maxAttempts, createdByUserId: userId,
         } });
       } catch (error) {
@@ -441,7 +441,7 @@ async function createSafetyUnfollow({ delivery, candidate, settings, now, db, ef
       actionType: SFS_UNFOLLOW_TARGET_ACTION_TYPE, targetId: candidate.targetUserId, fanId: candidate.targetUserId,
       idempotencyKey, generation: delivery.generation, priority: 120,
       payload: {
-        candidateId: candidate.id, safetyCleanup: true, originalFollowing: false,
+        candidateId: candidate.id, sfsActionOrdinal: 2147483647, safetyCleanup: true, originalFollowing: false,
         effectOwnership: "OWNED", followDeliveryId: delivery.id, followGeneration: delivery.generation,
       },
       status: "QUEUED", scheduledAt: now, notBefore, maxAttempts: 20,
@@ -470,7 +470,7 @@ async function applySfsTargetScanCompletion({ job, result, db = prisma }) {
     const candidate = await tx.sfsTargetCandidate.findFirst({
       where: {
         id: candidateId, agencyId: job.agencyId, creatorId: job.creatorId,
-        generation: candidateGeneration, scanJobId: job.id, completedAt: null, state: { not: "COMPLETED" },
+        generation: candidateGeneration, scanJobId: job.id, phase: "SCAN", completedAt: null, state: { not: "COMPLETED" },
       },
     });
     if (!candidate) {
@@ -503,6 +503,7 @@ async function applySfsTargetScanCompletion({ job, result, db = prisma }) {
     }
 
     let cursor = now;
+    let actionOrdinal = 0;
     for (const rawPost of posts.slice(0, settings.maxPinnedPosts)) {
       const post = object(rawPost);
       const postId = clean(post.postId, 160);
@@ -522,7 +523,7 @@ async function applySfsTargetScanCompletion({ job, result, db = prisma }) {
               agencyId: job.agencyId, creatorId: job.creatorId, originKind: "AUTOMATION", moduleKey: SFS_MODULE_KEY,
               actionType: SFS_COMMENT_POST_ACTION_TYPE, targetId: postId, fanId: candidate.targetUserId,
               idempotencyKey, generation: candidateGeneration, priority: 75,
-              payload: { candidateId: candidate.id, targetUserId: candidate.targetUserId, postId, templateId: template.id, text: template.text },
+              payload: { candidateId: candidate.id, sfsActionOrdinal: ++actionOrdinal, targetUserId: candidate.targetUserId, postId, templateId: template.id, text: template.text },
               status: "QUEUED", scheduledAt: now, notBefore: cursor, maxAttempts: settings.maxAttempts,
             } });
             commentCount += 1;
@@ -547,7 +548,7 @@ async function applySfsTargetScanCompletion({ job, result, db = prisma }) {
               agencyId: job.agencyId, creatorId: job.creatorId, originKind: "AUTOMATION", moduleKey: SFS_MODULE_KEY,
               actionType: SFS_LIKE_COMMENT_ACTION_TYPE, targetId: commentId, fanId: candidate.targetUserId,
               idempotencyKey, generation: candidateGeneration, priority: 65,
-              payload: { candidateId: candidate.id, targetUserId: candidate.targetUserId, postId, commentId, authorId: clean(comment.authorId, 160) },
+              payload: { candidateId: candidate.id, sfsActionOrdinal: ++actionOrdinal, targetUserId: candidate.targetUserId, postId, commentId, authorId: clean(comment.authorId, 160) },
               status: "QUEUED", scheduledAt: now, notBefore: cursor, maxAttempts: settings.maxAttempts,
             } });
             likeCount += 1;
@@ -569,7 +570,7 @@ async function applySfsTargetScanCompletion({ job, result, db = prisma }) {
       data: {
         notBefore: unfollowAt, status: "QUEUED", failureCode: null, lastError: null,
         payload: {
-          candidateId: candidate.id, safetyCleanup: true, originalFollowing: false, plannedAfterScan: true,
+          candidateId: candidate.id, sfsActionOrdinal: 2147483647, safetyCleanup: true, originalFollowing: false, plannedAfterScan: true,
           ...(object(candidate.metadata).followEffectOwnership === "OWNED" ? {
             effectOwnership: "OWNED",
             followDeliveryId: clean(object(candidate.metadata).followEffectDeliveryId, 160),
@@ -643,17 +644,18 @@ async function validateSfsDelivery({ delivery, control, now = new Date(), db = p
 async function finalizeSfsSuccess({ delivery, outcomeCode, result = {}, db = prisma, now = new Date() }) {
   if (!delivery || delivery.moduleKey !== SFS_MODULE_KEY) return null;
   const candidateId = clean(object(delivery.payload).candidateId, 160);
-  const candidate = candidateId ? await db.sfsTargetCandidate.findUnique({ where: sfsCandidateWhere(delivery, { includeCompleted: isSfsCleanupDelivery(delivery) }) }) : null;
-  if (!candidate) return null;
+  const authority = candidateId ? await readSfsProjectionAuthority(db, delivery, { includeCompleted: isSfsCleanupDelivery(delivery) }) : null;
+  if (!authority) return null;
+  const { candidate } = authority;
   if (delivery.actionType === SFS_FOLLOW_TARGET_ACTION_TYPE) {
     const effectOwnership = classifySfsFollowEffectOwnership({ outcomeCode, result, delivery });
     if (effectOwnership !== "OWNED") {
       const eligibilityReason = effectOwnership === "PREEXISTING" ? "already_following" : "follow_ownership_unproven";
-      return db.sfsTargetCandidate.update({ where: { id: candidate.id }, data: {
+      return db.sfsTargetCandidate.update({ where: authority.where, data: {
         state: "SKIPPED", phase: "DONE", creatorFollowing: true, eligibilityReason, usedForever: false, completedAt: null,
         latestDeliveryId: delivery.id, latestActionType: delivery.actionType, latestStatus: "SKIPPED", latestError: null,
         metadata: {
-          ...object(candidate.metadata), followOutcome: outcomeCode, followEffectOwnership: effectOwnership,
+          ...authority.metadata, followOutcome: outcomeCode, followEffectOwnership: effectOwnership,
           followEffectDeliveryId: delivery.id, followEffectGeneration: delivery.generation, cleanupAuthorized: false,
           relationshipPreservedAt: now.toISOString(),
         },
@@ -663,45 +665,45 @@ async function finalizeSfsSuccess({ delivery, outcomeCode, result = {}, db = pri
     const settings = normalizeSfsSettings(control.modules.sfs.settings);
     const scanJob = await scheduleTargetScan({ delivery, candidate, settings, now, db });
     const cleanup = await createSafetyUnfollow({ delivery, candidate, settings, now, db, effectOwnership });
-    return db.sfsTargetCandidate.update({ where: { id: candidate.id }, data: {
+    return db.sfsTargetCandidate.update({ where: authority.where, data: {
       state: "SCANNING", phase: "SCAN", creatorFollowing: true, scanJobId: scanJob.id,
       safetyUnfollowDeliveryId: cleanup.id, unfollowAt: cleanup.notBefore,
       latestDeliveryId: delivery.id, latestActionType: delivery.actionType, latestStatus: "COMPLETED", latestError: null,
       metadata: {
-        ...object(candidate.metadata), originalFollowing: false, followedAt: now.toISOString(), followOutcome: outcomeCode,
+        ...authority.metadata, originalFollowing: false, followedAt: now.toISOString(), followOutcome: outcomeCode,
         followEffectOwnership: "OWNED", followEffectDeliveryId: delivery.id, followEffectGeneration: delivery.generation,
         cleanupAuthorized: true, cleanupAuthorizedAt: now.toISOString(), cleanupDeliveryId: cleanup.id,
       },
     } });
   }
   if (delivery.actionType === SFS_COMMENT_POST_ACTION_TYPE || delivery.actionType === SFS_LIKE_COMMENT_ACTION_TYPE) {
-    return db.sfsTargetCandidate.update({ where: { id: candidate.id }, data: {
+    return db.sfsTargetCandidate.update({ where: authority.where, data: {
       latestDeliveryId: delivery.id, latestActionType: delivery.actionType, latestStatus: "COMPLETED", latestError: null,
-      metadata: { ...object(candidate.metadata), lastActionAt: now.toISOString(), lastActionOutcome: outcomeCode },
+      metadata: { ...authority.metadata, lastActionAt: now.toISOString(), lastActionOutcome: outcomeCode },
     } });
   }
   if (delivery.actionType === SFS_UNFOLLOW_TARGET_ACTION_TYPE) {
     const cleanupOwnership = await resolveSfsCleanupOwnership({ delivery, candidate, db });
     if (!cleanupOwnership.owned) {
-      return db.sfsTargetCandidate.update({ where: { id: candidate.id }, data: {
+      return db.sfsTargetCandidate.update({ where: authority.where, data: {
         state: "RECOVERY_REQUIRED", phase: "UNFOLLOW", creatorFollowing: false, usedForever: false, completedAt: null, unfollowAt: null,
         latestDeliveryId: delivery.id, latestActionType: delivery.actionType, latestStatus: "COMPLETED", latestError: "cleanup_effect_ownership_unproven_after_write",
         metadata: {
-          ...object(candidate.metadata), unfollowedAt: now.toISOString(), unfollowOutcome: outcomeCode, result: object(result),
+          ...authority.metadata, unfollowedAt: now.toISOString(), unfollowOutcome: outcomeCode, result: object(result),
           cleanupEffectOwnership: cleanupOwnership.kind, cleanupOwnershipIncidentAt: now.toISOString(),
         },
       } });
     }
     if(!require('./sfs-cleanup-contract').SETTLED_CODES.includes(String(outcomeCode||'').toLowerCase())) {
-      return db.sfsTargetCandidate.update({where:{id:candidate.id},data:{state:'RECOVERY_REQUIRED',phase:'UNFOLLOW',completedAt:null,
-        latestDeliveryId:delivery.id,latestStatus:'COMPLETED',latestError:'cleanup_settlement_outcome_unproven'}});
+      return db.sfsTargetCandidate.update({where:authority.where,data:{state:'RECOVERY_REQUIRED',phase:'UNFOLLOW',completedAt:null,
+        latestDeliveryId:delivery.id,latestStatus:'COMPLETED',latestError:'cleanup_settlement_outcome_unproven',metadata:authority.metadata}});
     }
 
-    return db.sfsTargetCandidate.update({ where: { id: candidate.id }, data: {
+    return db.sfsTargetCandidate.update({ where: authority.where, data: {
       state: "COMPLETED", phase: "DONE", creatorFollowing: false, usedForever: true, completedAt: now, unfollowAt: null,
       latestDeliveryId: delivery.id, latestActionType: delivery.actionType, latestStatus: "COMPLETED", latestError: null,
       metadata: {
-        ...object(candidate.metadata), unfollowedAt: now.toISOString(), unfollowOutcome: outcomeCode, result: object(result),
+        ...authority.metadata, unfollowedAt: now.toISOString(), unfollowOutcome: outcomeCode, result: object(result),
         cleanupEffectOwnership: cleanupOwnership.kind, cleanupFollowDeliveryId: cleanupOwnership.followDeliveryId,
       },
     } });
@@ -712,42 +714,45 @@ async function finalizeSfsSuccess({ delivery, outcomeCode, result = {}, db = pri
 async function finalizeSfsFailure({ delivery, failureCode, retryable, db = prisma }) {
   if (!delivery || delivery.moduleKey !== SFS_MODULE_KEY) return null;
   const candidateId = clean(object(delivery.payload).candidateId, 160); if (!candidateId) return null;
+  const authority = await readSfsProjectionAuthority(db, delivery);
+  if (!authority) return null;
   const cleanup = isSfsCleanupDelivery(delivery);
-  return db.sfsTargetCandidate.updateMany({ where: sfsCandidateWhere(delivery), data: {
+  return db.sfsTargetCandidate.updateMany({ where: authority.where, data: {
     state: cleanup && !retryable ? "RECOVERY_REQUIRED" : retryable ? "RETRY_SCHEDULED" : "FAILED",
     phase: cleanup ? "UNFOLLOW" : delivery.actionType === SFS_FOLLOW_TARGET_ACTION_TYPE ? "FOLLOW" : "ACTIONS",
-    latestDeliveryId: delivery.id, latestActionType: delivery.actionType, latestStatus: retryable ? "RETRY_SCHEDULED" : "FAILED", latestError: failureCode,
+    latestDeliveryId: delivery.id, latestActionType: delivery.actionType, latestStatus: retryable ? "RETRY_SCHEDULED" : "FAILED", latestError: failureCode, metadata: authority.metadata,
   } });
 }
 async function finalizeSfsTerminal({ delivery, status, failureCode, db = prisma, now = new Date() }) {
   if (!delivery || delivery.moduleKey !== SFS_MODULE_KEY) return null;
   const candidateId = clean(object(delivery.payload).candidateId, 160); if (!candidateId) return null;
+  const authority = await readSfsProjectionAuthority(db, delivery);
+  if (!authority) return null;
   if (delivery.actionType === SFS_FOLLOW_TARGET_ACTION_TYPE && status === "SKIPPED" && ["already_followed", "followed_recovered"].includes(failureCode)) {
     const effectOwnership = failureCode === "already_followed" ? "PREEXISTING" : "AMBIGUOUS_UNOWNED";
-    const candidate = typeof db.sfsTargetCandidate.findFirst === "function"
-      ? await db.sfsTargetCandidate.findFirst({ where: sfsCandidateWhere(delivery) })
-      : null;
-    return db.sfsTargetCandidate.updateMany({ where: sfsCandidateWhere(delivery), data: {
+    return db.sfsTargetCandidate.updateMany({ where: authority.where, data: {
       state: "SKIPPED", phase: "DONE", creatorFollowing: true, usedForever: false, completedAt: null,
       eligibilityReason: failureCode === "already_followed" ? "already_following" : "follow_ownership_unproven",
       latestDeliveryId: delivery.id, latestActionType: delivery.actionType, latestStatus: "SKIPPED", latestError: null,
       metadata: {
-        ...object(candidate?.metadata), followOutcome: failureCode, followEffectOwnership: effectOwnership, followEffectDeliveryId: delivery.id,
+        ...authority.metadata, followOutcome: failureCode, followEffectOwnership: effectOwnership, followEffectDeliveryId: delivery.id,
         followEffectGeneration: delivery.generation, cleanupAuthorized: false, relationshipPreservedAt: now.toISOString(),
       },
     } });
   }
-  return db.sfsTargetCandidate.updateMany({ where: sfsCandidateWhere(delivery), data: {
+  return db.sfsTargetCandidate.updateMany({ where: authority.where, data: {
     state: isSfsCleanupDelivery(delivery) ? "RECOVERY_REQUIRED" : status,
-    latestDeliveryId: delivery.id, latestActionType: delivery.actionType, latestStatus: status, latestError: failureCode,
+    latestDeliveryId: delivery.id, latestActionType: delivery.actionType, latestStatus: status, latestError: failureCode, metadata: authority.metadata,
   } });
 }
 async function prepareSfsRetry({ delivery, db = prisma }) {
   if (!delivery || delivery.moduleKey !== SFS_MODULE_KEY) return null;
   const candidateId = clean(object(delivery.payload).candidateId, 160); if (!candidateId) return null;
-  return db.sfsTargetCandidate.updateMany({ where: sfsCandidateWhere(delivery), data: {
+  const authority = await readSfsProjectionAuthority(db, delivery);
+  if (!authority) return null;
+  return db.sfsTargetCandidate.updateMany({ where: authority.where, data: {
     state: isSfsCleanupDelivery(delivery) ? "UNFOLLOW_DUE" : "QUEUED", latestDeliveryId: delivery.id,
-    latestActionType: delivery.actionType, latestStatus: "QUEUED", latestError: null,
+    latestActionType: delivery.actionType, latestStatus: "QUEUED", latestError: null, metadata: authority.metadata,
   } });
 }
 

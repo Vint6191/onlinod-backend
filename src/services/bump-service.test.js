@@ -61,7 +61,7 @@ test("Hidden Online timing keeps one-hour delete and shared cooldowns", () => {
   const timing = templateTiming({ rules: {} }, DEFAULT_BUMP_SETTINGS, "hidden_online");
   assert.equal(timing.deleteAfterNoReplyMs, 60 * 60_000);
   assert.equal(timing.afterReplyCooldownMs, 24 * 60 * 60_000);
-  assert.equal(timing.afterSendCooldownMs, 3 * 60 * 60_000);
+  assert.equal(timing.afterSendCooldownMs, 6 * 60 * 60_000);
   assert.equal(timing.sameTemplateCooldownMs, 24 * 60 * 60_000);
 });
 

@@ -221,12 +221,21 @@ test("159 SFS validates its queued FOLLOW without admitting another delivery or 
 
 test("INT4.3B already-followed SKIPPED heals workflow state without claiming usedForever", async () => {
   const updates = [];
-  const db = { sfsTargetCandidate: { async updateMany(input) { updates.push(input); return { count: 1 }; } } };
+  const db = { sfsTargetCandidate: {
+    async findUnique({ where }) {
+      assert.equal(where.id, "candidate-1");
+      assert.equal(where.agencyId, "agency-1");
+      assert.equal(where.creatorId, "creator-1");
+      assert.equal(where.generation, 3);
+      return candidate({ phase: "FOLLOW", latestDeliveryId: "delivery-1", metadata: {} });
+    },
+    async updateMany(input) { updates.push(input); return { count: 1 }; },
+  } };
   const loaded = loadSfs(db);
   try {
     await loaded.service.finalizeSfsTerminal({
       db,
-      delivery: { id: "delivery-1", agencyId: "agency-1", creatorId: "creator-1", moduleKey: "sfs", actionType: "SFS_FOLLOW_TARGET", payload: { candidateId: "candidate-1" } },
+      delivery: { id: "delivery-1", agencyId: "agency-1", creatorId: "creator-1", moduleKey: "sfs", actionType: "SFS_FOLLOW_TARGET", generation: 3, payload: { candidateId: "candidate-1" } },
       status: "SKIPPED",
       failureCode: "already_followed",
       now,

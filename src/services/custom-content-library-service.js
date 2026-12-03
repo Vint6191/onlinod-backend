@@ -426,7 +426,19 @@ async function syncFinalizedSubmissionAssignment({ agencyId, member, submissionI
   return { ok: true, synced: result.complete, changed: result.changed };
 }
 
+// The pair gate accepts only the existing canonical Custom placement authority:
+// proven relay media into this submission's pinned folder, never arbitrary media.
+async function authorizeCustomFolderPlacement({ db, agencyId, member, creatorId, submissionId, folderId, mediaIds, action }) {
+  if (action && action !== "add") throw fail("CUSTOM_FOLDER_ADD_ONLY", "Custom placement can only add media", 403);
+  const context = await loadContext(db, { agencyId, member, submissionId, requireFolder: true });
+  if (context.creator.id !== creatorId || context.folderId !== folderId || !mediaIds.length || mediaIds.some(id => !context.mediaIds.includes(id))) {
+    throw fail("CUSTOM_FOLDER_BINDING_MISMATCH", "Only proven submission media may enter its pinned folder", 403);
+  }
+  return context;
+}
+
 module.exports = {
+  authorizeCustomFolderPlacement,
   SOURCE_CUSTOM,
   confirmCustomContentSubmissionVaultSettlement,
   finalizeCustomContentSubmissionLibrary,

@@ -63,7 +63,14 @@ const salesListSchema = z.object({
   mediaType: z.enum(["photo", "video", "audio", "gif", "unknown"]).nullable().optional(),
 });
 
-router.param("creatorId", automationCreatorParamRequired());
+const currentCreatorRequired = automationCreatorParamRequired();
+router.param("creatorId", (req, res, next, value) => {
+  // An authenticated original actor may deliver an already-issued receipt
+  // after model permission changes. The receipt service checks its immutable
+  // original device/user/model binding; no new physical permission is granted.
+  if (/\/folders\/authority-v1\/settle$/.test(req.path)) return next();
+  return currentCreatorRequired(req, res, next, value);
+});
 
 function sendError(res, error, fallbackCode) {
   if (error instanceof z.ZodError) {
@@ -186,6 +193,53 @@ router.put("/:creatorId/usage-sources/current-authorized", putCurrentAuthorizedU
 // The legacy path remains mounted only with the same mandatory proof. Old
 // Desktop builds therefore fail closed after the backend rollout.
 router.put("/:creatorId/usage-sources", putCurrentAuthorizedUsageSources);
+
+const pairAuthority = require("../services/vault-folder-pair-authority-service");
+const pairId = z.string().min(1).max(240);
+const pairBase = z.object({ protocol: z.literal(pairAuthority.PROTOCOL), deviceId: pairId, submissionId: pairId.optional() });
+const pairIdentity = pairBase.extend({ intentId: pairId, folderId: pairId });
+const pairRevision = z.object({ mediaId: pairId, revision: z.number().int().min(0) }).strict();
+const pairSnapshot = pairBase.extend({ folderId: pairId, mediaIds: z.array(pairId).min(1).max(5000) }).strict();
+const pairPrepare = pairIdentity.extend({ action: z.enum(["add", "remove"]), expected: z.array(pairRevision).min(1).max(5000), gatePermitId: pairId }).strict();
+const pairSettle = pairIdentity.extend({ results: z.array(pairRevision.extend({ outcome: z.enum(["APPLIED", "UNKNOWN", "UNUSED"]), receipt: z.record(z.unknown()).optional() }).strict()).min(1).max(5000) }).strict();
+const pairResolutionIdentity = pairIdentity.extend({ mediaId: pairId, revision: z.number().int().min(0) });
+const pairResolve = pairResolutionIdentity.extend({ resolution: z.enum(["READBACK", "USER"]), present: z.boolean(), resolutionFence: pairId.optional() }).strict();
+function pairRoute(suffix, schema, operation) {
+  router.post(`/:creatorId/folders/authority-v1/${suffix}`, async (req, res) => {
+    try {
+      const input = schema.parse(req.body || {});
+      requireProductDevice(req, input.deviceId);
+      const agencyId = req.auth.agencyId, creatorId = req.params.creatorId;
+      const authorize = async tx => {
+        await assertExecutionAccessFence({ db: tx, agencyId, creatorId, userId: req.auth.userId,
+          memberId: req.auth.membership?.id || req.member?.id, accessEpoch: currentAccessEpoch(req), lock: true });
+        if (input.submissionId && input.resolution !== "USER" && suffix !== "blocked") {
+          let binding = input;
+          if (!["snapshot", "prepare"].includes(suffix)) {
+            const rows = await tx.$queryRawUnsafe('SELECT "submissionId", action, expected FROM "VaultFolderIntent" WHERE "agencyId"=$1 AND "creatorId"=$2 AND "intentId"=$3 AND "folderId"=$4', agencyId, creatorId, input.intentId, input.folderId);
+            if (!rows[0] || rows[0].submissionId !== input.submissionId) throw Object.assign(new Error("Custom intent binding changed"), {code:"CUSTOM_FOLDER_BINDING_MISMATCH",status:403});
+            binding = {...input, action:rows[0].action, mediaIds:rows[0].expected.map(x=>x.mediaId)};
+          }
+          await require("../services/custom-content-library-service").authorizeCustomFolderPlacement({db:tx,agencyId,creatorId,
+            member:req.auth.membership||req.member,submissionId:input.submissionId,folderId:input.folderId,
+            action:binding.action||"add",mediaIds:binding.mediaIds||binding.expected.map(x=>x.mediaId)});
+        } else await requireProductPermission(req, "content.manage_vault", {db:tx,code:"MEDIA_LIBRARY_MANAGE_FORBIDDEN"});
+      };
+      const assertWritable = async (tx, mediaIds) => {
+        if (input.action !== "remove") return;
+        const ownership = await require("../services/media-library-service").liveCustomOwnershipByMedia({ db:tx,agencyId,creatorId,mediaIds });
+        return mediaIds.filter(mediaId=>(ownership.get(mediaId)||[]).some(row=>!row.executionVaultFolderId||row.executionVaultFolderId===input.folderId));
+      };
+      return res.json(await operation({...input,agencyId,creatorId,userId:req.auth.userId,authorize,assertWritable}));
+    } catch(error) { return sendError(res,error,"VAULT_PAIR_AUTHORITY_FAILED"); }
+  });
+}
+pairRoute("snapshot", pairSnapshot, pairAuthority.snapshotFolderPairs);
+pairRoute("prepare", pairPrepare, pairAuthority.prepareFolderIntent);
+pairRoute("settle", pairSettle, pairAuthority.settleFolderIntent);
+pairRoute("resolution-fence", pairResolutionIdentity.strict(), pairAuthority.fenceFolderReadback);
+pairRoute("resolve", pairResolve, pairAuthority.resolveFolderIntent);
+pairRoute("blocked", pairBase.extend({cursor:z.string().max(2000).optional()}).strict(), pairAuthority.listBlockedFolderPairs);
 
 router.post("/:creatorId/folders/mutate", vaultManagementRequired, async (req, res) => {
   try {

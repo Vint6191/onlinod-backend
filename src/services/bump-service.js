@@ -26,6 +26,7 @@ const {
   BUMPS_MODULE_KEY,
   assertAutomationEnabled,
   getAutomationControlSnapshot,
+  normalizeBumpSettings,
   requireCreator,
 } = require("./automation-control-service");
 const {
@@ -312,6 +313,7 @@ async function planBumps({ agencyId, creatorId, userId = null, source = "manual"
       }
       const canonicalCandidate = currentDecision.candidate;
       const fanState = await tx.automationBumpFanState.findUnique({ where: { creatorId_fanId: { creatorId, fanId: candidate.fanId } } });
+      if (fanState) fanState.cooldownUntil = await persistPolicyDeadline(tx, fanState, settings);
       const skip = eligibility({ candidate: canonicalCandidate, fanState, settings, source: normalizedSource, now: new Date() });
       if (skip) { skipped.push({ fanId: candidate.fanId, code: skip }); continue; }
       const active = await tx.automationDelivery.findFirst({
@@ -323,12 +325,13 @@ async function planBumps({ agencyId, creatorId, userId = null, source = "manual"
       let choices = templates;
       if (fanState?.lastTemplateId && templates.length > 1) choices = templates.filter((t) => t.id !== fanState.lastTemplateId);
       let template = choices[planned.length % choices.length] || templates[0];
-      const timing = templateTiming(template, settings, normalizedSource);
-      if (fanState?.lastTemplateId === template.id && fanState?.lastTemplateSentAt
-        && fanState.lastTemplateSentAt.getTime() + timing.sameTemplateCooldownMs > Date.now()) {
+      let timing = templateTiming(template, settings, normalizedSource);
+      const templateDeadline = await persistTemplateDeadline(tx, fanState, template.id, timing);
+      if (templateDeadline && templateDeadline > new Date()) {
         const alternate = templates.find((t) => t.id !== template.id);
         if (!alternate) { skipped.push({ fanId: candidate.fanId, code: "template_cooldown" }); continue; }
         template = alternate;
+        timing = templateTiming(template, settings, normalizedSource);
       }
       const generation = Math.max(0, Number(fanState?.sendGeneration || 0)) + 1;
       const plannedAt = new Date();
@@ -550,6 +553,81 @@ function bumpMessageOwnership(delivery, result = delivery?.result) {
   return null;
 }
 
+// These are event-time high-water marks, never receipt/arrival-time timers.
+function eventDate(value) { return value === null || value === undefined || value === "" ? null : date(value); }
+function maxDate(...values) {
+  const dates = values.map(eventDate).filter(Boolean);
+  return dates.length ? new Date(Math.max(...dates.map(value => value.getTime()))) : null;
+}
+function replyFollowsSend(replyAt, replyId, sentAt, messageId) {
+  if (!replyAt || !sentAt || !replyId || !messageId || replyId === messageId) return false;
+  if (+replyAt !== +sentAt) return +replyAt > +sentAt;
+  return /^\d+$/.test(replyId) && /^\d+$/.test(messageId) && BigInt(replyId) > BigInt(messageId);
+}
+async function currentBumpSettings(db, delivery) {
+  // Exact historical receipts still settle after creator retirement/module pause.
+  const row = await db.automationControlState.findFirst({ where: { agencyId: delivery.agencyId,
+    scopeKey: `creator:${delivery.creatorId}:module:bumps` } });
+  return normalizeBumpSettings(row?.settings);
+}
+function policyTiming(state, settings, timing = {}) {
+  const previous = object(object(state?.metadata).bumpTiming);
+  return {
+    afterSendCooldownMs: Math.max(settings.afterSendCooldownMs, Number(previous.afterSendCooldownMs) || 0, Number(timing.afterSendCooldownMs) || 0),
+    afterReplyCooldownMs: Math.max(settings.afterReplyCooldownMs, Number(previous.afterReplyCooldownMs) || 0, Number(timing.afterReplyCooldownMs) || 0),
+  };
+}
+function policyDeadline(state, settings, timing = {}, { sentAt = null, repliedAt = null } = {}) {
+  const existing = policyTiming(state, settings), incoming = policyTiming(null, settings, timing);
+  const sent = eventDate(state?.lastBumpSentAt), reply = eventDate(state?.lastAnyRepliedAt);
+  // A previous template's long duration is tied to its original event. Do not
+  // apply it again to a newer send after that old absolute deadline has elapsed.
+  return maxDate(state?.cooldownUntil, sent && new Date(+sent + existing.afterSendCooldownMs),
+    reply && new Date(+reply + existing.afterReplyCooldownMs),
+    sentAt && new Date(+sentAt + incoming.afterSendCooldownMs),
+    repliedAt && new Date(+repliedAt + incoming.afterReplyCooldownMs));
+}
+async function persistPolicyDeadline(db, state, settings, timing = {}) {
+  if (!state) return null;
+  const deadline = policyDeadline(state, settings, timing);
+  if (deadline && (!state.cooldownUntil || +deadline > +state.cooldownUntil)) {
+    // Root callers also exist (claim discovery/UI validation); SQL max/CAS must
+    // not replace a newer deadline written while this snapshot was being read.
+    await db.automationBumpFanState.updateMany({ where: { id: state.id,
+      OR: [{ cooldownUntil: null }, { cooldownUntil: { lt: deadline } }] }, data: { cooldownUntil: deadline } });
+  }
+  return deadline;
+}
+async function persistTemplateDeadline(db, state, templateId, timing) {
+  if (!state || !templateId || state.lastTemplateId !== templateId) return null;
+  const sentAt = eventDate(state.lastTemplateSentAt);
+  const duration = int(timing.sameTemplateCooldownMs, 0, 0, 90 * 24 * 60 * 60_000);
+  const deadline = maxDate(state.templateCooldownUntil, sentAt && new Date(+sentAt + duration));
+  if (deadline && (!state.templateCooldownUntil || +deadline > +state.templateCooldownUntil)) {
+    await db.automationBumpFanState.updateMany({ where: { id: state.id, lastTemplateId: templateId,
+      OR: [{ templateCooldownUntil: null }, { templateCooldownUntil: { lt: deadline } }] },
+      data: { templateCooldownUntil: deadline } });
+  }
+  return deadline;
+}
+function ownsSendEpisode(state, delivery) {
+  const generation = Number(delivery.generation);
+  return Number.isSafeInteger(generation) && generation > 0
+    && Number(state?.sendGeneration || 0) <= generation
+    && (!state?.pendingDeliveryId || state.pendingDeliveryId === delivery.id);
+}
+async function recordBumpFact(db, delivery, kind, at) {
+  const inserted = await db.$queryRawUnsafe(`INSERT INTO "AutomationBumpFinalizationFact"
+    ("deliveryId","kind","agencyId","creatorId","fanId","occurredAt")
+    VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT ("deliveryId","kind") DO NOTHING RETURNING "deliveryId"`,
+    delivery.id, kind, delivery.agencyId, delivery.creatorId, delivery.fanId, at);
+  return inserted.length > 0;
+}
+async function inBumpMutation(db, delivery, work) {
+  return runWithAutomationWriteCommitFence({ db, agencyId: delivery.agencyId, creatorId: delivery.creatorId,
+    options: { timeout: 30_000 }, work });
+}
+
 async function validateBumpDelivery({ delivery, control = null, now = new Date(), db = prisma }) {
   if (!delivery || delivery.moduleKey !== BUMPS_MODULE_KEY) return { ok: true };
   const payload = object(delivery.payload);
@@ -577,8 +655,20 @@ async function validateBumpDelivery({ delivery, control = null, now = new Date()
     if (state?.blocked) return { ok: false, terminal: true, status: "CANCELED", code: "blocked" };
     if (state?.ignored) return { ok: false, terminal: true, status: "CANCELED", code: "ignored" };
     if (state?.pendingMessageId && state.pendingDeliveryId !== delivery.id) return { ok: false, terminal: true, status: "SKIPPED", code: "pending_reply" };
-    if (state?.cooldownUntil && state.cooldownUntil > now) return { ok: false, terminal: false, code: "fan_cooldown", retryAt: state.cooldownUntil };
+    if (state && Number(state.sendGeneration || 0) > Number(delivery.generation || 0)) {
+      return { ok: false, terminal: true, status: "SKIPPED", code: "bump_episode_superseded" };
+    }
+    if (state?.pendingDeliveryId && state.pendingDeliveryId !== delivery.id) {
+      return { ok: false, terminal: true, status: "SKIPPED", code: "bump_episode_superseded" };
+    }
+    const cooldownUntil = await persistPolicyDeadline(db, state, snapshot.modules.bumps.settings, object(payload.timing));
     const source = sourceKey(payload.source);
+    const currentTiming = templateTiming(template, snapshot.modules.bumps.settings, source);
+    const templateDeadline = await persistTemplateDeadline(db, state, template.id, {
+      sameTemplateCooldownMs: Math.max(currentTiming.sameTemplateCooldownMs, Number(object(payload.timing).sameTemplateCooldownMs) || 0),
+    });
+    if (cooldownUntil && cooldownUntil > now) return { ok: false, terminal: false, code: "fan_cooldown", retryAt: cooldownUntil };
+    if (templateDeadline && templateDeadline > now) return { ok: false, terminal: false, code: "template_cooldown", retryAt: templateDeadline };
     const currentByFan = await readFanCurrentMap(db, {
       agencyId: delivery.agencyId,
       creatorId: delivery.creatorId,
@@ -637,119 +727,112 @@ async function validateBumpDelivery({ delivery, control = null, now = new Date()
 
 async function finalizeBumpSend({ delivery, result, db = prisma }) {
   if (!delivery || delivery.moduleKey !== BUMPS_MODULE_KEY || delivery.actionType !== SEND_ACTION) return null;
-  const payload = object(delivery.payload);
-  const template = object(payload.template);
-  const timing = object(payload.timing);
-  const messageId = clean(result.messageId || delivery.messageId, 160);
-  if (!messageId) throw Object.assign(new Error("Bump send result is missing messageId"), { code: "message_id_missing", status: 409 });
-  const ownership = bumpMessageOwnership(delivery, result);
-  if (!ownership || ownership.messageId !== messageId) {
-    throw Object.assign(new Error("Bump message ownership requires an exact provider send acknowledgement"), { code: "bump_message_ownership_unproven", status: 409 });
-  }
-  const sentAt = date(result.sentAt || delivery.sentAt) || new Date();
-  const deleteAfter = int(timing.deleteAfterNoReplyMs, 60 * 60_000, 60_000, 14 * 24 * 60 * 60_000);
-  const cancelAt = new Date(sentAt.getTime() + deleteAfter);
-  const afterSendCooldown = int(timing.afterSendCooldownMs, 6 * 60 * 60_000, 0, 90 * 24 * 60 * 60_000);
-  const sameTemplateCooldown = int(timing.sameTemplateCooldownMs, 24 * 60 * 60_000, 0, 90 * 24 * 60 * 60_000);
-
-  const cancelPayload = {
-    schemaVersion: 1,
-    sourceDeliveryId: delivery.id,
-    messageOwnership: ownership,
-    source: payload.source || delivery.trigger || "manual",
-    messageId,
-    dialogId: delivery.dialogId,
-    fanId: delivery.fanId,
-    sentAt: sentAt.toISOString(),
-    templateId: template.id || delivery.contentCollectionId || null,
-    afterReplyCooldownMs: int(timing.afterReplyCooldownMs, 24 * 60 * 60_000, 0, 90 * 24 * 60 * 60_000),
-  };
-  const cancelKey = `bump_cancel:${delivery.creatorId}:${messageId}`;
-  let cancel = assertAutomationDeliveryAdoption(await db.automationDelivery.findUnique({ where: { idempotencyKey: cancelKey } }), { agencyId: delivery.agencyId, creatorId: delivery.creatorId, moduleKey: BUMPS_MODULE_KEY, actionType: DELETE_ACTION });
-  if (!cancel) {
-    cancel = await db.automationDelivery.create({
-      data: {
+  return inBumpMutation(db, delivery, async tx => {
+    const payload = object(delivery.payload), template = object(payload.template), timing = object(payload.timing);
+    const messageId = clean(result.messageId || delivery.messageId, 160);
+    if (!messageId) throw Object.assign(new Error("Bump send result is missing messageId"), { code: "message_id_missing", status: 409 });
+    const ownership = bumpMessageOwnership(delivery, result);
+    if (!ownership || ownership.messageId !== messageId) throw Object.assign(new Error("Bump message ownership requires an exact provider send acknowledgement"), { code: "bump_message_ownership_unproven", status: 409 });
+    const sentAt = eventDate(result.sentAt || delivery.sentAt) || new Date();
+    const cancelAt = new Date(+sentAt + int(timing.deleteAfterNoReplyMs, 60 * 60_000, 60_000, 14 * 24 * 60 * 60_000));
+    const identity = { creatorId_fanId: { creatorId: delivery.creatorId, fanId: delivery.fanId } };
+    const existingState = await tx.automationBumpFanState.findUnique({ where: identity });
+    const settings = await currentBumpSettings(tx, delivery);
+    const effectiveTiming = policyTiming(null, settings, timing);
+    const ownsEpisode = ownsSendEpisode(existingState, delivery);
+    const alreadyReplied = ownsEpisode && replyFollowsSend(eventDate(existingState?.lastAnyRepliedAt),
+      clean(existingState?.lastReplyMessageId, 160), sentAt, messageId);
+    const cancelKey = `bump_cancel:${delivery.creatorId}:${messageId}`;
+    let cancel = assertAutomationDeliveryAdoption(await tx.automationDelivery.findUnique({ where: { idempotencyKey: cancelKey } }),
+      { agencyId: delivery.agencyId, creatorId: delivery.creatorId, moduleKey: BUMPS_MODULE_KEY, actionType: DELETE_ACTION });
+    if (!await recordBumpFact(tx, delivery, "sent", sentAt)) return { cancelDelivery: cancel, cancelAt, messageId, sentAt, duplicate: true };
+    const cancelPayload = { schemaVersion: 1, sourceDeliveryId: delivery.id, messageOwnership: ownership,
+      source: payload.source || delivery.trigger || "manual", messageId, dialogId: delivery.dialogId, fanId: delivery.fanId,
+      sentAt: sentAt.toISOString(), templateId: template.id || delivery.contentCollectionId || null,
+      afterReplyCooldownMs: effectiveTiming.afterReplyCooldownMs };
+    if (!cancel) {
+      cancel = await tx.automationDelivery.create({ data: {
         agencyId: delivery.agencyId, creatorId: delivery.creatorId, originKind: "AUTOMATION", moduleKey: BUMPS_MODULE_KEY,
         actionType: DELETE_ACTION, targetId: messageId, fanId: delivery.fanId, dialogId: delivery.dialogId,
-        idempotencyKey: cancelKey, generation: delivery.generation,
-        priority: 120, payload: cancelPayload, contentCollectionId: template.id || delivery.contentCollectionId,
-        trigger: payload.source || delivery.trigger, status: "QUEUED", scheduledAt: cancelAt, notBefore: cancelAt,
+        idempotencyKey: cancelKey, generation: delivery.generation, priority: 120, payload: cancelPayload,
+        contentCollectionId: template.id || delivery.contentCollectionId, trigger: payload.source || delivery.trigger,
+        status: alreadyReplied ? "SKIPPED" : "QUEUED", scheduledAt: cancelAt, notBefore: cancelAt,
+        ...(alreadyReplied ? { failureCode: "replied", finishedAt: existingState.lastAnyRepliedAt } : {}),
         maxAttempts: 5, messageId, createdByUserId: delivery.createdByUserId,
-      },
-    });
-  } else if (ACTIVE_ACTION_STATUSES.includes(cancel.status)) {
-    cancel = await db.automationDelivery.update({
-      where: { id: cancel.id },
-      data: { notBefore: cancelAt, scheduledAt: cancelAt, payload: cancelPayload, messageId },
-    });
-  }
-  const existingState = await db.automationBumpFanState.findUnique({ where: { creatorId_fanId: { creatorId: delivery.creatorId, fanId: delivery.fanId } } });
-  await db.automationBumpFanState.upsert({
-    where: { creatorId_fanId: { creatorId: delivery.creatorId, fanId: delivery.fanId } },
-    create: {
-      agencyId: delivery.agencyId, creatorId: delivery.creatorId, fanId: delivery.fanId, dialogId: delivery.dialogId,
-      lastTemplateId: template.id || delivery.contentCollectionId, lastStatus: "PENDING_REPLY",
-      lastSentAt: sentAt, lastAnySentAt: sentAt, lastBumpSentAt: sentAt, lastTemplateSentAt: sentAt,
-      lastMessageId: messageId, pendingMessageId: messageId, pendingDeliveryId: delivery.id, pendingCancelAt: cancelAt,
-      cooldownUntil: new Date(sentAt.getTime() + afterSendCooldown),
-      templateCooldownUntil: new Date(sentAt.getTime() + sameTemplateCooldown),
-      templateIds: [template.id || delivery.contentCollectionId].filter(Boolean),
-      counters: { sent: 1 }, metadata: { cancelDeliveryId: cancel.id, source: payload.source || null },
-    },
-    update: {
-      dialogId: delivery.dialogId, lastTemplateId: template.id || delivery.contentCollectionId, lastStatus: "PENDING_REPLY",
-      lastSentAt: sentAt, lastAnySentAt: sentAt, lastBumpSentAt: sentAt, lastTemplateSentAt: sentAt,
-      lastMessageId: messageId, pendingMessageId: messageId, pendingDeliveryId: delivery.id, pendingCancelAt: cancelAt,
-      cooldownUntil: new Date(sentAt.getTime() + afterSendCooldown),
-      templateCooldownUntil: new Date(sentAt.getTime() + sameTemplateCooldown),
+      } });
+    }
+    const counters = { ...object(existingState?.counters), sent: Number(object(existingState?.counters).sent || 0) + 1 };
+    if (alreadyReplied && await recordBumpFact(tx, delivery, "replied", existingState.lastAnyRepliedAt)
+      && object(delivery.result).replied !== true) {
+      counters.replied = Number(counters.replied || 0) + 1;
+      await bumpStat({ ...delivery, templateId: template.id || delivery.contentCollectionId || "", field: "replied", at: existingState.lastAnyRepliedAt, db: tx });
+    }
+    const facts = {
+      lastSentAt: maxDate(existingState?.lastSentAt, sentAt), lastAnySentAt: maxDate(existingState?.lastAnySentAt, sentAt),
+      lastBumpSentAt: maxDate(existingState?.lastBumpSentAt, sentAt), counters,
+      cooldownUntil: policyDeadline(existingState, settings, effectiveTiming, { sentAt }),
       templateIds: [...new Set([...(Array.isArray(existingState?.templateIds) ? existingState.templateIds : []), template.id || delivery.contentCollectionId].filter(Boolean))].slice(-20),
-      counters: { ...object(existingState?.counters), sent: Number(object(existingState?.counters).sent || 0) + 1 },
-      metadata: { ...object(existingState?.metadata), cancelDeliveryId: cancel.id, source: payload.source || null },
-    },
+    };
+    const projection = ownsEpisode ? {
+      dialogId: delivery.dialogId, sendGeneration: Math.max(Number(existingState?.sendGeneration || 0), Number(delivery.generation || 0)),
+      lastTemplateId: template.id || delivery.contentCollectionId, lastStatus: alreadyReplied ? "REPLIED" : "PENDING_REPLY",
+      lastTemplateSentAt: sentAt, lastMessageId: messageId,
+      pendingMessageId: alreadyReplied ? null : messageId, pendingDeliveryId: alreadyReplied ? null : delivery.id,
+      pendingCancelAt: alreadyReplied ? null : cancelAt,
+      ...(alreadyReplied ? { lastFinalizedAt: maxDate(existingState?.lastFinalizedAt, existingState.lastAnyRepliedAt) } : {}),
+      templateCooldownUntil: maxDate(existingState?.lastTemplateId === (template.id || delivery.contentCollectionId) ? existingState.templateCooldownUntil : null,
+        new Date(+sentAt + int(timing.sameTemplateCooldownMs, 24 * 60 * 60_000, 0, 90 * 24 * 60 * 60_000))),
+      metadata: { ...object(existingState?.metadata), cancelDeliveryId: cancel.id, source: payload.source || null, bumpTiming: effectiveTiming },
+    } : {};
+    await tx.automationBumpFanState.upsert({ where: identity,
+      create: { agencyId: delivery.agencyId, creatorId: delivery.creatorId, fanId: delivery.fanId, ...facts, ...projection },
+      update: { ...facts, ...projection } });
+    await bumpStat({ ...delivery, templateId: template.id || delivery.contentCollectionId || "", field: "sent", at: sentAt, db: tx });
+    return { cancelDelivery: cancel, cancelAt, messageId, sentAt, projected: ownsEpisode };
   });
-  await bumpStat({ agencyId: delivery.agencyId, creatorId: delivery.creatorId, templateId: template.id || delivery.contentCollectionId || "", field: "sent", at: sentAt, db });
-  return { cancelDelivery: cancel, cancelAt, messageId, sentAt };
 }
 
 async function finalizeBumpDelete({ delivery, result, outcomeCode, db = prisma }) {
   if (!delivery || delivery.moduleKey !== BUMPS_MODULE_KEY || delivery.actionType !== DELETE_ACTION) return null;
-  const payload = object(delivery.payload);
-  const messageId = clean(payload.messageId || delivery.targetId || delivery.messageId, 160);
-  const state = await db.automationBumpFanState.findUnique({ where: { creatorId_fanId: { creatorId: delivery.creatorId, fanId: delivery.fanId } } });
-  const replied = outcomeCode === "replied" || result.replied === true;
-  const exactAbsence = result.messageId === messageId && [404, 410].includes(Number(result.observedStatus));
-  const canceled = exactAbsence && ((outcomeCode === "message_deleted" && result.deletionProof === "DELETE_AND_EXACT_ABSENCE" && result.deleted === true)
-    || (outcomeCode === "message_not_found" && result.absenceProof === "EXACT_MESSAGE_LOOKUP" && result.targetAbsent === true));
-  if (["message_deleted", "message_not_found"].includes(outcomeCode) && !canceled) {
-    throw Object.assign(new Error("Bump deletion outcome lacks exact target proof"), { code: "bump_delete_outcome_unproven", status: 409 });
-  }
-  const at = date(result.repliedAt || result.deletedAt || result.checkedAt) || new Date();
-  let changed = 0;
-  if (replied) {
-    const cooldownMs = int(payload.afterReplyCooldownMs, 24 * 60 * 60_000, 0, 90 * 24 * 60 * 60_000);
-    const transition = await db.automationBumpFanState.updateMany({
-      where: { creatorId: delivery.creatorId, fanId: delivery.fanId, pendingMessageId: messageId },
-      data: {
-        lastStatus: "REPLIED", lastAnyRepliedAt: at, lastReplyMessageId: clean(result.replyMessageId, 160),
-        lastFinalizedAt: at, pendingMessageId: null, pendingDeliveryId: null, pendingCancelAt: null,
-        cooldownUntil: new Date(at.getTime() + cooldownMs),
-        counters: { ...object(state?.counters), replied: Number(object(state?.counters).replied || 0) + 1 },
-      },
-    });
-    changed = transition.count;
-    if (changed) await bumpStat({ agencyId: delivery.agencyId, creatorId: delivery.creatorId, templateId: clean(payload.templateId, 160) || "", field: "replied", at, db });
-  } else if (canceled) {
-    const transition = await db.automationBumpFanState.updateMany({
-      where: { creatorId: delivery.creatorId, fanId: delivery.fanId, pendingMessageId: messageId },
-      data: {
-        lastStatus: "CANCELED", lastFinalizedAt: at, pendingMessageId: null, pendingDeliveryId: null, pendingCancelAt: null,
-        counters: { ...object(state?.counters), canceled: Number(object(state?.counters).canceled || 0) + 1 },
-      },
-    });
-    changed = transition.count;
-    if (changed) await bumpStat({ agencyId: delivery.agencyId, creatorId: delivery.creatorId, templateId: clean(payload.templateId, 160) || "", field: "canceled", at, db });
-  }
-  return { replied: replied && changed > 0, canceled: canceled && changed > 0, changed };
+  return inBumpMutation(db, delivery, async tx => {
+    const payload = object(delivery.payload), messageId = clean(payload.messageId || delivery.targetId || delivery.messageId, 160);
+    const state = await tx.automationBumpFanState.findUnique({ where: { creatorId_fanId: { creatorId: delivery.creatorId, fanId: delivery.fanId } } });
+    const replied = outcomeCode === "replied" || result.replied === true;
+    const exactAbsence = result.messageId === messageId && [404, 410].includes(Number(result.observedStatus));
+    const canceled = exactAbsence && ((outcomeCode === "message_deleted" && result.deletionProof === "DELETE_AND_EXACT_ABSENCE" && result.deleted === true)
+      || (outcomeCode === "message_not_found" && result.absenceProof === "EXACT_MESSAGE_LOOKUP" && result.targetAbsent === true));
+    if (["message_deleted", "message_not_found"].includes(outcomeCode) && !canceled) throw Object.assign(new Error("Bump deletion outcome lacks exact target proof"), { code: "bump_delete_outcome_unproven", status: 409 });
+    const at = eventDate(result.repliedAt || result.deletedAt || result.checkedAt);
+    if ((!replied && !canceled) || !at) return { replied: false, canceled: false, changed: 0 };
+    const source = payload.sourceDeliveryId ? await tx.automationDelivery.findUnique({ where: { id: payload.sourceDeliveryId } }) : null;
+    if (!source || source.agencyId !== delivery.agencyId || source.creatorId !== delivery.creatorId || source.fanId !== delivery.fanId
+      || source.actionType !== SEND_ACTION || source.messageId !== messageId || !bumpMessageOwnership(source)) {
+      return { replied: false, canceled: false, changed: 0, code: "bump_message_ownership_unproven" };
+    }
+    if (replied && !replyFollowsSend(at, clean(result.replyMessageId, 160), eventDate(source.sentAt || object(source.result).sentAt || payload.sentAt), messageId)) {
+      return { replied: false, canceled: false, changed: 0, code: "reply_episode_time_unproven" };
+    }
+    const kind = replied ? "replied" : "canceled";
+    if (!await recordBumpFact(tx, source, kind, at) || (replied && object(source.result).replied === true)) {
+      return { replied: false, canceled: false, changed: 0, duplicate: true };
+    }
+    const ownsEpisode = state?.pendingMessageId === messageId && Number(state?.sendGeneration || 0) <= Number(source.generation || 0)
+      && (!state?.pendingDeliveryId || state.pendingDeliveryId === source.id);
+    const settings = await currentBumpSettings(tx, delivery);
+    const activity = replied && (!state?.lastAnyRepliedAt || +at > +state.lastAnyRepliedAt)
+      ? { lastAnyRepliedAt: at, lastReplyMessageId: clean(result.replyMessageId, 160) } : {};
+    const data = {
+      ...activity,
+      ...(replied ? { cooldownUntil: policyDeadline(state, settings, { afterReplyCooldownMs: payload.afterReplyCooldownMs }, { repliedAt: at }) } : {}),
+      counters: { ...object(state?.counters), [kind]: Number(object(state?.counters)[kind] || 0) + 1 },
+      ...(ownsEpisode ? { lastStatus: replied ? "REPLIED" : "CANCELED", lastFinalizedAt: maxDate(state?.lastFinalizedAt, at),
+        pendingMessageId: null, pendingDeliveryId: null, pendingCancelAt: null } : {}),
+    };
+    await tx.automationBumpFanState.upsert({ where: { creatorId_fanId: { creatorId: delivery.creatorId, fanId: delivery.fanId } },
+      create: { agencyId: delivery.agencyId, creatorId: delivery.creatorId, fanId: delivery.fanId, ...data }, update: data });
+    await bumpStat({ ...delivery, templateId: clean(payload.templateId, 160) || "", field: kind, at, db: tx });
+    return { replied, canceled, changed: ownsEpisode ? 1 : 0 };
+  });
 }
 
 async function markBumpReply({ agencyId, creatorId, fanId, messageId = null, repliedAt = null, source = "ws", db = prisma }) {
@@ -758,40 +841,40 @@ async function markBumpReply({ agencyId, creatorId, fanId, messageId = null, rep
     agencyId, creatorId,
     options: { timeout: 30_000 },
     work: async (tx) => {
-      const state = await tx.automationBumpFanState.findUnique({ where: { creatorId_fanId: { creatorId, fanId } } });
-      if (!state?.pendingMessageId) return { ok: true, matched: false, code: "no_pending_bump" };
+      let state = await tx.automationBumpFanState.findUnique({ where: { creatorId_fanId: { creatorId, fanId } } });
+      const at = eventDate(repliedAt), replyMessageId = clean(messageId, 160);
+      if (!at || !replyMessageId) return { ok: true, matched: false, code: "reply_episode_time_unproven" };
+      const settings = await currentBumpSettings(tx, { agencyId, creatorId });
+      const deadline = policyDeadline(state, settings, object(object(state?.metadata).bumpTiming), { repliedAt: at });
+      const newerActivity = !state?.lastAnyRepliedAt || +at > +state.lastAnyRepliedAt
+        || (+at === +state.lastAnyRepliedAt && /^\d+$/.test(replyMessageId)
+          && /^\d+$/.test(state.lastReplyMessageId || "") && BigInt(replyMessageId) > BigInt(state.lastReplyMessageId));
+      if (!state || newerActivity || (deadline && (!state.cooldownUntil || +deadline > +state.cooldownUntil))) {
+        const activity = { ...(newerActivity ? { lastAnyRepliedAt: at, lastReplyMessageId: replyMessageId } : {}), cooldownUntil: deadline };
+        state = await tx.automationBumpFanState.upsert({ where: { creatorId_fanId: { creatorId, fanId } },
+          create: { agencyId, creatorId, fanId, ...activity }, update: activity });
+      }
+      if (!state.pendingMessageId) return { ok: true, matched: false, activityRecorded: newerActivity, code: "no_pending_bump" };
       const pendingMessageId = state.pendingMessageId;
       const cancel = await tx.automationDelivery.findFirst({
         where: { agencyId, creatorId, moduleKey: BUMPS_MODULE_KEY, actionType: DELETE_ACTION, targetId: pendingMessageId, status: { in: ACTIVE_ACTION_STATUSES } },
         orderBy: { createdAt: "desc" },
       });
       const send = state.pendingDeliveryId ? await tx.automationDelivery.findUnique({ where: { id: state.pendingDeliveryId } }) : null;
-      const payload = object(cancel?.payload || send?.payload);
-      const timing = object(send?.payload?.timing);
-      const cooldownMs = int(payload.afterReplyCooldownMs ?? timing.afterReplyCooldownMs, 24 * 60 * 60_000, 0, 90 * 24 * 60 * 60_000);
-      const sentValue = state.lastBumpSentAt || send?.sentAt || object(send?.result).sentAt || payload.sentAt || state.lastSentAt;
-      // date(null) is the Unix epoch elsewhere in this service; absence is not
-      // episode evidence and must be rejected before that compatibility helper.
-      const at = repliedAt === null || repliedAt === undefined || repliedAt === '' ? null : date(repliedAt);
-      const sentAt = sentValue === null || sentValue === undefined || sentValue === '' ? null : date(sentValue);
-      if (!at || !sentAt) return { ok: true, matched: false, code: "reply_episode_time_unproven" };
-      if (at.getTime() < sentAt.getTime()) return { ok: true, matched: false, code: "reply_predates_bump" };
-      const replyMessageId = clean(messageId, 160);
-      if (!replyMessageId || replyMessageId === pendingMessageId) return { ok: true, matched: false, code: "reply_message_unproven" };
-      if (at.getTime() === sentAt.getTime() && (!/^\d+$/.test(replyMessageId) || !/^\d+$/.test(pendingMessageId))) {
-        return { ok: true, matched: false, code: "reply_episode_order_unproven" };
-      }
-      if (at.getTime() === sentAt.getTime() && BigInt(replyMessageId) <= BigInt(pendingMessageId)) {
-        return { ok: true, matched: false, code: "reply_predates_bump" };
-      }
-      if (send && (send.id !== state.pendingDeliveryId || send.agencyId !== agencyId || send.creatorId !== creatorId || send.fanId !== fanId
-        || (send.messageId && send.messageId !== pendingMessageId))) return { ok: true, matched: false, code: "reply_episode_scope_mismatch" };
+      const payload = object(cancel?.payload || send?.payload), timing = object(send?.payload?.timing);
+      const sentAt = eventDate(send?.sentAt || object(send?.result).sentAt || payload.sentAt || state.lastBumpSentAt || state.lastSentAt);
+      if (!sentAt) return { ok: true, matched: false, code: "reply_episode_time_unproven" };
+      if (!replyFollowsSend(at, replyMessageId, sentAt, pendingMessageId)) return { ok: true, matched: false, code: "reply_predates_bump" };
+      if (!send || send.id !== state.pendingDeliveryId || send.agencyId !== agencyId || send.creatorId !== creatorId || send.fanId !== fanId
+        || Number(send.generation || 0) < Number(state.sendGeneration || 0)
+        || (send.messageId && send.messageId !== pendingMessageId)) return { ok: true, matched: false, code: "reply_episode_scope_mismatch" };
+      if (!await recordBumpFact(tx, send, "replied", at) || object(send.result).replied === true) return { ok: true, matched: false, code: "reply_already_applied" };
       const stateChanged = await tx.automationBumpFanState.updateMany({
-        where: { id: state.id, pendingMessageId },
+        where: { id: state.id, pendingMessageId, pendingDeliveryId: send.id, sendGeneration: state.sendGeneration },
         data: {
-          lastStatus: "REPLIED", lastAnyRepliedAt: at, lastReplyMessageId: clean(messageId, 160), lastFinalizedAt: at,
+          lastStatus: "REPLIED", lastFinalizedAt: maxDate(state.lastFinalizedAt, at),
           pendingMessageId: null, pendingDeliveryId: null, pendingCancelAt: null,
-          cooldownUntil: new Date(at.getTime() + cooldownMs),
+          cooldownUntil: policyDeadline(state, settings, { afterReplyCooldownMs: payload.afterReplyCooldownMs ?? timing.afterReplyCooldownMs }, { repliedAt: at }),
           counters: { ...object(state.counters), replied: Number(object(state.counters).replied || 0) + 1 },
         },
       });
@@ -837,43 +920,58 @@ async function markBumpReply({ agencyId, creatorId, fanId, messageId = null, rep
   });
 }
 
-async function finalizeBumpFailure({ delivery, failureCode, retryable = false, db = prisma }) {
+async function finalizeBumpFailure(args) {
+  if (!args.delivery || args.delivery.moduleKey !== BUMPS_MODULE_KEY) return { changed: 0 };
+  return inBumpMutation(args.db || prisma, args.delivery, db => finalizeBumpFailureInTransaction({ ...args, db }));
+}
+
+async function finalizeBumpFailureInTransaction({ delivery, failureCode, retryable = false, db = prisma }) {
   if (!delivery || delivery.moduleKey !== BUMPS_MODULE_KEY) return null;
   if (retryable) return { retryable: true };
   const state = await db.automationBumpFanState.findUnique({
     where: { creatorId_fanId: { creatorId: delivery.creatorId, fanId: delivery.fanId } },
   });
+  if (delivery.actionType === DELETE_ACTION && !clean(object(delivery.payload).messageId || delivery.targetId || delivery.messageId, 160)) return { retryable: false, failureCode, changed: 0 };
+  const at = eventDate(delivery.finishedAt) || new Date();
+  if (!await recordBumpFact(db, delivery, "failed", at)) return { retryable: false, failureCode, changed: 0, duplicate: true };
   let changed = 0;
   if (delivery.actionType === SEND_ACTION) {
     const transition = await db.automationBumpFanState.updateMany({
-      where: { creatorId: delivery.creatorId, fanId: delivery.fanId, pendingDeliveryId: delivery.id },
+      where: { creatorId: delivery.creatorId, fanId: delivery.fanId, pendingDeliveryId: delivery.id, sendGeneration: { lte: Number(delivery.generation || 0) } },
       data: {
         lastStatus: "FAILED", pendingDeliveryId: null,
-        counters: { ...object(state?.counters), failed: Number(object(state?.counters).failed || 0) + 1 },
       },
     });
     changed = transition.count;
   } else if (delivery.actionType === DELETE_ACTION) {
     const payload = object(delivery.payload);
     const messageId = clean(payload.messageId || delivery.targetId || delivery.messageId, 160);
+    if (!messageId) return { retryable: false, failureCode, changed: 0 };
     const transition = await db.automationBumpFanState.updateMany({
-      where: { creatorId: delivery.creatorId, fanId: delivery.fanId, ...(messageId ? { pendingMessageId: messageId } : {}) },
+      where: { creatorId: delivery.creatorId, fanId: delivery.fanId, pendingMessageId: messageId, sendGeneration: { lte: Number(delivery.generation || 0) } },
       data: {
         lastStatus: "CANCEL_FAILED",
-        counters: { ...object(state?.counters), failed: Number(object(state?.counters).failed || 0) + 1 },
       },
     });
     changed = transition.count;
   }
-  if (changed) {
+  if (state) await db.automationBumpFanState.update({ where: { id: state.id }, data: {
+    counters: { ...object(state.counters), failed: Number(object(state.counters).failed || 0) + 1 },
+  } });
+  {
     const payload = object(delivery.payload);
     const templateId = clean(object(payload.template).id || payload.templateId || delivery.contentCollectionId, 160) || "";
-    await bumpStat({ agencyId: delivery.agencyId, creatorId: delivery.creatorId, templateId, field: "failed", at: new Date(), db });
+    await bumpStat({ agencyId: delivery.agencyId, creatorId: delivery.creatorId, templateId, field: "failed", at, db });
   }
   return { retryable: false, failureCode, changed };
 }
 
-async function finalizeBumpTerminal({ delivery, status, failureCode = null, db = prisma }) {
+async function finalizeBumpTerminal(args) {
+  if (!args.delivery || args.delivery.moduleKey !== BUMPS_MODULE_KEY) return { changed: 0 };
+  return inBumpMutation(args.db || prisma, args.delivery, db => finalizeBumpTerminalInTransaction({ ...args, db }));
+}
+
+async function finalizeBumpTerminalInTransaction({ delivery, status, failureCode = null, db = prisma }) {
   if (!delivery || delivery.moduleKey !== BUMPS_MODULE_KEY) return null;
   const normalizedStatus = clean(status, 80) || "SKIPPED";
   const code = clean(failureCode, 120);
@@ -883,7 +981,7 @@ async function finalizeBumpTerminal({ delivery, status, failureCode = null, db =
   const terminalMetadata = { ...object(state?.metadata), terminalCode: code, terminalDeliveryId: delivery.id };
   if (delivery.actionType === SEND_ACTION) {
     const changed = await db.automationBumpFanState.updateMany({
-      where: { creatorId: delivery.creatorId, fanId: delivery.fanId, pendingDeliveryId: delivery.id },
+      where: { creatorId: delivery.creatorId, fanId: delivery.fanId, pendingDeliveryId: delivery.id, sendGeneration: { lte: Number(delivery.generation || 0) } },
       data: {
         lastStatus: normalizedStatus,
         pendingDeliveryId: null,
@@ -898,7 +996,7 @@ async function finalizeBumpTerminal({ delivery, status, failureCode = null, db =
     if (!messageId || code === "cancel_not_needed") return { changed: 0 };
     if (code === "replied") {
       const changed = await db.automationBumpFanState.updateMany({
-        where: { creatorId: delivery.creatorId, fanId: delivery.fanId, pendingMessageId: messageId },
+        where: { creatorId: delivery.creatorId, fanId: delivery.fanId, pendingMessageId: messageId, sendGeneration: { lte: Number(delivery.generation || 0) } },
         data: {
           lastStatus: "REPLIED",
           pendingMessageId: null,
@@ -910,7 +1008,7 @@ async function finalizeBumpTerminal({ delivery, status, failureCode = null, db =
       return { changed: changed.count };
     }
     const changed = await db.automationBumpFanState.updateMany({
-      where: { creatorId: delivery.creatorId, fanId: delivery.fanId, pendingMessageId: messageId },
+      where: { creatorId: delivery.creatorId, fanId: delivery.fanId, pendingMessageId: messageId, sendGeneration: { lte: Number(delivery.generation || 0) } },
       data: {
         lastStatus: normalizedStatus === "CANCELED" ? "PENDING_REPLY" : `CANCEL_${normalizedStatus}`,
         pendingCancelAt: null,
@@ -922,7 +1020,12 @@ async function finalizeBumpTerminal({ delivery, status, failureCode = null, db =
   return null;
 }
 
-async function prepareBumpRetry({ delivery, db = prisma }) {
+async function prepareBumpRetry(args) {
+  if (!args.delivery || args.delivery.moduleKey !== BUMPS_MODULE_KEY) return { changed: 0 };
+  return inBumpMutation(args.db || prisma, args.delivery, db => prepareBumpRetryInTransaction({ ...args, db }));
+}
+
+async function prepareBumpRetryInTransaction({ delivery, db = prisma }) {
   if (!delivery || delivery.moduleKey !== BUMPS_MODULE_KEY) return { changed: 0 };
   if (delivery.actionType === SEND_ACTION) {
     const changed = await db.automationBumpFanState.updateMany({
@@ -930,6 +1033,7 @@ async function prepareBumpRetry({ delivery, db = prisma }) {
         creatorId: delivery.creatorId,
         fanId: delivery.fanId,
         pendingMessageId: null,
+        sendGeneration: { lte: Number(delivery.generation || 0) },
         OR: [{ pendingDeliveryId: null }, { pendingDeliveryId: delivery.id }],
       },
       data: { pendingDeliveryId: delivery.id, lastStatus: "QUEUED" },
@@ -941,7 +1045,7 @@ async function prepareBumpRetry({ delivery, db = prisma }) {
     const messageId = clean(payload.messageId || delivery.targetId || delivery.messageId, 160);
     if (!messageId) return { changed: 0 };
     const changed = await db.automationBumpFanState.updateMany({
-      where: { creatorId: delivery.creatorId, fanId: delivery.fanId, pendingMessageId: messageId },
+      where: { creatorId: delivery.creatorId, fanId: delivery.fanId, pendingMessageId: messageId, sendGeneration: { lte: Number(delivery.generation || 0) } },
       data: { pendingCancelAt: delivery.notBefore, lastStatus: "PENDING_REPLY" },
     });
     return { changed: changed.count };

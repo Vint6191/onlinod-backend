@@ -1,5 +1,5 @@
 {
-  "version": "nod_current_v48_custom_manual_attempt_history",
+  "version": "nod_current_v49_causal_vault_bump",
   "migrations": [
     {
       "migration": "20261014000000_notification_source_ledger",
@@ -212,6 +212,14 @@
     {
       "migration": "20261203130000_custom_manual_attempt_history",
       "checksum": "1b48f0f7a49ad2dc0b5ecf7e1c1abbf6be9a4ff8e8b116d2142a49de72c771c0"
+    },
+    {
+      "migration": "20261203170000_vault_pair_intents",
+      "checksum": "f898853642d60cdf66bab4f9e9a396a6e4ae65dace82827f72a13c62b814cc37"
+    },
+    {
+      "migration": "20261203170100_bump_causal_facts",
+      "checksum": "dc1e43229856d146479f396d861f685439cbc6c2599d5b0f74d19880a9922467"
     }
   ],
   "extension": {
@@ -422,6 +430,26 @@
       },
       {
         "name": "CustomManualWriteAttempt",
+        "persistence": "p"
+      },
+      {
+        "name": "AutomationBumpFinalizationFact",
+        "persistence": "p"
+      },
+      {
+        "name": "VaultFolderIntent",
+        "persistence": "p"
+      },
+      {
+        "name": "VaultFolderIntentPair",
+        "persistence": "p"
+      },
+      {
+        "name": "VaultFolderObservation",
+        "persistence": "p"
+      },
+      {
+        "name": "VaultFolderPair",
         "persistence": "p"
       }
     ],
@@ -4873,6 +4901,414 @@
         "udt_name": "timestamp",
         "is_nullable": "NO",
         "column_default": "CURRENT_TIMESTAMP"
+      },
+      {
+        "table": "AutomationBumpFinalizationFact",
+        "name": "deliveryId",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "AutomationBumpFinalizationFact",
+        "name": "kind",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "AutomationBumpFinalizationFact",
+        "name": "agencyId",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "AutomationBumpFinalizationFact",
+        "name": "creatorId",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "AutomationBumpFinalizationFact",
+        "name": "fanId",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "AutomationBumpFinalizationFact",
+        "name": "occurredAt",
+        "data_type": "timestamp without time zone",
+        "udt_name": "timestamp",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "AutomationBumpFinalizationFact",
+        "name": "createdAt",
+        "data_type": "timestamp without time zone",
+        "udt_name": "timestamp",
+        "is_nullable": "NO",
+        "column_default": "CURRENT_TIMESTAMP"
+      },
+      {
+        "table": "VaultFolderIntent",
+        "name": "agencyId",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "VaultFolderIntent",
+        "name": "creatorId",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "VaultFolderIntent",
+        "name": "intentId",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "VaultFolderIntent",
+        "name": "folderId",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "VaultFolderIntent",
+        "name": "action",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "VaultFolderIntent",
+        "name": "deviceId",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "VaultFolderIntent",
+        "name": "userId",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "VaultFolderIntent",
+        "name": "submissionId",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "YES",
+        "column_default": null
+      },
+      {
+        "table": "VaultFolderIntent",
+        "name": "gatePermitId",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "VaultFolderIntent",
+        "name": "requestDigest",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "VaultFolderIntent",
+        "name": "expected",
+        "data_type": "jsonb",
+        "udt_name": "jsonb",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "VaultFolderIntent",
+        "name": "createdAt",
+        "data_type": "timestamp without time zone",
+        "udt_name": "timestamp",
+        "is_nullable": "NO",
+        "column_default": "CURRENT_TIMESTAMP"
+      },
+      {
+        "table": "VaultFolderIntentPair",
+        "name": "agencyId",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "VaultFolderIntentPair",
+        "name": "creatorId",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "VaultFolderIntentPair",
+        "name": "intentId",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "VaultFolderIntentPair",
+        "name": "mediaId",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "VaultFolderIntentPair",
+        "name": "revision",
+        "data_type": "integer",
+        "udt_name": "int4",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "VaultFolderIntentPair",
+        "name": "state",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "VaultFolderIntentPair",
+        "name": "grantExpiresAt",
+        "data_type": "timestamp without time zone",
+        "udt_name": "timestamp",
+        "is_nullable": "YES",
+        "column_default": null
+      },
+      {
+        "table": "VaultFolderIntentPair",
+        "name": "receipt",
+        "data_type": "jsonb",
+        "udt_name": "jsonb",
+        "is_nullable": "YES",
+        "column_default": null
+      },
+      {
+        "table": "VaultFolderIntentPair",
+        "name": "acknowledgement",
+        "data_type": "jsonb",
+        "udt_name": "jsonb",
+        "is_nullable": "YES",
+        "column_default": null
+      },
+      {
+        "table": "VaultFolderIntentPair",
+        "name": "resolution",
+        "data_type": "jsonb",
+        "udt_name": "jsonb",
+        "is_nullable": "YES",
+        "column_default": null
+      },
+      {
+        "table": "VaultFolderIntentPair",
+        "name": "resolutionFence",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "YES",
+        "column_default": null
+      },
+      {
+        "table": "VaultFolderIntentPair",
+        "name": "resolutionFenceAt",
+        "data_type": "timestamp without time zone",
+        "udt_name": "timestamp",
+        "is_nullable": "YES",
+        "column_default": null
+      },
+      {
+        "table": "VaultFolderIntentPair",
+        "name": "updatedAt",
+        "data_type": "timestamp without time zone",
+        "udt_name": "timestamp",
+        "is_nullable": "NO",
+        "column_default": "CURRENT_TIMESTAMP"
+      },
+      {
+        "table": "VaultFolderObservation",
+        "name": "agencyId",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "VaultFolderObservation",
+        "name": "creatorId",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "VaultFolderObservation",
+        "name": "mediaId",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "VaultFolderObservation",
+        "name": "folderId",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "VaultFolderObservation",
+        "name": "revision",
+        "data_type": "integer",
+        "udt_name": "int4",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "VaultFolderObservation",
+        "name": "observedPresent",
+        "data_type": "boolean",
+        "udt_name": "bool",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "VaultFolderObservation",
+        "name": "observedJobId",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "VaultFolderObservation",
+        "name": "observedAt",
+        "data_type": "timestamp without time zone",
+        "udt_name": "timestamp",
+        "is_nullable": "NO",
+        "column_default": "CURRENT_TIMESTAMP"
+      },
+      {
+        "table": "VaultFolderObservation",
+        "name": "resolutionFence",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "YES",
+        "column_default": null
+      },
+      {
+        "table": "VaultFolderObservation",
+        "name": "resolutionFenceAt",
+        "data_type": "timestamp without time zone",
+        "udt_name": "timestamp",
+        "is_nullable": "YES",
+        "column_default": null
+      },
+      {
+        "table": "VaultFolderObservation",
+        "name": "resolution",
+        "data_type": "jsonb",
+        "udt_name": "jsonb",
+        "is_nullable": "YES",
+        "column_default": null
+      },
+      {
+        "table": "VaultFolderPair",
+        "name": "agencyId",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "VaultFolderPair",
+        "name": "creatorId",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "VaultFolderPair",
+        "name": "mediaId",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "VaultFolderPair",
+        "name": "folderId",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "VaultFolderPair",
+        "name": "revision",
+        "data_type": "integer",
+        "udt_name": "int4",
+        "is_nullable": "NO",
+        "column_default": "0"
+      },
+      {
+        "table": "VaultFolderPair",
+        "name": "present",
+        "data_type": "boolean",
+        "udt_name": "bool",
+        "is_nullable": "YES",
+        "column_default": null
+      },
+      {
+        "table": "VaultFolderPair",
+        "name": "activeIntentId",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "YES",
+        "column_default": null
+      },
+      {
+        "table": "VaultFolderPair",
+        "name": "updatedAt",
+        "data_type": "timestamp without time zone",
+        "udt_name": "timestamp",
+        "is_nullable": "NO",
+        "column_default": "CURRENT_TIMESTAMP"
       }
     ],
     "enums": [],
@@ -5062,6 +5498,21 @@
         "name": "onlinod_custom_manual_permission_immutable",
         "args": "",
         "hash": "69830248bae1741f939b06b5405233e662e989a30d0174f965afd96a48e71f24"
+      },
+      {
+        "name": "onlinod_vault_folder_projection",
+        "args": "",
+        "hash": "2441089989d2d6ad7e67af1e86b7ea4bfad0adc7b070ce83fa7ca9d6d95869f5"
+      },
+      {
+        "name": "onlinod_vault_intent_immutable",
+        "args": "",
+        "hash": "b836c0b0ff702106b91fb2711a4707d040bab14646f0b0b669e90fb840d38b22"
+      },
+      {
+        "name": "onlinod_vault_observation_immutable",
+        "args": "",
+        "hash": "79ea9e8fc2d2c5db37b098b815e19b31dc782c47f3c5936ae8da72e294f3b77a"
       }
     ],
     "triggers": [
@@ -5608,6 +6059,38 @@
         "definition": "CREATE TRIGGER onlinod_custom_manual_attempt_immutable BEFORE UPDATE ON public.\"CustomManualWriteAttempt\" FOR EACH ROW EXECUTE FUNCTION onlinod_custom_manual_attempt_immutable()",
         "args": "",
         "function": "onlinod_custom_manual_attempt_immutable"
+      },
+      {
+        "table": "CreatorMediaAsset",
+        "name": "onlinod_vault_folder_projection",
+        "type": 23,
+        "definition": "CREATE TRIGGER onlinod_vault_folder_projection BEFORE INSERT OR UPDATE OF \"folderIds\" ON public.\"CreatorMediaAsset\" FOR EACH ROW EXECUTE FUNCTION onlinod_vault_folder_projection()",
+        "args": "",
+        "function": "onlinod_vault_folder_projection"
+      },
+      {
+        "table": "VaultFolderIntent",
+        "name": "onlinod_vault_intent_immutable",
+        "type": 19,
+        "definition": "CREATE TRIGGER onlinod_vault_intent_immutable BEFORE UPDATE ON public.\"VaultFolderIntent\" FOR EACH ROW EXECUTE FUNCTION onlinod_vault_intent_immutable()",
+        "args": "",
+        "function": "onlinod_vault_intent_immutable"
+      },
+      {
+        "table": "VaultFolderIntentPair",
+        "name": "onlinod_vault_pair_receipt_immutable",
+        "type": 19,
+        "definition": "CREATE TRIGGER onlinod_vault_pair_receipt_immutable BEFORE UPDATE ON public.\"VaultFolderIntentPair\" FOR EACH ROW EXECUTE FUNCTION onlinod_vault_intent_immutable()",
+        "args": "",
+        "function": "onlinod_vault_intent_immutable"
+      },
+      {
+        "table": "VaultFolderObservation",
+        "name": "onlinod_vault_observation_immutable",
+        "type": 19,
+        "definition": "CREATE TRIGGER onlinod_vault_observation_immutable BEFORE UPDATE ON public.\"VaultFolderObservation\" FOR EACH ROW EXECUTE FUNCTION onlinod_vault_observation_immutable()",
+        "args": "",
+        "function": "onlinod_vault_observation_immutable"
       }
     ],
     "constraints": [
@@ -6978,6 +7461,110 @@
         "deferrable": false,
         "deferred": false,
         "definition": "CHECK ((\"writeCommitRevision\" > 0))"
+      },
+      {
+        "table": "AutomationBumpFinalizationFact",
+        "name": "AutomationBumpFinalizationFact_deliveryId_fkey",
+        "type": "f",
+        "deferrable": false,
+        "deferred": false,
+        "definition": "FOREIGN KEY (\"deliveryId\") REFERENCES \"AutomationDelivery\"(id) ON UPDATE CASCADE ON DELETE CASCADE"
+      },
+      {
+        "table": "AutomationBumpFinalizationFact",
+        "name": "AutomationBumpFinalizationFact_kind_check",
+        "type": "c",
+        "deferrable": false,
+        "deferred": false,
+        "definition": "CHECK ((kind = ANY (ARRAY['sent'::text, 'replied'::text, 'canceled'::text, 'failed'::text])))"
+      },
+      {
+        "table": "AutomationBumpFinalizationFact",
+        "name": "AutomationBumpFinalizationFact_pkey",
+        "type": "p",
+        "deferrable": false,
+        "deferred": false,
+        "definition": "PRIMARY KEY (\"deliveryId\", kind)"
+      },
+      {
+        "table": "VaultFolderIntent",
+        "name": "VaultFolderIntent_action_check",
+        "type": "c",
+        "deferrable": false,
+        "deferred": false,
+        "definition": "CHECK ((action = ANY (ARRAY['add'::text, 'remove'::text])))"
+      },
+      {
+        "table": "VaultFolderIntent",
+        "name": "VaultFolderIntent_gatePermitId_key",
+        "type": "u",
+        "deferrable": false,
+        "deferred": false,
+        "definition": "UNIQUE (\"gatePermitId\")"
+      },
+      {
+        "table": "VaultFolderIntent",
+        "name": "VaultFolderIntent_pkey",
+        "type": "p",
+        "deferrable": false,
+        "deferred": false,
+        "definition": "PRIMARY KEY (\"agencyId\", \"creatorId\", \"intentId\")"
+      },
+      {
+        "table": "VaultFolderIntentPair",
+        "name": "VaultFolderIntentPair_agencyId_creatorId_intentId_fkey",
+        "type": "f",
+        "deferrable": false,
+        "deferred": false,
+        "definition": "FOREIGN KEY (\"agencyId\", \"creatorId\", \"intentId\") REFERENCES \"VaultFolderIntent\"(\"agencyId\", \"creatorId\", \"intentId\") ON DELETE RESTRICT"
+      },
+      {
+        "table": "VaultFolderIntentPair",
+        "name": "VaultFolderIntentPair_pkey",
+        "type": "p",
+        "deferrable": false,
+        "deferred": false,
+        "definition": "PRIMARY KEY (\"agencyId\", \"creatorId\", \"intentId\", \"mediaId\")"
+      },
+      {
+        "table": "VaultFolderIntentPair",
+        "name": "VaultFolderIntentPair_revision_check",
+        "type": "c",
+        "deferrable": false,
+        "deferred": false,
+        "definition": "CHECK ((revision >= 0))"
+      },
+      {
+        "table": "VaultFolderIntentPair",
+        "name": "VaultFolderIntentPair_state_check",
+        "type": "c",
+        "deferrable": false,
+        "deferred": false,
+        "definition": "CHECK ((state = ANY (ARRAY['UNKNOWN'::text, 'BLOCKED'::text, 'SUPERSEDED'::text, 'APPLIED'::text, 'UNUSED'::text, 'RESOLVED'::text])))"
+      },
+      {
+        "table": "VaultFolderObservation",
+        "name": "VaultFolderObservation_pkey",
+        "type": "p",
+        "deferrable": false,
+        "deferred": false,
+        "definition": "PRIMARY KEY (\"agencyId\", \"creatorId\", \"mediaId\", \"folderId\", revision)"
+      },
+      {
+        "table": "VaultFolderPair",
+        "name": "VaultFolderPair_pkey",
+        "type": "p",
+        "deferrable": false,
+        "deferred": false,
+        "definition": "PRIMARY KEY (\"agencyId\", \"creatorId\", \"mediaId\", \"folderId\")"
+      },
+      {
+        "table": "VaultFolderPair",
+        "name": "VaultFolderPair_revision_check",
+        "type": "c",
+        "deferrable": false,
+        "deferred": false,
+        "definition": "CHECK ((revision >= 0))"
       }
     ],
     "indexes": [
@@ -8591,6 +9178,87 @@
         "options": "0 0 0",
         "expressions": null,
         "predicate": "((\"debtClass\" = 'CUSTOM_EXTERNAL_PROJECTION_DEBT'::text) AND (\"objectType\" = 'AutomationDelivery'::text))"
+      },
+      {
+        "table": "AutomationBumpFinalizationFact",
+        "name": "AutomationBumpFinalizationFact_creatorId_fanId_idx",
+        "unique": false,
+        "keys": "4 5",
+        "options": "0 0",
+        "expressions": null,
+        "predicate": null
+      },
+      {
+        "table": "AutomationBumpFinalizationFact",
+        "name": "AutomationBumpFinalizationFact_pkey",
+        "unique": true,
+        "keys": "1 2",
+        "options": "0 0",
+        "expressions": null,
+        "predicate": null
+      },
+      {
+        "table": "VaultFolderIntent",
+        "name": "VaultFolderIntent_gatePermitId_key",
+        "unique": true,
+        "keys": "9",
+        "options": "0",
+        "expressions": null,
+        "predicate": null
+      },
+      {
+        "table": "VaultFolderIntent",
+        "name": "VaultFolderIntent_pkey",
+        "unique": true,
+        "keys": "1 2 3",
+        "options": "0 0 0",
+        "expressions": null,
+        "predicate": null
+      },
+      {
+        "table": "VaultFolderIntentPair",
+        "name": "VaultFolderIntentPair_pkey",
+        "unique": true,
+        "keys": "1 2 3 4",
+        "options": "0 0 0 0",
+        "expressions": null,
+        "predicate": null
+      },
+      {
+        "table": "VaultFolderObservation",
+        "name": "VaultFolderObservation_pending_idx",
+        "unique": false,
+        "keys": "1 2 8",
+        "options": "0 0 0",
+        "expressions": null,
+        "predicate": "(resolution IS NULL)"
+      },
+      {
+        "table": "VaultFolderObservation",
+        "name": "VaultFolderObservation_pkey",
+        "unique": true,
+        "keys": "1 2 3 4 5",
+        "options": "0 0 0 0 0",
+        "expressions": null,
+        "predicate": null
+      },
+      {
+        "table": "VaultFolderPair",
+        "name": "VaultFolderPair_blocked_idx",
+        "unique": false,
+        "keys": "1 2 8",
+        "options": "0 0 0",
+        "expressions": null,
+        "predicate": "(\"activeIntentId\" IS NOT NULL)"
+      },
+      {
+        "table": "VaultFolderPair",
+        "name": "VaultFolderPair_pkey",
+        "unique": true,
+        "keys": "1 2 3 4",
+        "options": "0 0 0 0",
+        "expressions": null,
+        "predicate": null
       }
     ]
   }

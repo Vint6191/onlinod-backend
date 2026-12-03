@@ -80,15 +80,16 @@ function templateTiming(template, settings, source) {
     : int(rules.deleteAfterNoReplyHours ?? rules.replyTimeoutHours, settings.deleteAfterNoReplyMs / 3_600_000, 1, 720) * 3_600_000;
   return {
     deleteAfterNoReplyMs,
-    afterReplyCooldownMs: int(rules.replyCooldownHours, settings.afterReplyCooldownMs / 3_600_000, 0, 2160) * 3_600_000,
-    afterSendCooldownMs: hidden
+    afterReplyCooldownMs: Math.max(settings.afterReplyCooldownMs, int(rules.replyCooldownHours, settings.afterReplyCooldownMs / 3_600_000, 0, 2160) * 3_600_000),
+    afterSendCooldownMs: Math.max(settings.afterSendCooldownMs,
+      int(rules.sentCooldownHours, settings.afterSendCooldownMs / 3_600_000, 0, 2160) * 3_600_000, hidden
       ? int(
           rules.hiddenRetryAfterNoReplyHours ?? rules.hiddenCadenceHours,
           settings.hiddenRetryIntervalMs / 3_600_000,
           1,
           720,
         ) * 3_600_000
-      : int(rules.sentCooldownHours, settings.afterSendCooldownMs / 3_600_000, 0, 2160) * 3_600_000,
+      : int(rules.sentCooldownHours, settings.afterSendCooldownMs / 3_600_000, 0, 2160) * 3_600_000),
     sameTemplateCooldownMs: int(rules.cooldownHours ?? rules.sameTemplateCooldownHours, settings.sameTemplateCooldownMs / 3_600_000, 0, 2160) * 3_600_000,
   };
 }

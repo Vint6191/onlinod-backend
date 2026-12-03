@@ -1,5 +1,9 @@
 "use strict";
-const { lockSfsDeliveryMutation: lockCleanupMutation } = require("./sfs-mutation-authority-service");
+const { lockSfsDeliveryMutation, lockSfsScope } = require("./sfs-mutation-authority-service");
+async function lockCleanupMutation(db, delivery) {
+  if (delivery?.moduleKey === "bumps") return lockSfsScope(db, delivery);
+  return lockSfsDeliveryMutation(db, delivery);
+}
 
 const crypto = require("node:crypto");
 const { runDbTransaction } = require("./db-transaction-service");
@@ -512,12 +516,13 @@ async function updateSfsCandidateProgress(delivery, status, failureCode = null, 
   if (!delivery || delivery.moduleKey !== SFS_MODULE_KEY) return;
   const candidateId = clean(object(delivery.payload).candidateId, 160);
   if (!candidateId) return;
+  const authority = await require('./sfs-mutation-authority-service').readSfsProjectionAuthority(db, delivery);
+  if (!authority) return;
   await db.sfsTargetCandidate.updateMany({
-    where: {
-      ...require('./sfs-mutation-authority-service').sfsCandidateWhere(delivery),
-      ...(claimOwnership ? {} : { OR: [{ latestDeliveryId: null }, { latestDeliveryId: delivery.id }] }),
-    },
+    where: authority.where,
     data: {
+      metadata: authority.metadata,
+      phase: isSfsCleanupDelivery(delivery) ? "UNFOLLOW" : delivery.actionType === "SFS_FOLLOW_TARGET" ? "FOLLOW" : "ACTIONS",
       state: isSfsCleanupDelivery(delivery) ? (status === "RUNNING" ? "UNFOLLOWING" : "UNFOLLOW_DUE")
         : delivery.actionType === "SFS_FOLLOW_TARGET" ? (status === "RUNNING" ? "FOLLOWING" : "QUEUED")
           : (status === "RUNNING" ? "ACTING" : status),

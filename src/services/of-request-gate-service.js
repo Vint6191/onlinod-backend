@@ -40,6 +40,7 @@ const {
 // weighted priority and FIFO order inside each creator on every replica.
 const DEFAULT_INTERVAL_MS = 700;
 const MAX_WAIT_MS = 60_000;
+const VAULT_MEMBERSHIP_PROTOCOL = "VAULT_PAIR_INTENT_V1";
 // Backpressure is local resource admission. PostgreSQL remains the authority
 // for the 700ms creator timeline and FIFO/priority across all replicas.
 const {
@@ -160,6 +161,21 @@ function cleanInstanceId(value) {
 function clean(value, max = 240) {
   const text = String(value ?? "").trim();
   return text ? text.slice(0, max) : "";
+}
+function assertVaultMembershipProtocol(input) {
+  const operation = clean(input.operation, 160);
+  const request = input.physicalRequest;
+  const membershipPath = request && ["POST", "DELETE"].includes(request.method)
+    && /^\/api2\/v2\/vault\/lists\/[^/?#]+\/media\/?(?:[?#].*)?$/.test(String(request.path || ""));
+  const membershipOperation = ["vault.addMediaToList", "vault.removeMediaFromList"].includes(operation);
+  if ((membershipPath || membershipOperation) && input.vaultMembershipProtocol !== VAULT_MEMBERSHIP_PROTOCOL) {
+    throw Object.assign(new Error("Update Desktop before changing Vault folder membership; ordered pair intents are required"), {
+      code: "VAULT_PAIR_VERSION_REQUIRED", status: 426,
+    });
+  }
+  // This is a compatibility fence, not an execution grant. The versioned
+  // client must still obtain pair admission after the gate wait, immediately
+  // before transport. A pacing permit never authorizes replay of an old intent.
 }
 function clampInt(value, fallback, min, max) {
   const parsed = Number(value);
@@ -668,6 +684,7 @@ async function acquireOfRequestSlot(input) {
     creatorId,
     capability: input.capability,
   });
+  assertVaultMembershipProtocol(input);
   const entryId = crypto.randomUUID();
   const capability = ["security_probe", "read", "write"].includes(input.capability) ? input.capability : "read";
   const operation = clean(input.operation, 160) || "unknown";
@@ -934,6 +951,7 @@ function getOfRequestGateSnapshot(scope = null) {
 
 module.exports = {
   DEFAULT_INTERVAL_MS,
+  VAULT_MEMBERSHIP_PROTOCOL,
   PRIORITIES,
   acquireOfRequestSlot,
   acknowledgeOfRequestStarted,

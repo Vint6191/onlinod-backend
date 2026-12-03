@@ -17,6 +17,51 @@ function sfsCandidateWhere(delivery, { includeCompleted = false } = {}) {
   };
 }
 
+// This is the order of durable intents, not the arrival order of OF receipts.
+// Scan action ordinals are assigned once, in the same transaction that enqueues
+// the actions. A legacy sibling with no provable order cannot take over latest.
+function sfsDeliveryStage(delivery) {
+  return delivery?.actionType === "SFS_FOLLOW_TARGET" ? 10
+    : delivery?.actionType === "SFS_UNFOLLOW_TARGET" ? 40
+      : ["SFS_COMMENT_POST", "SFS_LIKE_COMMENT"].includes(delivery?.actionType) ? 30 : -1;
+}
+function sfsPhaseStage(phase) {
+  return ({ DISCOVERY: 0, FOLLOW: 10, SCAN: 20, ACTIONS: 30, UNFOLLOW: 40, DONE: 50 })[phase] ?? 0;
+}
+function sfsActionOrdinal(delivery) {
+  const value = delivery?.payload?.sfsActionOrdinal;
+  return Number.isSafeInteger(value) && value >= 0 ? value : null;
+}
+async function readSfsProjectionAuthority(db, delivery, { includeCompleted = false } = {}) {
+  const candidate = await db.sfsTargetCandidate.findUnique({ where: sfsCandidateWhere(delivery, { includeCompleted }) });
+  if (!candidate) return null;
+  const stage = sfsDeliveryStage(delivery);
+  if (stage < 0 || stage < sfsPhaseStage(candidate.phase)) return null;
+  const ordinal = sfsActionOrdinal(delivery);
+  if (candidate.latestDeliveryId && candidate.latestDeliveryId !== delivery.id) {
+    const stored = candidate.metadata?.sfsLatestProjection;
+    const stamp = stored?.deliveryId === candidate.latestDeliveryId && stored?.generation === delivery.generation ? stored : null;
+    const latest = stamp ? null : await db.automationDelivery.findFirst({ where: {
+      id: candidate.latestDeliveryId, agencyId: delivery.agencyId, creatorId: delivery.creatorId,
+      moduleKey: "sfs", generation: delivery.generation,
+    } });
+    if (latest && latest.payload?.candidateId !== candidate.id) return null;
+    const latestStage = stamp?.stage ?? sfsDeliveryStage(latest || { actionType: candidate.latestActionType });
+    const latestOrdinal = stamp?.ordinal ?? sfsActionOrdinal(latest);
+    if (stage < latestStage || (stage === latestStage
+      && !(ordinal !== null && latestOrdinal !== null && ordinal > latestOrdinal))) return null;
+    // Retention does not erase the durable workflow phase. A later cleanup
+    // can advance it, but a missing same-phase owner proves no sibling order.
+    if (!stamp && !latest && stage <= Math.max(latestStage, sfsPhaseStage(candidate.phase))) return null;
+  }
+  return {
+    candidate,
+    where: { ...sfsCandidateWhere(delivery, { includeCompleted }), latestDeliveryId: candidate.latestDeliveryId, phase: candidate.phase },
+    metadata: { ...(candidate.metadata && typeof candidate.metadata === "object" && !Array.isArray(candidate.metadata) ? candidate.metadata : {}),
+      sfsLatestProjection: { deliveryId: delivery.id, generation: delivery.generation, stage, ordinal } },
+  };
+}
+
 // Reuse the existing creator control fence. Lifecycle and billing precede the
 // creator row; the creator fence precedes candidate, member, job and delivery.
 // Workspace control holds the same fence exclusively and projects failures in
@@ -75,4 +120,4 @@ async function lockSfsDeliveryMutation(db, delivery) {
 async function lockSfsJobMutation(db,job) {
   if (['sfs_target_discovery','sfs_target_scan'].includes(job?.jobKey)) await lockSfsScope(db,job);
 }
-module.exports = { lockSfsScope, lockSfsCandidateBatch, lockSfsDeliveryMutation, lockSfsJobMutation, sfsCandidateWhere };
+module.exports = { lockSfsScope, lockSfsCandidateBatch, lockSfsDeliveryMutation, lockSfsJobMutation, sfsCandidateWhere, readSfsProjectionAuthority };

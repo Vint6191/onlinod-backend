@@ -333,6 +333,7 @@ function loadBumpForFence(db) {
   cacheModule("./automation-pacing-service", { nextAutomationWriteSlot: async () => new Date() });
   cacheModule("./automation-control-service", {
     BUMPS_MODULE_KEY: "bumps", assertAutomationEnabled: async () => ({}), getAutomationControlSnapshot: async () => ({}), requireCreator: async () => ({}),
+    normalizeBumpSettings: (settings) => settings, // fixture supplies already-normalized policy below
   });
   return fresh("./bump-service");
 }
@@ -342,9 +343,17 @@ test("Closure2 Bump reply annotates COMMITTING delete without SKIPPED divergence
   const state = { id: "state-1", pendingMessageId: "msg-1", pendingDeliveryId: "send-1", counters: {} };
   const cancel = { id: "delete-1", agencyId: "agency-1", creatorId: "creator-1", moduleKey: "bumps", actionType: "DELETE_MESSAGE", targetId: "msg-1", status: "COMMITTING", leaseRevision: 3, result: {}, payload: {} };
   const send = { id: "send-1", agencyId: "agency-1", creatorId: "creator-1", fanId: "fan-1", messageId: "msg-1", sentAt: new Date(at.getTime() - 1000), payload: { afterReplyCooldownMs: 10_000, template: { id: "tpl-1" } }, result: {} };
+  const appliedFacts = new Set();
   const db = {
+    automationControlState: { findFirst: async () => ({ settings: { afterSendCooldownMs: 0, afterReplyCooldownMs: 10_000 } }) },
+    $queryRawUnsafe: async (_sql, deliveryId, kind) => {
+      const key = `${deliveryId}:${kind}`;
+      if (appliedFacts.has(key)) return [];
+      appliedFacts.add(key); return [{ deliveryId }];
+    },
     automationBumpFanState: {
       findUnique: async () => state,
+      upsert: async ({ update }) => { applyData(state, update); return state; },
       updateMany: async ({ data }) => { applyData(state, data); return { count: 1 }; },
     },
     automationDelivery: {

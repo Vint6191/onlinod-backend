@@ -456,11 +456,6 @@ async function mutateFolderMembership({ agencyId, creatorId, mediaIds, folderId,
   if (!ids.length || !cleanFolderId) return { ok: true, creatorId: id, updated: 0 };
   let updated = 0;
   await runDbTransaction(db, async (tx) => {
-    const assets = await tx.creatorMediaAsset.findMany({
-      where: { agencyId, creatorId: id, catalogActive: true, mediaId: { in: ids } },
-      select: { id: true, mediaId: true, source: true, customSubmissionId: true, folderIds: true },
-      take: ids.length,
-    });
     if (normalizedAction === "remove") {
       const ownership = await liveCustomOwnershipByMedia({ agencyId, creatorId: id, mediaIds: ids, db: tx });
       const blockedMediaIds = ids.filter((mediaId) => {
@@ -476,6 +471,15 @@ async function mutateFolderMembership({ agencyId, creatorId, mediaIds, folderId,
         });
       }
     }
+    for (const mediaId of [...ids].sort()) await lockDbAdvisoryXact({ db: tx,
+      key: JSON.stringify(["vault-folder", agencyId, id, mediaId, cleanFolderId]) });
+    const managed = await tx.$queryRawUnsafe('SELECT 1 FROM "VaultFolderPair" WHERE "agencyId"=$1 AND "creatorId"=$2 AND "folderId"=$3 AND "mediaId"=ANY($4::text[]) LIMIT 1', agencyId, id, cleanFolderId, ids);
+    if (managed.length) throw Object.assign(new Error("Managed Vault membership requires its original pair receipt"), { code: "VAULT_PAIR_AUTHORITY_REQUIRED", status: 409 });
+    const assets = await tx.creatorMediaAsset.findMany({
+      where: { agencyId, creatorId: id, catalogActive: true, mediaId: { in: ids } },
+      select: { id: true, mediaId: true, source: true, customSubmissionId: true, folderIds: true },
+      take: ids.length,
+    });
     const changes = [];
     for (const asset of assets) {
       const folders = new Set(uniqueStrings(asset.folderIds, 500, 240));
@@ -630,6 +634,7 @@ async function readMediaSalesAssetsSnapshot({ agencyId, creatorId, offset = 0, l
 }
 
 module.exports = {
+  liveCustomOwnershipByMedia,
   MAX_MEDIA_IDS,
   MAX_USAGE_SOURCES,
   MAX_USAGE_ITEMS_PER_SOURCE,
