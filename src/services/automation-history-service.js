@@ -3,7 +3,7 @@ const { runDbTransaction } = require("./db-transaction-service");
 
 const { runRootCommit } = require("./db-commit-kernel");
 
-const { partitionAutomationDeliveryHardDeleteCandidates, isSfsFollowProof, sfsCandidateId } = require("./automation-delivery-hard-delete-guard");
+const { partitionAutomationDeliveryHardDeleteCandidates, isSfsFollowProof, sfsCandidateId, isBumpSendProof } = require("./automation-delivery-hard-delete-guard");
 
 const { createHash } = require("node:crypto");
 const { lockAgencyLifecycleBarrier } = require("./agency-lifecycle-barrier-service");
@@ -112,11 +112,11 @@ async function archiveAutomationDeliveryBatch({ tx, rows, olderThan, strict = fa
   const creators = creatorIds.length ? await tx.$queryRawUnsafe('SELECT "id", "agencyId", "deletedAt" FROM "CreatorAccount" WHERE "id" = ANY($1::text[]) ORDER BY "id" FOR SHARE', creatorIds) : [];
   const liveCreators = new Map(creators.filter(row => !row.deletedAt).map(row => [row.id, row.agencyId]));
   const eligible = rows.filter(row => liveCreators.get(row.creatorId) === row.agencyId);
-  // Retention joins SFS control/execution before taking candidate or delivery
-  // rows. Every multi-creator batch uses the same sorted acquisition order.
-  const sfsCreators = [...new Set(eligible.filter(row => row.moduleKey === 'sfs').map(row => row.creatorId))].sort();
+  // Join execution before taking candidate/delivery rows or reading Bump
+  // consumers. The fence remains held until the proof deletion commits.
+  const proofCreators = [...new Set(eligible.filter(row => row.moduleKey === 'sfs' || isBumpSendProof(row)).map(row => row.creatorId))].sort();
   await require('./automation-write-commit-fence-service').lockAutomationWriteCommitFences({
-    db: tx, scopes: sfsCreators.map(creatorId => ({ agencyId: liveCreators.get(creatorId), creatorId })),
+    db: tx, scopes: proofCreators.map(creatorId => ({ agencyId: liveCreators.get(creatorId), creatorId })),
   });
   // SFS settlement locks candidate before delivery. Preserve that order and
   // retain missing/malformed candidate proofs conservatively.

@@ -19,7 +19,10 @@ test('Prisma import has no independent process signal owner',()=>{
 });
 test('diagnostics stop joins the already-running database commit and cancels every later tick',async()=>{
  const pending=deferred();let commits=0;
- const {service,timers}=load('services/admin-diagnostics-service.js',{'./db-commit-kernel':{runRootCommit(){commits++;return pending.promise;}}});
+ const {service,timers}=load('services/admin-diagnostics-service.js',{'./db-commit-kernel':{runRootCommit(){commits++;return pending.promise;}},
+  './retention-policy-definition':require('./retention-policy-definition'),
+  './automation-delivery-hard-delete-guard':require('./automation-delivery-hard-delete-guard'),
+  '../utils/logger':require('../utils/logger')});
  const stop=service.startAdminDiagnostics({db:{},log:{warn(){}}});const stale=[...timers][0].fn;
  let done=false;const stopped=Promise.resolve(stop()).then(()=>done=true);await turn();const early=done;stale();pending.resolve({ok:true});await stopped;
  assert.equal(early,false);assert.equal(commits,1);assert.equal(timers.size,0);

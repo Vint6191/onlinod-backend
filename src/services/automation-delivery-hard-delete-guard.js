@@ -19,6 +19,49 @@ function isSfsFollowProof(row) {
   return row?.moduleKey === SFS_MODULE_KEY && row?.actionType === SFS_FOLLOW_TARGET_ACTION_TYPE;
 }
 
+function isBumpSendProof(row) {
+  return row?.moduleKey === "bumps" && row?.actionType === "SEND_MESSAGE";
+}
+
+// Callers that delete must hold the model write fence through this check and
+// DELETE. The fan pointer and cleanup source id identify the original episode;
+// a copied cleanup payload is not independent authority to delete its message.
+async function findProtectedBumpSendIds({ db, rows = [] } = {}) {
+  if (!Array.isArray(rows) || rows.length > 500) throw new TypeError("Invalid bounded Bump proof selection");
+  const relevant = rows.filter(isBumpSendProof);
+  const protectedIds = new Set();
+  const manifest = [];
+  for (const row of relevant) {
+    if (!clean(row.id) || !clean(row.agencyId) || !clean(row.creatorId) || !clean(row.fanId) || !db?.$queryRawUnsafe) {
+      protectedIds.add(row.id);
+    } else {
+      manifest.push({ id: row.id, agencyId: row.agencyId, creatorId: row.creatorId, fanId: row.fanId });
+    }
+  }
+  if (!manifest.length) return protectedIds;
+  // OFFSET 0 preserves the correlated indexed probes. Without it PostgreSQL
+  // can replace EXISTS with a hashed subplan scanning every fan state.
+  const held = await db.$queryRawUnsafe(`
+    SELECT s.id FROM jsonb_to_recordset($1::jsonb)
+      AS s(id text, "agencyId" text, "creatorId" text, "fanId" text)
+    WHERE EXISTS (
+      SELECT 1 FROM "AutomationBumpFanState" f
+      WHERE f."agencyId"=s."agencyId" AND f."creatorId"=s."creatorId" AND f."fanId"=s."fanId"
+        AND f."pendingDeliveryId"=s.id OFFSET 0
+    ) OR EXISTS (
+      SELECT 1 FROM "AutomationDelivery" c
+      WHERE c."agencyId"=s."agencyId" AND c."creatorId"=s."creatorId" AND c."fanId"=s."fanId"
+        AND c."moduleKey"='bumps' AND c."actionType"='DELETE_MESSAGE' AND c."originKind"='AUTOMATION'
+        AND c."payload"->>'sourceDeliveryId'=s.id
+        AND (c."status" NOT IN ('COMPLETED','FAILED','SKIPPED','CANCELED')
+          OR c."failureCategory"='OUTCOME_UNKNOWN_RECONCILE'
+          OR c."failureCode"='outcome_unresolved_do_not_retry'
+          OR c."result"->>'outcomeState' IN ('RECONCILE_REQUIRED','UNRESOLVED_DO_NOT_RETRY')) OFFSET 0
+    )`, JSON.stringify(manifest));
+  for (const row of held) protectedIds.add(row.id);
+  return protectedIds;
+}
+
 function sfsCandidateId(row) {
   return clean(object(row?.payload).candidateId);
 }
@@ -41,10 +84,11 @@ function candidateNoLongerNeedsFollowProof(candidate, row) {
     && clean(metadata.followEffectDeliveryId) === clean(row?.id);
 }
 
-/** Retention preserves current MASS debt and unresolved SFS cleanup/proofs. */
+/** Retention preserves current MASS debt and live SFS/Bump cleanup proofs. */
 async function partitionAutomationDeliveryHardDeleteCandidates({ db, rows = [] } = {}) {
   const all = Array.isArray(rows) ? rows.filter(Boolean) : [];
-  const protectedDebt = row => hasMassCurrentDebt(row) || (cleanup.isCleanup(row) && !cleanup.isSettledCleanup(row));
+  const bumpProtected = await findProtectedBumpSendIds({ db, rows: all });
+  const protectedDebt = row => bumpProtected.has(row.id) || hasMassCurrentDebt(row) || (cleanup.isCleanup(row) && !cleanup.isSettledCleanup(row));
   const massProtected = all.filter(protectedDebt);
   const remaining = all.filter(row => !protectedDebt(row));
   const input = remaining;
@@ -97,6 +141,8 @@ async function partitionAutomationDeliveryHardDeleteCandidates({ db, rows = [] }
 }
 
 module.exports = {
+  isBumpSendProof,
+  findProtectedBumpSendIds,
   isSfsFollowProof,
   sfsCandidateId,
   candidateNoLongerNeedsFollowProof,

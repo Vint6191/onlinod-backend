@@ -62,12 +62,12 @@ test("Phase3 hard-delete guard fails closed for malformed SFS proof and missing 
   const malformed = follow({ id: "malformed", payload: {} });
   const ordinary = { id: "ordinary", moduleKey: "bumps", actionType: "SEND_MESSAGE" };
   const unavailable = await partitionAutomationDeliveryHardDeleteCandidates({ db: {}, rows: [malformed, ordinary] });
-  assert.deepEqual(unavailable.deletable, [ordinary]);
-  assert.deepEqual(unavailable.protected, [malformed]);
+  assert.deepEqual(unavailable.deletable, []);
+  assert.deepEqual(unavailable.protected, [ordinary, malformed]);
 
   const db = { sfsTargetCandidate: { findMany: async () => [] } };
   const missing = await partitionAutomationDeliveryHardDeleteCandidates({ db, rows: [follow(), malformed, ordinary] });
-  assert.deepEqual(missing.deletable.map((row) => row.id), ["follow-1", "ordinary"]);
-  assert.deepEqual(missing.protected.map((row) => row.id), ["malformed"]);
+  assert.deepEqual(missing.deletable.map((row) => row.id), ["follow-1"]);
+  assert.deepEqual(missing.protected.map((row) => row.id), ["ordinary", "malformed"]);
 });
 
