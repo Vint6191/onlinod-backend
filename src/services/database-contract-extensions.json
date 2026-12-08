@@ -1,5 +1,5 @@
 {
-  "version": "nod_current_v49_causal_vault_bump",
+  "version": "nod_current_v50_attempt_outcomes",
   "migrations": [
     {
       "migration": "20261014000000_notification_source_ledger",
@@ -220,6 +220,14 @@
     {
       "migration": "20261203170100_bump_causal_facts",
       "checksum": "dc1e43229856d146479f396d861f685439cbc6c2599d5b0f74d19880a9922467"
+    },
+    {
+      "migration": "20261203210000_bump_potential_effects",
+      "checksum": "26523bda33ff9e499d3e1af7c395ddd354f93e0292603e7e618d5d98a8d453c4"
+    },
+    {
+      "migration": "20261203210100_mass_late_warnings",
+      "checksum": "d515031f2e73bd00d3db6fa063249429a04f6f42b6cfd91ae919f43efe0a3c68"
     }
   ],
   "extension": {
@@ -450,6 +458,26 @@
       },
       {
         "name": "VaultFolderPair",
+        "persistence": "p"
+      },
+      {
+        "name": "AutomationBumpPotentialEffect",
+        "persistence": "p"
+      },
+      {
+        "name": "MassIntentReplacement",
+        "persistence": "p"
+      },
+      {
+        "name": "MassLateReceiptFact",
+        "persistence": "p"
+      },
+      {
+        "name": "MassLateReceiptWarning",
+        "persistence": "p"
+      },
+      {
+        "name": "MassWriteAttempt",
         "persistence": "p"
       }
     ],
@@ -5309,6 +5337,422 @@
         "udt_name": "timestamp",
         "is_nullable": "NO",
         "column_default": "CURRENT_TIMESTAMP"
+      },
+      {
+        "table": "AutomationBumpPotentialEffect",
+        "name": "deliveryId",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "AutomationBumpPotentialEffect",
+        "name": "writeCommitRevision",
+        "data_type": "integer",
+        "udt_name": "int4",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "AutomationBumpPotentialEffect",
+        "name": "agencyId",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "AutomationBumpPotentialEffect",
+        "name": "creatorId",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "AutomationBumpPotentialEffect",
+        "name": "fanId",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "AutomationBumpPotentialEffect",
+        "name": "templateId",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "YES",
+        "column_default": null
+      },
+      {
+        "table": "AutomationBumpPotentialEffect",
+        "name": "anchorAt",
+        "data_type": "timestamp without time zone",
+        "udt_name": "timestamp",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "AutomationBumpPotentialEffect",
+        "name": "anchorSource",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "AutomationBumpPotentialEffect",
+        "name": "holdUntil",
+        "data_type": "timestamp without time zone",
+        "udt_name": "timestamp",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "AutomationBumpPotentialEffect",
+        "name": "templateHoldUntil",
+        "data_type": "timestamp without time zone",
+        "udt_name": "timestamp",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "AutomationBumpPotentialEffect",
+        "name": "resolution",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "YES",
+        "column_default": null
+      },
+      {
+        "table": "AutomationBumpPotentialEffect",
+        "name": "resolvedAt",
+        "data_type": "timestamp without time zone",
+        "udt_name": "timestamp",
+        "is_nullable": "YES",
+        "column_default": null
+      },
+      {
+        "table": "AutomationBumpPotentialEffect",
+        "name": "createdAt",
+        "data_type": "timestamp without time zone",
+        "udt_name": "timestamp",
+        "is_nullable": "NO",
+        "column_default": "CURRENT_TIMESTAMP"
+      },
+      {
+        "table": "MassIntentReplacement",
+        "name": "id",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "MassIntentReplacement",
+        "name": "agencyId",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "MassIntentReplacement",
+        "name": "creatorId",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "MassIntentReplacement",
+        "name": "oldWriteId",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "MassIntentReplacement",
+        "name": "oldWriteCommitRevision",
+        "data_type": "integer",
+        "udt_name": "int4",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "MassIntentReplacement",
+        "name": "replacementWriteId",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "MassIntentReplacement",
+        "name": "oldDispatchId",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "YES",
+        "column_default": null
+      },
+      {
+        "table": "MassIntentReplacement",
+        "name": "replacementDispatchId",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "YES",
+        "column_default": null
+      },
+      {
+        "table": "MassIntentReplacement",
+        "name": "oldKind",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "MassIntentReplacement",
+        "name": "replacementKind",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "MassIntentReplacement",
+        "name": "unknownClosedAt",
+        "data_type": "timestamp without time zone",
+        "udt_name": "timestamp",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "MassIntentReplacement",
+        "name": "replacementCreatedAt",
+        "data_type": "timestamp without time zone",
+        "udt_name": "timestamp",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "MassIntentReplacement",
+        "name": "recordedAt",
+        "data_type": "timestamp without time zone",
+        "udt_name": "timestamp",
+        "is_nullable": "NO",
+        "column_default": "(clock_timestamp() AT TIME ZONE 'UTC'::text)"
+      },
+      {
+        "table": "MassLateReceiptFact",
+        "name": "id",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "MassLateReceiptFact",
+        "name": "agencyId",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "MassLateReceiptFact",
+        "name": "creatorId",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "MassLateReceiptFact",
+        "name": "oldWriteId",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "MassLateReceiptFact",
+        "name": "oldWriteCommitRevision",
+        "data_type": "integer",
+        "udt_name": "int4",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "MassLateReceiptFact",
+        "name": "replacementWriteId",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "MassLateReceiptFact",
+        "name": "replacementWriteCommitRevision",
+        "data_type": "integer",
+        "udt_name": "int4",
+        "is_nullable": "YES",
+        "column_default": null
+      },
+      {
+        "table": "MassLateReceiptFact",
+        "name": "queueId",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "MassLateReceiptFact",
+        "name": "detectedAt",
+        "data_type": "timestamp without time zone",
+        "udt_name": "timestamp",
+        "is_nullable": "NO",
+        "column_default": "(clock_timestamp() AT TIME ZONE 'UTC'::text)"
+      },
+      {
+        "table": "MassLateReceiptFact",
+        "name": "viewedAt",
+        "data_type": "timestamp without time zone",
+        "udt_name": "timestamp",
+        "is_nullable": "YES",
+        "column_default": null
+      },
+      {
+        "table": "MassLateReceiptFact",
+        "name": "viewedByUserId",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "YES",
+        "column_default": null
+      },
+      {
+        "table": "MassLateReceiptFact",
+        "name": "viewedByMemberId",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "YES",
+        "column_default": null
+      },
+      {
+        "table": "MassLateReceiptFact",
+        "name": "viewedByDeviceId",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "YES",
+        "column_default": null
+      },
+      {
+        "table": "MassLateReceiptWarning",
+        "name": "factId",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "MassWriteAttempt",
+        "name": "writeId",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "MassWriteAttempt",
+        "name": "writeCommitRevision",
+        "data_type": "integer",
+        "udt_name": "int4",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "MassWriteAttempt",
+        "name": "agencyId",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "MassWriteAttempt",
+        "name": "creatorId",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "MassWriteAttempt",
+        "name": "kind",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "MassWriteAttempt",
+        "name": "binding",
+        "data_type": "jsonb",
+        "udt_name": "jsonb",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "MassWriteAttempt",
+        "name": "writeCommitAt",
+        "data_type": "timestamp without time zone",
+        "udt_name": "timestamp",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "MassWriteAttempt",
+        "name": "tokenHashes",
+        "data_type": "ARRAY",
+        "udt_name": "_text",
+        "is_nullable": "NO",
+        "column_default": "'{}'::text[]"
+      },
+      {
+        "table": "MassWriteAttempt",
+        "name": "observation",
+        "data_type": "jsonb",
+        "udt_name": "jsonb",
+        "is_nullable": "YES",
+        "column_default": null
+      },
+      {
+        "table": "MassWriteAttempt",
+        "name": "receipt",
+        "data_type": "jsonb",
+        "udt_name": "jsonb",
+        "is_nullable": "YES",
+        "column_default": null
+      },
+      {
+        "table": "MassWriteAttempt",
+        "name": "acknowledgement",
+        "data_type": "jsonb",
+        "udt_name": "jsonb",
+        "is_nullable": "YES",
+        "column_default": null
+      },
+      {
+        "table": "MassWriteAttempt",
+        "name": "settledAt",
+        "data_type": "timestamp without time zone",
+        "udt_name": "timestamp",
+        "is_nullable": "YES",
+        "column_default": null
       }
     ],
     "enums": [],
@@ -5513,6 +5957,21 @@
         "name": "onlinod_vault_observation_immutable",
         "args": "",
         "hash": "79ea9e8fc2d2c5db37b098b815e19b31dc782c47f3c5936ae8da72e294f3b77a"
+      },
+      {
+        "name": "enforce_bump_potential_effect_identity",
+        "args": "",
+        "hash": "76133bca05aeadf43183e83d5094c066174f4ef129e0a3a4000db51c060b9402"
+      },
+      {
+        "name": "mass_late_history_immutable",
+        "args": "",
+        "hash": "025c88dad1d5640d945c98a029342e0073369c43a3a92936b714b972377c40d1"
+      },
+      {
+        "name": "mass_write_attempt_immutable",
+        "args": "",
+        "hash": "c26ff469e2072a2d76aa7b39142199effbe0617a3ff6bba6539dc5c62ca43907"
       }
     ],
     "triggers": [
@@ -6091,6 +6550,38 @@
         "definition": "CREATE TRIGGER onlinod_vault_observation_immutable BEFORE UPDATE ON public.\"VaultFolderObservation\" FOR EACH ROW EXECUTE FUNCTION onlinod_vault_observation_immutable()",
         "args": "",
         "function": "onlinod_vault_observation_immutable"
+      },
+      {
+        "table": "AutomationBumpPotentialEffect",
+        "name": "AutomationBumpPotentialEffect_identity_guard",
+        "type": 19,
+        "definition": "CREATE TRIGGER \"AutomationBumpPotentialEffect_identity_guard\" BEFORE UPDATE ON public.\"AutomationBumpPotentialEffect\" FOR EACH ROW EXECUTE FUNCTION enforce_bump_potential_effect_identity()",
+        "args": "",
+        "function": "enforce_bump_potential_effect_identity"
+      },
+      {
+        "table": "MassIntentReplacement",
+        "name": "MassIntentReplacement_immutable",
+        "type": 27,
+        "definition": "CREATE TRIGGER \"MassIntentReplacement_immutable\" BEFORE DELETE OR UPDATE ON public.\"MassIntentReplacement\" FOR EACH ROW EXECUTE FUNCTION mass_late_history_immutable()",
+        "args": "",
+        "function": "mass_late_history_immutable"
+      },
+      {
+        "table": "MassLateReceiptFact",
+        "name": "MassLateReceiptFact_immutable",
+        "type": 27,
+        "definition": "CREATE TRIGGER \"MassLateReceiptFact_immutable\" BEFORE DELETE OR UPDATE ON public.\"MassLateReceiptFact\" FOR EACH ROW EXECUTE FUNCTION mass_late_history_immutable()",
+        "args": "",
+        "function": "mass_late_history_immutable"
+      },
+      {
+        "table": "MassWriteAttempt",
+        "name": "MassWriteAttempt_immutable",
+        "type": 27,
+        "definition": "CREATE TRIGGER \"MassWriteAttempt_immutable\" BEFORE DELETE OR UPDATE ON public.\"MassWriteAttempt\" FOR EACH ROW EXECUTE FUNCTION mass_write_attempt_immutable()",
+        "args": "",
+        "function": "mass_write_attempt_immutable"
       }
     ],
     "constraints": [
@@ -7565,6 +8056,166 @@
         "deferrable": false,
         "deferred": false,
         "definition": "CHECK ((revision >= 0))"
+      },
+      {
+        "table": "AutomationBumpPotentialEffect",
+        "name": "AutomationBumpPotentialEffect_anchorSource_check",
+        "type": "c",
+        "deferrable": false,
+        "deferred": false,
+        "definition": "CHECK ((\"anchorSource\" = ANY (ARRAY['GRANT_VALID_UNTIL'::text, 'LEGACY_FIRST_UNKNOWN'::text])))"
+      },
+      {
+        "table": "AutomationBumpPotentialEffect",
+        "name": "AutomationBumpPotentialEffect_check",
+        "type": "c",
+        "deferrable": false,
+        "deferred": false,
+        "definition": "CHECK (((\"holdUntil\" >= \"anchorAt\") AND (\"templateHoldUntil\" >= \"anchorAt\")))"
+      },
+      {
+        "table": "AutomationBumpPotentialEffect",
+        "name": "AutomationBumpPotentialEffect_check1",
+        "type": "c",
+        "deferrable": false,
+        "deferred": false,
+        "definition": "CHECK (((resolution IS NULL) = (\"resolvedAt\" IS NULL)))"
+      },
+      {
+        "table": "AutomationBumpPotentialEffect",
+        "name": "AutomationBumpPotentialEffect_pkey",
+        "type": "p",
+        "deferrable": false,
+        "deferred": false,
+        "definition": "PRIMARY KEY (\"deliveryId\", \"writeCommitRevision\")"
+      },
+      {
+        "table": "AutomationBumpPotentialEffect",
+        "name": "AutomationBumpPotentialEffect_resolution_check",
+        "type": "c",
+        "deferrable": false,
+        "deferred": false,
+        "definition": "CHECK ((resolution = ANY (ARRAY['PROVEN_SUCCESS'::text, 'PROVEN_NO_EFFECT'::text])))"
+      },
+      {
+        "table": "AutomationBumpPotentialEffect",
+        "name": "AutomationBumpPotentialEffect_writeCommitRevision_check",
+        "type": "c",
+        "deferrable": false,
+        "deferred": false,
+        "definition": "CHECK ((\"writeCommitRevision\" > 0))"
+      },
+      {
+        "table": "MassIntentReplacement",
+        "name": "MassIntentReplacement_attempt_key",
+        "type": "u",
+        "deferrable": false,
+        "deferred": false,
+        "definition": "UNIQUE (\"oldWriteId\", \"oldWriteCommitRevision\", \"replacementWriteId\")"
+      },
+      {
+        "table": "MassIntentReplacement",
+        "name": "MassIntentReplacement_check",
+        "type": "c",
+        "deferrable": false,
+        "deferred": false,
+        "definition": "CHECK ((\"oldWriteId\" <> \"replacementWriteId\"))"
+      },
+      {
+        "table": "MassIntentReplacement",
+        "name": "MassIntentReplacement_check1",
+        "type": "c",
+        "deferrable": false,
+        "deferred": false,
+        "definition": "CHECK (((\"oldKind\" = ANY (ARRAY['MASS_QUEUE_CREATE'::text, 'MASS_NATIVE_QUEUE_CREATE'::text])) AND (\"replacementKind\" = ANY (ARRAY['MASS_QUEUE_CREATE'::text, 'MASS_NATIVE_QUEUE_CREATE'::text]))))"
+      },
+      {
+        "table": "MassIntentReplacement",
+        "name": "MassIntentReplacement_oldWriteCommitRevision_check",
+        "type": "c",
+        "deferrable": false,
+        "deferred": false,
+        "definition": "CHECK ((\"oldWriteCommitRevision\" > 0))"
+      },
+      {
+        "table": "MassIntentReplacement",
+        "name": "MassIntentReplacement_pkey",
+        "type": "p",
+        "deferrable": false,
+        "deferred": false,
+        "definition": "PRIMARY KEY (id)"
+      },
+      {
+        "table": "MassLateReceiptFact",
+        "name": "MassLateReceiptFact_check",
+        "type": "c",
+        "deferrable": false,
+        "deferred": false,
+        "definition": "CHECK ((((\"viewedAt\" IS NULL) AND (\"viewedByUserId\" IS NULL) AND (\"viewedByMemberId\" IS NULL) AND (\"viewedByDeviceId\" IS NULL)) OR ((\"viewedAt\" IS NOT NULL) AND (\"viewedByUserId\" IS NOT NULL) AND (\"viewedByMemberId\" IS NOT NULL) AND (\"viewedByDeviceId\" IS NOT NULL))))"
+      },
+      {
+        "table": "MassLateReceiptFact",
+        "name": "MassLateReceiptFact_id_fkey",
+        "type": "f",
+        "deferrable": false,
+        "deferred": false,
+        "definition": "FOREIGN KEY (id) REFERENCES \"MassIntentReplacement\"(id) ON DELETE RESTRICT"
+      },
+      {
+        "table": "MassLateReceiptFact",
+        "name": "MassLateReceiptFact_pkey",
+        "type": "p",
+        "deferrable": false,
+        "deferred": false,
+        "definition": "PRIMARY KEY (id)"
+      },
+      {
+        "table": "MassLateReceiptWarning",
+        "name": "MassLateReceiptWarning_factId_fkey",
+        "type": "f",
+        "deferrable": false,
+        "deferred": false,
+        "definition": "FOREIGN KEY (\"factId\") REFERENCES \"MassLateReceiptFact\"(id) ON DELETE RESTRICT"
+      },
+      {
+        "table": "MassLateReceiptWarning",
+        "name": "MassLateReceiptWarning_pkey",
+        "type": "p",
+        "deferrable": false,
+        "deferred": false,
+        "definition": "PRIMARY KEY (\"factId\")"
+      },
+      {
+        "table": "MassWriteAttempt",
+        "name": "MassWriteAttempt_check",
+        "type": "c",
+        "deferrable": false,
+        "deferred": false,
+        "definition": "CHECK ((((receipt IS NULL) AND (acknowledgement IS NULL) AND (\"settledAt\" IS NULL)) OR ((receipt IS NOT NULL) AND (acknowledgement IS NOT NULL) AND (\"settledAt\" IS NOT NULL))))"
+      },
+      {
+        "table": "MassWriteAttempt",
+        "name": "MassWriteAttempt_kind_check",
+        "type": "c",
+        "deferrable": false,
+        "deferred": false,
+        "definition": "CHECK ((kind = ANY (ARRAY['MASS_QUEUE_CREATE'::text, 'MASS_QUEUE_CANCEL'::text, 'MASS_NATIVE_QUEUE_CREATE'::text, 'MASS_NATIVE_QUEUE_CANCEL'::text])))"
+      },
+      {
+        "table": "MassWriteAttempt",
+        "name": "MassWriteAttempt_pkey",
+        "type": "p",
+        "deferrable": false,
+        "deferred": false,
+        "definition": "PRIMARY KEY (\"writeId\", \"writeCommitRevision\")"
+      },
+      {
+        "table": "MassWriteAttempt",
+        "name": "MassWriteAttempt_writeCommitRevision_check",
+        "type": "c",
+        "deferrable": false,
+        "deferred": false,
+        "definition": "CHECK ((\"writeCommitRevision\" > 0))"
       }
     ],
     "indexes": [
@@ -9257,6 +9908,114 @@
         "unique": true,
         "keys": "1 2 3 4",
         "options": "0 0 0 0",
+        "expressions": null,
+        "predicate": null
+      },
+      {
+        "table": "AutomationBumpPotentialEffect",
+        "name": "AutomationBumpPotentialEffect_cleanup_idx",
+        "unique": false,
+        "keys": "0",
+        "options": "0",
+        "expressions": "GREATEST(\"holdUntil\", \"templateHoldUntil\", COALESCE(\"resolvedAt\", \"anchorAt\"))",
+        "predicate": null
+      },
+      {
+        "table": "AutomationBumpPotentialEffect",
+        "name": "AutomationBumpPotentialEffect_fan_idx",
+        "unique": false,
+        "keys": "3 4 5",
+        "options": "0 0 0",
+        "expressions": null,
+        "predicate": "(resolution IS NULL)"
+      },
+      {
+        "table": "AutomationBumpPotentialEffect",
+        "name": "AutomationBumpPotentialEffect_pkey",
+        "unique": true,
+        "keys": "1 2",
+        "options": "0 0",
+        "expressions": null,
+        "predicate": null
+      },
+      {
+        "table": "MassIntentReplacement",
+        "name": "MassIntentReplacement_attempt_key",
+        "unique": true,
+        "keys": "4 5 6",
+        "options": "0 0 0",
+        "expressions": null,
+        "predicate": null
+      },
+      {
+        "table": "MassIntentReplacement",
+        "name": "MassIntentReplacement_pkey",
+        "unique": true,
+        "keys": "1",
+        "options": "0",
+        "expressions": null,
+        "predicate": null
+      },
+      {
+        "table": "MassIntentReplacement",
+        "name": "MassIntentReplacement_scope_idx",
+        "unique": false,
+        "keys": "2 3 4 5",
+        "options": "0 0 0 0",
+        "expressions": null,
+        "predicate": null
+      },
+      {
+        "table": "MassLateReceiptFact",
+        "name": "MassLateReceiptFact_pkey",
+        "unique": true,
+        "keys": "1",
+        "options": "0",
+        "expressions": null,
+        "predicate": null
+      },
+      {
+        "table": "MassLateReceiptFact",
+        "name": "MassLateReceiptFact_scope_idx",
+        "unique": false,
+        "keys": "2 3 9 1",
+        "options": "0 0 3 3",
+        "expressions": null,
+        "predicate": null
+      },
+      {
+        "table": "MassLateReceiptFact",
+        "name": "MassLateReceiptFact_viewed_idx",
+        "unique": false,
+        "keys": "10 1",
+        "options": "0 0",
+        "expressions": null,
+        "predicate": "(\"viewedAt\" IS NOT NULL)"
+      },
+      {
+        "table": "MassLateReceiptWarning",
+        "name": "MassLateReceiptWarning_pkey",
+        "unique": true,
+        "keys": "1",
+        "options": "0",
+        "expressions": null,
+        "predicate": null
+      },
+      {
+        "table": "MassWriteAttempt",
+        "name": "MassWriteAttempt_pkey",
+        "unique": true,
+        "keys": "1 2",
+        "options": "0 0",
+        "expressions": null,
+        "predicate": null
+      },
+      {
+        "table": "MassWriteAttempt",
+        "name": "MassWriteAttempt_scope_idx",
+        "unique": false,
+        "keys": "3 4 7 1 2",
+        "options": "0 0 3 0 0",
         "expressions": null,
         "predicate": null
       }

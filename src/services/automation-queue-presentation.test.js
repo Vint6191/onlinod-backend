@@ -13,7 +13,7 @@ test('Automation queue returns outcome evidence and retains origin, scope and pa
   } };
   const module = { exports: {} };
   vm.runInNewContext(fs.readFileSync(require.resolve('./automation-action-delivery-service'), 'utf8'), {
-    module, exports: module.exports, console, require: name => name === '../prisma' ? prisma : name === 'node:crypto' ? require(name) : {},
+    module, exports: module.exports, console, require: name => name === '../prisma' ? prisma : name === 'node:crypto' || name === './bump-potential-effect-service' ? require(name) : {},
   });
   const response = await module.exports.listActionDeliveries({ agencyId: 'agency', creatorIds: ['a'], status: 'FAILED', offset: 20, limit: 1 });
   assert.equal(response.items[0].failureCategory, 'OUTCOME_UNKNOWN_RECONCILE');

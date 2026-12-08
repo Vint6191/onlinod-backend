@@ -9,6 +9,7 @@ const { PROTOCOL, PAGE_SIZE, MAX_ITEMS, OBSERVATION_TTL_MS, RETIREMENT_ACCEPT_MS
 const root = input => input.db || require("../prisma");
 const hash = value => crypto.createHash("sha256").update(JSON.stringify(value)).digest("hex");
 const options = { timeout: 15000, maxWait: 5000, deadlineMs: 40000, maxAttempts: 3 };
+const massLateReceipts = require("./mass-late-receipt-service");
 const iso = value => value ? new Date(value).toISOString() : null;
 
 function identity(input) {
@@ -222,6 +223,7 @@ async function releaseMassRetirement(input) {
 }
 async function runMassObservationRetention({ db = require("../prisma") } = {}) {
   return runDbTransaction(db, async tx => {
+    await massLateReceipts.cleanupWarningsTx(tx);
     const [row] = await tx.$queryRawUnsafe(`SELECT "id" FROM "MassQueueObservation" WHERE "retainUntil"<(clock_timestamp() AT TIME ZONE 'UTC') ORDER BY "retainUntil","id" LIMIT 1 FOR UPDATE SKIP LOCKED`);
     if (!row) return { processed: 0 };
     await tx.$executeRawUnsafe(`UPDATE "MassQueueObservation" SET "status"='EXPIRED' WHERE "id"=$1`, row.id);
@@ -271,6 +273,22 @@ async function listMassRetirementState(input) {
   const creators = rows.slice(0, 50).map(row => ({ ...row, prepared: row.prepared === true }));
   return { ok: true, canManage: true, creators, hasMore: rows.length > 50, nextCursor: rows.length > 50 ? creators.at(-1).creatorId : null };
 }
+async function listMassLateReceiptWarnings(input) {
+  const actor = identity({ ...input, purpose: "BROWSE" });
+  return runDbTransaction(root(input), async db => {
+    await lockScope(db, actor);
+    return massLateReceipts.listWarningsTx(db, { ...actor, limit: input.limit, cursor: input.cursor });
+  }, options);
+}
+async function markMassLateReceiptWarningViewed(input) {
+  const actor = identity({ ...input, purpose: "BROWSE" });
+  if (typeof input.warningId !== "string" || !/^[a-f0-9]{64}$/.test(input.warningId)) throw error("MASS_WARNING_ID_INVALID", "A valid warning id is required", 400);
+  return runDbTransaction(root(input), async db => {
+    await lockScope(db, actor);
+    return massLateReceipts.viewWarningTx(db, { ...actor, warningId: input.warningId });
+  }, options);
+}
+
 async function listNativeMassOperationHistory(input) {
   // A history read always requires MASS access; retirement permissions cannot
   // be used to read another product's operation history.
@@ -290,24 +308,48 @@ async function listNativeMassOperationHistory(input) {
     await lockScope(db, actor);
     // Project only display facts. Never return payload, request identity or
     // settlement capabilities held in the result JSON.
-    const rows = await db.$queryRawUnsafe(`SELECT "id", "actionType", "status", "failureCode", "remoteTargetId", "targetId",
-      "result"->>'outcomeState' AS "storedOutcome", "result"->'providerStatus' AS "providerStatus",
-      "createdAt", "updatedAt", "finishedAt" FROM "AutomationDelivery"
-      WHERE "agencyId"=$1 AND "creatorId"=$2 AND "actionType" IN ('MASS_NATIVE_QUEUE_CREATE','MASS_NATIVE_QUEUE_CANCEL')
-        AND ($3::timestamp IS NULL OR ("updatedAt","id") < ($3::timestamp,$4::text))
-      ORDER BY "updatedAt" DESC,"id" DESC LIMIT $5`, actor.agencyId, actor.creatorId, cursor ? new Date(cursor.at) : null, cursor?.id || null, limit + 1);
+    const rows = await db.$queryRawUnsafe(`WITH history AS (
+      SELECT d."id",d."writeCommitRevision",d."actionType",d."status",d."failureCode",d."remoteTargetId",d."targetId",
+        COALESCE(a."receipt"->>'outcome',a."observation"->>'outcome',d."result"->>'outcomeState') AS "storedOutcome",
+        COALESCE(a."receipt"->'providerStatus',a."observation"->'providerStatus',d."result"->'providerStatus') AS "providerStatus", d."result"->'possibleDuplicate' AS "possibleDuplicate",
+        d."createdAt",d."updatedAt",d."finishedAt"
+      FROM "AutomationDelivery" d LEFT JOIN "MassWriteAttempt" a ON a."writeId"=d."id" AND a."writeCommitRevision"=d."writeCommitRevision"
+      WHERE d."agencyId"=$1 AND d."creatorId"=$2
+        AND d."actionType" IN ('MASS_NATIVE_QUEUE_CREATE','MASS_NATIVE_QUEUE_CANCEL','MASS_QUEUE_CREATE','MASS_QUEUE_CANCEL')
+        AND (NOT $7::boolean OR d."actionType" IN ('MASS_NATIVE_QUEUE_CREATE','MASS_NATIVE_QUEUE_CANCEL'))
+      UNION ALL
+      SELECT a."writeId",a."writeCommitRevision",a."kind",
+        CASE a."receipt"->>'outcome' WHEN 'PROVEN_SUCCESS' THEN 'COMPLETED' WHEN 'PROVEN_NO_EFFECT' THEN 'FAILED'
+          ELSE COALESCE(a."observation"->>'status','RECONCILE_REQUIRED') END,
+        CASE WHEN a."receipt"->>'outcome'='PROVEN_NO_EFFECT' THEN 'provider_rejected_no_effect' ELSE a."observation"->>'failureCode' END,
+        a."receipt"->>'queueId',a."binding"->>'targetId',
+        COALESCE(a."receipt"->>'outcome',a."observation"->>'outcome','UNKNOWN'),
+        COALESCE(a."receipt"->'providerStatus',a."observation"->'providerStatus'),NULL::jsonb,
+        a."writeCommitAt",COALESCE(a."settledAt",(a."observation"->>'observedAt')::timestamp,a."writeCommitAt"),a."settledAt"
+      FROM "MassWriteAttempt" a LEFT JOIN "AutomationDelivery" d ON d."id"=a."writeId"
+      WHERE a."agencyId"=$1 AND a."creatorId"=$2 AND NOT $7::boolean AND (d."id" IS NULL OR a."writeCommitRevision"<>d."writeCommitRevision")
+    ) SELECT * FROM history WHERE ($3::timestamp IS NULL OR ("updatedAt","id","writeCommitRevision") < ($3::timestamp,$4::text,$6::integer))
+      ORDER BY "updatedAt" DESC,"id" DESC,"writeCommitRevision" DESC LIMIT $5`, actor.agencyId, actor.creatorId,
+      cursor ? new Date(cursor.at) : null, cursor?.id || null, limit + 1, Number.isSafeInteger(cursor?.revision) ? cursor.revision : 2147483647, input.legacyHistory === true);
+    const facts = rows.length ? await db.$queryRawUnsafe(`SELECT "id","oldWriteId","oldWriteCommitRevision","replacementWriteId","replacementWriteCommitRevision","detectedAt","viewedAt","viewedByUserId","viewedByMemberId","viewedByDeviceId"
+      FROM "MassLateReceiptFact" WHERE "agencyId"=$1 AND "creatorId"=$2 AND "oldWriteId"=ANY($3::text[]) ORDER BY "detectedAt","id"`, actor.agencyId, actor.creatorId, rows.slice(0, limit).map(row => row.id)) : [];
     const items = rows.slice(0, limit).map(row => ({
-      writeId: row.id, kind: row.actionType, queueId: row.remoteTargetId || (row.actionType === "MASS_NATIVE_QUEUE_CANCEL" ? row.targetId : null),
+      lateReceiptRelations: facts.filter(fact => fact.oldWriteId === row.id && fact.oldWriteCommitRevision === row.writeCommitRevision).map(fact => ({
+        warningId: fact.id, replacementWriteId: fact.replacementWriteId, replacementWriteCommitRevision: fact.replacementWriteCommitRevision,
+        detectedAt: iso(fact.detectedAt), viewedAt: iso(fact.viewedAt), viewedByUserId: fact.viewedByUserId,
+        viewedByMemberId: fact.viewedByMemberId, viewedByDeviceId: fact.viewedByDeviceId,
+      })),
+      writeId: row.id, writeCommitRevision: Number(row.writeCommitRevision || 0), possibleDuplicate: row.possibleDuplicate === true, kind: row.actionType, queueId: row.remoteTargetId || (["MASS_NATIVE_QUEUE_CANCEL", "MASS_QUEUE_CANCEL"].includes(row.actionType) ? row.targetId : null),
       status: row.status, failureCode: row.failureCode,
       outcome: row.status === "FAILED" && row.failureCode === "provider_rejected_no_effect" && row.storedOutcome === "PROVEN_NO_EFFECT" ? "PROVEN_NO_EFFECT"
         : row.status === "COMPLETED" ? "PROVEN_SUCCESS"
         : row.status === "FAILED" && row.failureCode === "outcome_unresolved_do_not_retry" ? "UNRESOLVED_DO_NOT_RETRY"
-        : ["COMMITTING", "RECONCILE_REQUIRED"].includes(row.status) ? "UNKNOWN" : null,
+        : row.storedOutcome === "UNKNOWN" || ["COMMITTING", "RECONCILE_REQUIRED"].includes(row.status) ? "UNKNOWN" : null,
       providerStatus: Number.isInteger(row.providerStatus) ? row.providerStatus : null,
       createdAt: iso(row.createdAt), updatedAt: iso(row.updatedAt), finishedAt: iso(row.finishedAt),
     }));
     return { ok: true, creatorId: actor.creatorId, items, hasMore: rows.length > limit,
-      nextCursor: rows.length > limit ? Buffer.from(JSON.stringify({ at: items.at(-1).updatedAt, id: items.at(-1).writeId })).toString("base64url") : null };
+      nextCursor: rows.length > limit ? Buffer.from(JSON.stringify({ at: items.at(-1).updatedAt, id: items.at(-1).writeId, revision: items.at(-1).writeCommitRevision })).toString("base64url") : null };
   }, options);
 }
-module.exports = { listNativeMassOperationHistory, beginMassRemoteQueueSnapshot, appendMassRemoteQueueSnapshot, reconcileMassRemoteQueueSnapshot, releaseMassRetirement, runMassObservationRetention, assertMassRetirementRead, listMassRetirementState };
+module.exports = { listMassLateReceiptWarnings, markMassLateReceiptWarningViewed, listNativeMassOperationHistory, beginMassRemoteQueueSnapshot, appendMassRemoteQueueSnapshot, reconcileMassRemoteQueueSnapshot, releaseMassRetirement, runMassObservationRetention, assertMassRetirementRead, listMassRetirementState };

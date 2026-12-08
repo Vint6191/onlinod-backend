@@ -1,4 +1,5 @@
 "use strict";
+const { preserveBumpPotentialEffect, ensureBumpPotentialEffect, resolveBumpPotentialEffect, projectBumpPotentialEffects, cleanupBumpPotentialEffects } = require("./bump-potential-effect-service");
 const { lockSfsDeliveryMutation, lockSfsScope } = require("./sfs-mutation-authority-service");
 async function lockCleanupMutation(db, delivery) {
   if (delivery?.moduleKey === "bumps") return lockSfsScope(db, delivery);
@@ -322,6 +323,7 @@ async function sweepExpiredAutomationLeases(input = new Date()) {
         await tx.fanObservationReadLease.deleteMany({ where: { deliveryId: row.id, leaseRevision: row.leaseRevision } });
       }
       const current = await tx.automationDelivery.findUnique({ where: { id: row.id } });
+      await ensureBumpPotentialEffect({ db: tx, delivery: current });
       await updateModuleCandidateProgress(current, "RECONCILE_REQUIRED", "control_outcome_recovery", tx);
       return true;
     });
@@ -394,6 +396,7 @@ async function sweepExpiredAutomationLeases(input = new Date()) {
         });
       }
       const current = await tx.automationDelivery.findUnique({ where: { id: row.id } });
+      if (mustReconcile) await ensureBumpPotentialEffect({ db: tx, delivery: current });
       await updateModuleCandidateProgress(current, nextStatus, failureCode, tx);
       if (!mustReconcile) {
         if (current?.moduleKey === "bumps" && terminal) await finalizeBumpFailure({ delivery: current, failureCode, retryable: false, db: tx });
@@ -416,6 +419,7 @@ async function sweepExpiredAutomationLeases(input = new Date()) {
   for (const row of stranded) {
     if (reconciliationWindowExpired(row, now)) await terminalizeUnresolved(row, { id: row.id, status: "RECONCILE_REQUIRED", leaseRevision: row.leaseRevision, claimUntil: null });
   }
+  await cleanupBumpPotentialEffects({ db: client });
   return changed;
 }
 
@@ -1289,13 +1293,17 @@ async function releaseUnusedWriteInTransaction({ db, input, system = false }) {
   const stopped = delivery.status === "CANCELED" || delivery.status === "PAUSED" || prior.stopAfterReconciliation === true;
   const closedUnknown = delivery.status === "FAILED" && (delivery.failureCode === "outcome_unresolved_do_not_retry"
     || prior.outcomeState === "UNRESOLVED_DO_NOT_RETRY");
-  const retry = !stopped && (["COMMITTING", "RECONCILE_REQUIRED", "RUNNING"].includes(delivery.status) || closedUnknown);
+  const fanEpisode = delivery.moduleKey === "bumps" && delivery.actionType === "SEND_MESSAGE"
+    ? await db.automationBumpFanState.findUnique({ where: { creatorId_fanId: { creatorId: delivery.creatorId, fanId: delivery.fanId } } }) : null;
+  const supersededBump = fanEpisode && (Number(fanEpisode.sendGeneration) > Number(delivery.generation)
+    || (fanEpisode.pendingDeliveryId && fanEpisode.pendingDeliveryId !== delivery.id));
+  const retry = !stopped && !supersededBump && (["COMMITTING", "RECONCILE_REQUIRED", "RUNNING"].includes(delivery.status) || closedUnknown);
   const status = retry ? "RETRY_SCHEDULED" : delivery.status;
   const changed = await db.automationDelivery.updateMany({
     where: { id: delivery.id, status: delivery.status, writeCommitRevision: input.writeCommitRevision,
       leaseRevision: delivery.leaseRevision },
-    data: { status, writeCommitAt: null, failureCode: retry ? "quota_grant_unused" : delivery.failureCode,
-      failureCategory: null, reportedFailureCategory: null, lastError: retry ? null : delivery.lastError,
+    data: { status, writeCommitAt: null, failureCode: retry || supersededBump ? "quota_grant_unused" : delivery.failureCode,
+      failureCategory: null, reportedFailureCategory: null, lastError: retry || supersededBump ? null : delivery.lastError,
       notBefore: retry ? now : delivery.notBefore, finishedAt: retry ? null : delivery.finishedAt,
       claimedByDeviceId: null, claimedAt: null, claimUntil: null, leaseTokenHash: null,
       leaseRevision: { increment: 1 }, attempts: Math.max(0, delivery.attempts - 1), lastCheckedAt: now,
@@ -1307,6 +1315,7 @@ async function releaseUnusedWriteInTransaction({ db, input, system = false }) {
   if (!changed.count) throw new ActionDeliveryError("DELIVERY_LEASE_STALE", "Delivery changed before unused write recovery");
   if (typeof db.fanObservationReadLease?.deleteMany === "function") await db.fanObservationReadLease.deleteMany({ where: { deliveryId: delivery.id } });
   const current = await db.automationDelivery.findUnique({ where: { id: delivery.id } });
+  await resolveBumpPotentialEffect({ db, delivery: current, resolution: "PROVEN_NO_EFFECT" });
   if (retry) await updateModuleCandidateProgress(current, "RETRY_SCHEDULED", "quota_grant_unused", db);
   return { ok: true, protocol: DAILY_QUOTA_PROTOCOL, decision: "WAITING", code: "quota_grant_unused",
     duplicate: false, deliveryStatus: status, willRetry: status === "RETRY_SCHEDULED", retryAt: retry ? now : null,
@@ -1563,7 +1572,7 @@ async function completeActionDelivery(input) {
     return { ok: true, duplicate: true, delivery };
   }
   const now = new Date();
-  const clientResult = object(input.result);
+  const clientResult = preserveBumpPotentialEffect(delivery, object(input.result));
   const effectTime = buildAutomationEffectTimeEvidence(delivery, clientResult, now);
   const result = preserveCommentSettlement(delivery, preserveMessageSettlement(delivery, sanitizeAutomationSettlementResult(clientResult, effectTime)));
   const outcomeCode = clean(input.outcomeCode, 120) || clean(result.code, 120) || null;
@@ -1671,7 +1680,7 @@ async function failActionDelivery(input) {
   const failureCode = clean(input.failureCode, 120) || "unknown";
   const lastError = clean(input.error, 2000) || failureCode;
   const reportedFailureCategory = normalizeFailureCategory(input.failureCategory);
-  const inputResult = object(input.result);
+  const inputResult = preserveBumpPotentialEffect(delivery, object(input.result));
   const endpointSemantics = automationActionWriteSemantics(delivery.actionType);
   const idempotent = endpointSemantics === "IDEMPOTENT_WRITE";
   const reachedWire = delivery.status === "COMMITTING" || Boolean(delivery.writeCommitAt);
@@ -1719,6 +1728,7 @@ async function failActionDelivery(input) {
     }
     const current = await tx.automationDelivery.findUnique({ where: { id: delivery.id } });
     if (reconcile) {
+      await ensureBumpPotentialEffect({ db: tx, delivery: current });
       await updateModuleCandidateProgress(current, "RECONCILE_REQUIRED", failureCode, tx);
     } else if (retryable) {
       await updateModuleCandidateProgress(current, "RETRY_SCHEDULED", failureCode, tx);
@@ -1814,6 +1824,7 @@ async function listActionDeliveries({ agencyId, creatorId, creatorIds = null, mo
     }),
     prisma.automationDelivery.count({ where }),
   ]);
+  await projectBumpPotentialEffects(prisma, items);
   return { ok: true, items, count, offset: skip, nextOffset: skip + items.length, hasMore: skip + items.length < count };
 }
 

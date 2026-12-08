@@ -18,7 +18,7 @@ function fixture() {
   }};
   const module={exports:{}};
   vm.runInNewContext(fs.readFileSync(require.resolve('./automation-action-delivery-service'),'utf8'),{
-    module,exports:module.exports,console,require:name=>name==='../prisma'?prisma:name==='node:crypto'?require(name):{},
+    module,exports:module.exports,console,require:name=>name==='../prisma'?prisma:name==='node:crypto'||name==='./bump-potential-effect-service'?require(name):{},
   });
   return {read:input=>module.exports.listActionDeliveries({agencyId:'agency',creatorIds:['a'],...input}),calls};
 }

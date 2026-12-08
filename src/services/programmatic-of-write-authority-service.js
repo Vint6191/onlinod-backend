@@ -269,7 +269,7 @@ function massSettlementAcknowledgement(delivery, outcome, queueId = null) {
     writeId: delivery.id, writeCommitRevision: delivery.writeCommitRevision,
     requestKey: native ? object(delivery.payload).nativeRequestKey : delivery.idempotencyKey,
     kind, deviceId: native ? delivery.sourceDeviceId : object(delivery.result).massSettlementDeviceId,
-    outcome,
+    outcome, ...(object(delivery.result).possibleDuplicate === true ? { possibleDuplicate: true } : {}),
     ...(outcome === "PROVEN_SUCCESS" ? { queueId: queueId || delivery.remoteTargetId } : { providerStatus: object(delivery.result).providerStatus }),
   };
 }
@@ -411,6 +411,9 @@ function massIntentTerminalOutcome(delivery) {
   return null;
 }
 
+const massLateReceipts = require("./mass-late-receipt-service");
+const massAttempts = require("./mass-write-attempt-service");
+
 async function reserveMassLogicalIntent(input) {
   const { config } = productKind("MASS_QUEUE_CREATE");
   const agencyId = clean(input.agencyId, 180);
@@ -511,6 +514,7 @@ async function reserveMassLogicalIntent(input) {
       }
       throw error;
     }
+    await massLateReceipts.recordReplacementTx(tx, delivery);
     return { ok: true, replay: false, ownedByThisDevice: true, terminalOutcome: null, canAbandonPrecommit: true, delivery: publicDelivery(delivery) };
   }, { timeout: 30_000 });
 }
@@ -527,9 +531,11 @@ async function getCurrentMassLogicalIntent(input) {
     where: { agencyId, creatorId, actionType: "MASS_QUEUE_CREATE", intentAcknowledgedAt: null },
     orderBy: [{ createdAt: "desc" }, { id: "desc" }],
   });
-  if (!delivery) return { ok: true, intent: null };
+  const warningPage = await massLateReceipts.listWarningsTx(prisma, { agencyId, creatorId });
+  const warningFields = { warnings: warningPage.warnings, warningNextCursor: warningPage.nextCursor };
+  if (!delivery) return { ok: true, intent: null, ...warningFields };
   return {
-    ok: true,
+    ok: true, ...warningFields,
     intent: publicDelivery(delivery),
     terminalOutcome: massIntentTerminalOutcome(delivery),
     ownedByThisDevice: delivery.sourceDeviceId === deviceId,
@@ -649,6 +655,7 @@ async function readBoundNativeMassCommitGrant(input) {
     if (expectedRevision > 0 && Number(delivery.writeCommitRevision) !== expectedRevision) {
       throw new ProgrammaticOfWriteAuthorityError("MASS_NATIVE_COMMIT_REVISION_MISMATCH", "Native MASS preflight commit revision changed before capability minting", 409);
     }
+    await massAttempts.ensureAttempt(tx, delivery);
     if (!mintSettlement) return { delivery, settlement: null };
     const settlement = mintNativeMassSettlementToken();
     const currentResult = object(delivery.result);
@@ -661,6 +668,7 @@ async function readBoundNativeMassCommitGrant(input) {
     if (!changed.count) {
       throw new ProgrammaticOfWriteAuthorityError("MASS_NATIVE_SETTLEMENT_CAPABILITY_RACE", "Native MASS write changed before settlement capability could be attached", 409);
     }
+    await massAttempts.ensureAttempt(tx, delivery, [settlement.hash]);
     return { delivery, settlement };
   }, { timeout: 30_000 });
 }
@@ -784,20 +792,34 @@ async function settleNativeMassWriteProvenNoEffect(input) {
     await lockAutomationWriteCommitFence({ db: tx, agencyId: initial.agencyId, creatorId: initial.creatorId });
     const delivery = await tx.automationDelivery.findUnique({ where: { id: writeId } });
     const result = object(delivery?.result);
-    const hashes = (Array.isArray(result.nativeSettlementTokenHashes) ? result.nativeSettlementTokenHashes : []).map((value) => clean(value, 200)).filter(Boolean);
+    const attempt = await massAttempts.readAttempt(tx, writeId, revision)
+      || (delivery?.writeCommitRevision === revision ? await massAttempts.ensureAttempt(tx, delivery) : null);
+    const hashes = attempt ? attempt.tokenHashes : (Array.isArray(result.nativeSettlementTokenHashes) ? result.nativeSettlementTokenHashes : []).map((value) => clean(value, 200)).filter(Boolean);
     if (!delivery || !hashes.some((hash) => tokenMatches(settlementToken, hash))) throw new ProgrammaticOfWriteAuthorityError("MASS_NATIVE_SETTLEMENT_TOKEN_INVALID", "Native MASS settlement capability is invalid", 403);
     const kind = storedProgrammaticKind(delivery);
+    if (attempt && kind === "MASS_NATIVE_QUEUE_CANCEL" && revision < delivery.writeCommitRevision) {
+      if (attempt.binding.deviceId !== deviceId || attempt.binding.requestKey !== requestKey)
+        throw new ProgrammaticOfWriteAuthorityError("MASS_NATIVE_WRITE_BINDING_MISMATCH", "Native rejection belongs to another saved attempt", 403);
+      const ack = await massAttempts.acceptProof(tx, attempt, { outcome: "PROVEN_NO_EFFECT", providerStatus }, massAttempts.acknowledgement(attempt, "PROVEN_NO_EFFECT", null, providerStatus));
+      return { ...ack, provenNoEffect: true };
+    }
     if (!["MASS_NATIVE_QUEUE_CREATE", "MASS_NATIVE_QUEUE_CANCEL"].includes(kind)
         || delivery.sourceDeviceId !== deviceId || clean(object(delivery.payload).nativeRequestKey, 500) !== requestKey
         || Number(delivery.writeCommitRevision) !== revision) {
       throw new ProgrammaticOfWriteAuthorityError("MASS_NATIVE_WRITE_BINDING_MISMATCH", "Native MASS rejection belongs to another physical request", 403);
     }
-    if (delivery.status === "FAILED" && delivery.failureCode === "provider_rejected_no_effect") return { ok: true, duplicate: true, provenNoEffect: true, ...massSettlementAcknowledgement(delivery, "PROVEN_NO_EFFECT"), delivery: publicDelivery(delivery) };
-    if (!delivery.writeCommitAt) {
+    if (delivery.status === "FAILED" && delivery.failureCode === "provider_rejected_no_effect") {
+      if (Number(result.providerStatus) !== providerStatus) throw new ProgrammaticOfWriteAuthorityError("MASS_ATTEMPT_RECEIPT_CONFLICT", "This physical attempt already has another exact rejection", 409);
+      return { ok: true, duplicate: true, provenNoEffect: true, ...massSettlementAcknowledgement(delivery, "PROVEN_NO_EFFECT"), delivery: publicDelivery(delivery) };
+    }
+    const retiredCurrentCancel = attempt && kind === "MASS_NATIVE_QUEUE_CANCEL" && revision === delivery.writeCommitRevision
+      && !delivery.writeCommitAt && (["RETRY_SCHEDULED", "CLAIMED", "RUNNING", "FAILED"].includes(delivery.status)
+        || (delivery.status === "COMPLETED" && attempt.receipt?.outcome === "PROVEN_SUCCESS"));
+    if (!delivery.writeCommitAt && !retiredCurrentCancel) {
       throw new ProgrammaticOfWriteAuthorityError("MASS_NATIVE_WRITE_BINDING_MISMATCH", "Native MASS rejection belongs to a request that is no longer physically committed", 403);
     }
     const lateUnresolved = delivery.status === "FAILED" && delivery.failureCode === "outcome_unresolved_do_not_retry";
-    if (!["COMMITTING", "RECONCILE_REQUIRED"].includes(String(delivery.status || "")) && !lateUnresolved) {
+    if (!["COMMITTING", "RECONCILE_REQUIRED"].includes(String(delivery.status || "")) && !lateUnresolved && !retiredCurrentCancel) {
       throw new ProgrammaticOfWriteAuthorityError("MASS_NATIVE_WRITE_NOT_SETTLEABLE", `Native MASS write status is ${delivery.status}`, 409);
     }
     const now = new Date();
@@ -814,6 +836,7 @@ async function settleNativeMassWriteProvenNoEffect(input) {
     });
     if (!changed.count) throw new ProgrammaticOfWriteAuthorityError("MASS_NATIVE_SETTLEMENT_RACE", "Native MASS write changed before rejection settlement", 409);
     const settled = await tx.automationDelivery.findUnique({ where: { id: delivery.id } });
+    await massAttempts.acceptProof(tx, attempt, { outcome: "PROVEN_NO_EFFECT", providerStatus }, massAttempts.acknowledgement(attempt, "PROVEN_NO_EFFECT", null, providerStatus));
     return { ok: true, provenNoEffect: true, ...massSettlementAcknowledgement(settled, "PROVEN_NO_EFFECT"), delivery: publicDelivery(settled) };
   }, { timeout: 30_000 });
 }
@@ -841,6 +864,7 @@ async function authorizeNativeMassWrite(input) {
       idempotencyKey, payloadFingerprint, payload: { nativeRequestKey: requestKey, nativeOperation: operation, nativeQueueId: queueId || null },
       targetId: queueId || null, maxAttempts: 1,
     });
+    if (!authority.lease) throw new ProgrammaticOfWriteAuthorityError("PROGRAMMATIC_WRITE_NOT_CLAIMABLE", "Native MASS authority has no active physical lease", 409);
     await startProgrammaticWrite({
       agencyId, userId, memberId, accessEpoch, creatorId, deviceId, kind,
       writeId: authority.delivery.id, leaseToken: authority.lease.token, leaseRevision: authority.lease.revision,
@@ -896,11 +920,24 @@ async function settleNativeMassWriteExact(input, db) {
   if (input.expectedKind && clean(input.expectedKind, 80)?.toUpperCase() !== kind) {
     throw new ProgrammaticOfWriteAuthorityError("MASS_NATIVE_EVENT_KIND_MISMATCH", "Native MASS event kind does not match the durable write", 409);
   }
+  const attempt = await massAttempts.readAttempt(db, writeId, revision)
+    || (delivery.writeCommitRevision === revision ? await massAttempts.ensureAttempt(db, delivery) : null);
+  if (attempt && kind === "MASS_NATIVE_QUEUE_CANCEL" && revision < delivery.writeCommitRevision) {
+    const binding = attempt.binding;
+    if (binding.deviceId !== deviceId || binding.userId !== userId || (memberId && binding.memberId && binding.memberId !== memberId)
+        || binding.requestKey !== requestKey || binding.targetId !== queueId) {
+      throw new ProgrammaticOfWriteAuthorityError("MASS_NATIVE_WRITE_BINDING_MISMATCH", "Receipt does not belong to this saved native cancellation attempt", 403);
+    }
+    return massAttempts.acceptProof(db, attempt, { outcome: "PROVEN_SUCCESS", queueId }, massAttempts.acknowledgement(attempt, "PROVEN_SUCCESS", queueId));
+  }
   if (delivery.sourceDeviceId !== deviceId || delivery.createdByUserId !== userId || (memberId && delivery.leaseMemberId && delivery.leaseMemberId !== memberId)
       || clean(object(delivery.payload).nativeRequestKey, 500) !== requestKey) {
     throw new ProgrammaticOfWriteAuthorityError("MASS_NATIVE_WRITE_BINDING_MISMATCH", "Native MASS response belongs to another request/device/actor", 403);
   }
-  if (Number(delivery.writeCommitRevision) !== revision || !delivery.writeCommitAt) {
+  const retiredCurrentCancel = attempt && kind === "MASS_NATIVE_QUEUE_CANCEL" && revision === delivery.writeCommitRevision
+    && !delivery.writeCommitAt && (["RETRY_SCHEDULED", "CLAIMED", "RUNNING", "FAILED"].includes(delivery.status)
+        || (delivery.status === "COMPLETED" && attempt.receipt?.outcome === "PROVEN_SUCCESS"));
+  if (Number(delivery.writeCommitRevision) !== revision || (!delivery.writeCommitAt && !retiredCurrentCancel)) {
     throw new ProgrammaticOfWriteAuthorityError("MASS_NATIVE_COMMIT_REVISION_MISMATCH", "Native MASS response does not match the granted physical commit permit", 409);
   }
   if (delivery.status === "COMPLETED") {
@@ -908,7 +945,7 @@ async function settleNativeMassWriteExact(input, db) {
     throw new ProgrammaticOfWriteAuthorityError("MASS_NATIVE_TERMINAL_MISMATCH", "Native MASS write already completed with another queue id", 409);
   }
   const lateUnresolved = delivery.status === "FAILED" && delivery.failureCode === "outcome_unresolved_do_not_retry";
-  if (!["COMMITTING", "RECONCILE_REQUIRED"].includes(delivery.status) && !lateUnresolved) {
+  if (!["COMMITTING", "RECONCILE_REQUIRED"].includes(delivery.status) && !lateUnresolved && !retiredCurrentCancel) {
     throw new ProgrammaticOfWriteAuthorityError("MASS_NATIVE_WRITE_NOT_SETTLEABLE", `Native MASS write status is ${delivery.status}`, 409);
   }
   if (kind === "MASS_NATIVE_QUEUE_CANCEL") {
@@ -916,6 +953,7 @@ async function settleNativeMassWriteExact(input, db) {
     if (!expectedQueueId || expectedQueueId !== queueId) throw new ProgrammaticOfWriteAuthorityError("MASS_NATIVE_CANCEL_QUEUE_MISMATCH", "Native MASS cancel response queue id changed after preflight", 409);
   }
   const now = new Date();
+  const possibleDuplicate = await massLateReceipts.recordLateSuccessTx(db, delivery, queueId);
   const changed = await db.automationDelivery.updateMany({
     where: { id: delivery.id, status: delivery.status, writeCommitRevision: revision },
     data: {
@@ -923,7 +961,7 @@ async function settleNativeMassWriteExact(input, db) {
       remoteLifecycleState: isMassQueueCreateKind(kind) ? "PENDING" : "SETTLED",
       remoteTargetId: queueId, remoteLifecycleObservedAt: now,
       remoteSettledAt: isMassQueueCancelKind(kind) ? now : null,
-      result: { ...object(delivery.result), queueId, outcomeState: "PROVEN_SUCCESS", completedAt: now.toISOString(), nativeResponseProof: true },
+      result: { ...object(delivery.result), queueId, outcomeState: "PROVEN_SUCCESS", completedAt: now.toISOString(), nativeResponseProof: true, ...(possibleDuplicate ? { possibleDuplicate: true } : {}) },
       finishedAt: now, claimUntil: null, leaseTokenHash: null, lastCheckedAt: now,
     },
   });
@@ -935,7 +973,9 @@ async function settleNativeMassWriteExact(input, db) {
     });
   }
   const settled = await db.automationDelivery.findUnique({ where: { id: delivery.id } });
-  return { ok: true, ...massSettlementAcknowledgement(settled, "PROVEN_SUCCESS", queueId), delivery: publicDelivery(settled) };
+  const acknowledgement = { ok: true, ...massSettlementAcknowledgement(settled, "PROVEN_SUCCESS", queueId) };
+  await massAttempts.acceptProof(db, attempt, { outcome: "PROVEN_SUCCESS", queueId }, acknowledgement);
+  return { ...acknowledgement, delivery: publicDelivery(settled) };
 }
 
 async function completeNativeMassWrite(input) {
@@ -959,10 +999,23 @@ async function completeMassWriteWithSettlementToken(input) {
     const delivery = await tx.automationDelivery.findUnique({ where: { id: writeId } });
     const result = object(delivery?.result);
     const kind = storedProgrammaticKind(delivery);
+    const attempt = await massAttempts.readAttempt(tx, writeId, revision)
+      || (delivery?.writeCommitRevision === revision ? await massAttempts.ensureAttempt(tx, delivery) : null);
+    if (attempt && kind === "MASS_QUEUE_CANCEL" && revision < delivery.writeCommitRevision) {
+      const binding = attempt.binding;
+      if (binding.kind !== input.kind || binding.deviceId !== input.deviceId || binding.requestKey !== input.requestKey
+          || binding.targetId !== queueId || !attempt.tokenHashes.some(hash => tokenMatches(input.settlementToken, hash))) {
+        throw new ProgrammaticOfWriteAuthorityError("MASS_SETTLEMENT_BINDING_INVALID", "Receipt does not belong to this saved cancellation attempt", 403);
+      }
+      return massAttempts.acceptProof(tx, attempt, { outcome: "PROVEN_SUCCESS", queueId }, massAttempts.acknowledgement(attempt, "PROVEN_SUCCESS", queueId));
+    }
+    const retiredCurrentCancel = attempt && kind === "MASS_QUEUE_CANCEL" && revision === delivery.writeCommitRevision
+      && !delivery.writeCommitAt && (["RETRY_SCHEDULED", "CLAIMED", "RUNNING", "FAILED"].includes(delivery.status)
+        || (delivery.status === "COMPLETED" && attempt.receipt?.outcome === "PROVEN_SUCCESS"));
     if (!delivery || !["MASS_QUEUE_CREATE", "MASS_QUEUE_CANCEL"].includes(kind)
         || !tokenMatches(input.settlementToken, result.massSettlementTokenHash)
         || result.massSettlementDeviceId !== input.deviceId || delivery.idempotencyKey !== input.requestKey
-        || kind !== input.kind || Number(delivery.writeCommitRevision) !== revision || !delivery.writeCommitAt) {
+        || kind !== input.kind || Number(delivery.writeCommitRevision) !== revision || (!delivery.writeCommitAt && !retiredCurrentCancel)) {
       throw new ProgrammaticOfWriteAuthorityError("MASS_SETTLEMENT_BINDING_INVALID", "MASS settlement capability does not match this committed request", 403);
     }
     if (kind === "MASS_QUEUE_CANCEL" && delivery.targetId !== queueId) {
@@ -973,15 +1026,16 @@ async function completeMassWriteWithSettlementToken(input) {
       return { ok: true, duplicate: true, ...massSettlementAcknowledgement(delivery, "PROVEN_SUCCESS", queueId) };
     }
     const lateUnknown = delivery.status === "FAILED" && delivery.failureCode === "outcome_unresolved_do_not_retry";
-    if (!["COMMITTING", "RECONCILE_REQUIRED"].includes(delivery.status) && !lateUnknown) {
+    if (!["COMMITTING", "RECONCILE_REQUIRED"].includes(delivery.status) && !lateUnknown && !retiredCurrentCancel) {
       throw new ProgrammaticOfWriteAuthorityError("MASS_WRITE_NOT_SETTLEABLE", "MASS write is not awaiting a committed response", 409);
     }
     const now = new Date();
+    const possibleDuplicate = await massLateReceipts.recordLateSuccessTx(tx, delivery, queueId);
     await tx.automationDelivery.update({ where: { id: writeId }, data: {
       status: "COMPLETED", failureCode: null, failureCategory: null, lastError: null,
       remoteLifecycleState: kind === "MASS_QUEUE_CREATE" ? "PENDING" : "SETTLED", remoteTargetId: queueId,
       remoteLifecycleObservedAt: now, remoteSettledAt: kind === "MASS_QUEUE_CANCEL" ? now : null,
-      result: { ...result, queueId, outcomeState: "PROVEN_SUCCESS", exactResponseProof: true, completedAt: now.toISOString() },
+      result: { ...result, queueId, outcomeState: "PROVEN_SUCCESS", exactResponseProof: true, completedAt: now.toISOString(), ...(possibleDuplicate ? { possibleDuplicate: true } : {}) },
       finishedAt: now, claimUntil: null, leaseTokenHash: null, lastCheckedAt: now,
     } });
     if (kind === "MASS_QUEUE_CANCEL") await tx.automationDelivery.updateMany({
@@ -989,7 +1043,10 @@ async function completeMassWriteWithSettlementToken(input) {
         OR: [{ remoteLifecycleState: null }, { remoteLifecycleState: { not: "SETTLED" } }] },
       data: { remoteLifecycleState: "SETTLED", remoteLifecycleObservedAt: now, remoteSettledAt: now },
     });
-    return { ok: true, ...massSettlementAcknowledgement(delivery, "PROVEN_SUCCESS", queueId) };
+    const settled = await tx.automationDelivery.findUnique({ where: { id: writeId } });
+    const acknowledgement = { ok: true, ...massSettlementAcknowledgement(settled, "PROVEN_SUCCESS", queueId) };
+    await massAttempts.acceptProof(tx, attempt, { outcome: "PROVEN_SUCCESS", queueId }, acknowledgement);
+    return acknowledgement;
   }, { timeout: 30_000 });
 }
 
@@ -1000,8 +1057,9 @@ async function completeNativeMassWriteWithSettlementToken(input) {
   return runDbTransaction(prisma, async (tx) => {
     const delivery = await tx.automationDelivery.findUnique({ where: { id: writeId } });
     if (!delivery) throw new ProgrammaticOfWriteAuthorityError("MASS_NATIVE_WRITE_NOT_FOUND", "Native MASS write authority was not found", 404);
-    const expectedHashes = (Array.isArray(object(delivery.result).nativeSettlementTokenHashes) ? object(delivery.result).nativeSettlementTokenHashes : [])
-      .map((value) => clean(value, 200)).filter(Boolean);
+    const attempt = await massAttempts.readAttempt(tx, writeId, Number(input.writeCommitRevision));
+    const expectedHashes = attempt ? attempt.tokenHashes : (delivery.writeCommitRevision === Number(input.writeCommitRevision)
+      && Array.isArray(object(delivery.result).nativeSettlementTokenHashes) ? object(delivery.result).nativeSettlementTokenHashes : []);
     if (!expectedHashes.some((expectedHash) => tokenMatches(settlementToken, expectedHash))) {
       throw new ProgrammaticOfWriteAuthorityError("MASS_NATIVE_SETTLEMENT_TOKEN_INVALID", "Native MASS settlement capability is invalid", 403);
     }
@@ -1219,6 +1277,7 @@ async function reserveProgrammaticWrite(input, { db = prisma } = {}) {
         }
         throw error;
       }
+      await massLateReceipts.recordReplacementTx(tx, delivery);
     } else {
       const reconciliation = delivery.status === "RECONCILE_REQUIRED";
       const claimable = reconciliation || ["QUEUED", "RETRY_SCHEDULED", "CLAIMED", "RUNNING"].includes(delivery.status);
@@ -1407,12 +1466,14 @@ async function prepareProgrammaticWrite(input) {
           writeCommitGrantedAt: now.toISOString(), writeCommitLeaseRevision: delivery.leaseRevision,
           ...(customSettlement ? { customManualSettlementTokenHashes: [customSettlement.hash] } : {}),
           ...(massSettlement ? { massSettlementTokenHash: massSettlement.hash, massSettlementDeviceId: input.deviceId } : {}),
+          ...(["MASS_NATIVE_QUEUE_CREATE", "MASS_NATIVE_QUEUE_CANCEL"].includes(storedProgrammaticKind(delivery)) ? { nativeSettlementTokenHashes: [] } : {}),
           ...(receiptBinding ? { exactReceiptBinding: receiptBinding } : {}),
         },
       },
     });
     if (!changed.count) throw new ProgrammaticOfWriteAuthorityError("PROGRAMMATIC_WRITE_COMMIT_PERMIT_STALE", "Programmatic write changed before commit permit", 409);
     delivery = await tx.automationDelivery.findUnique({ where: { id: delivery.id } });
+    await massAttempts.ensureAttempt(tx, delivery);
     if (customSettlement) {
       const attempt = await customAttempts.ensureAttempt(tx, delivery, { tokenHashes: [customSettlement.hash], legacy: false });
       if (!attempt) throw new ProgrammaticOfWriteAuthorityError("CUSTOM_MANUAL_ATTEMPT_HISTORY_REQUIRED", "Custom physical grant requires an immutable attempt record", 409);
@@ -1492,6 +1553,7 @@ async function settleExactProgrammaticWrite(input) {
     }
     const now = await dbAuthorityNow({ db: tx, fallbackNow: new Date() });
     const success = receipt.outcome === "PROVEN_SUCCESS";
+    const massPossibleDuplicate = success && await massLateReceipts.recordLateSuccessTx(tx, delivery, receipt.result.queueId);
     const exactReceipt = { digest: receiptDigest, receipt, acceptedAt: now.toISOString() };
     const vaultChoice = object(result.vaultListManualAcceptance), vaultDecision = object(result.vaultListDecision);
     const vaultChoiceConflict = binding.kind === "VAULT_CREATE_LIST" && success && vaultChoice.folderId && vaultChoice.folderId !== receipt.result.folderId;
@@ -1515,13 +1577,13 @@ async function settleExactProgrammaticWrite(input) {
       if (messageId) completedResult.messageId = messageId;
     }
     const data = preserveCompletedProof ? {
-      result: { ...completedResult, ...(success ? { exactResponseProof: true } : {}), ...vaultWarning, exactReceipt },
+      result: { ...completedResult, ...(success ? { exactResponseProof: true } : {}), ...vaultWarning, ...(massPossibleDuplicate ? { possibleDuplicate: true } : {}), exactReceipt },
       ...(["VAULT_RELAY_SEND", "CUSTOM_RELAY_SEND"].includes(binding.kind)
         ? { messageId: clean(completedResult.messageId || delivery.messageId, 180) } : {}),
       lastCheckedAt: now,
     } : {
       result: {
-        ...result, ...(success ? receipt.result : {}), ...vaultWarning,
+        ...result, ...(success ? receipt.result : {}), ...vaultWarning, ...(massPossibleDuplicate ? { possibleDuplicate: true } : {}),
         outcomeState: success ? "PROVEN_SUCCESS" : unknownClosed ? "UNRESOLVED_DO_NOT_RETRY" : "RECONCILE_REQUIRED",
         ...(success ? { completedAt: now.toISOString(), exactResponseProof: true } : { reconciliationStartedAt: result.reconciliationStartedAt || delivery.writeCommitAt.toISOString() }),
         exactReceipt,
@@ -1539,7 +1601,13 @@ async function settleExactProgrammaticWrite(input) {
     if (!changed.count) throw new ProgrammaticOfWriteAuthorityError("EXACT_RECEIPT_SETTLEMENT_RACE", "Physical commit changed before exact receipt settlement", 409);
     if (success && binding.kind === "VAULT_CREATE_LIST" && object(delivery.payload).customDestination && !preserveCompletedProof)
       await require("./vault-list-resolution-service").wakeCustomVaultCreationDependents({ db: tx, agencyId: delivery.agencyId, creatorId: delivery.creatorId });
-    return exactReceiptAcknowledgement(await tx.automationDelivery.findUnique({ where: { id: delivery.id } }), receipt, false);
+    const settled = await tx.automationDelivery.findUnique({ where: { id: delivery.id } });
+    if (success && isMass(binding.kind)) {
+      const attempt = await massAttempts.ensureAttempt(tx, delivery);
+      await massAttempts.acceptProof(tx, attempt, { outcome: "PROVEN_SUCCESS", queueId: receipt.result.queueId, exactReceipt: receipt },
+        massAttempts.acknowledgement(attempt, "PROVEN_SUCCESS", receipt.result.queueId));
+    }
+    return exactReceiptAcknowledgement(settled, receipt, false);
   }, { timeout: 30_000 });
 }
 
@@ -1612,6 +1680,10 @@ async function completeProgrammaticWrite(input) {
       },
     });
     if (!changed.count) throw new ProgrammaticOfWriteAuthorityError("PROGRAMMATIC_WRITE_COMPLETE_RACE", "Programmatic write changed before completion", 409);
+    if (isMass(kind)) {
+      const attempt = await massAttempts.ensureAttempt(tx, delivery);
+      await massAttempts.acceptProof(tx, attempt, { outcome: "PROVEN_SUCCESS", queueId: result.queueId }, massAttempts.acknowledgement(attempt, "PROVEN_SUCCESS", result.queueId));
+    }
     if (kind === "VAULT_CREATE_LIST" && object(delivery.payload).customDestination)
       await require("./vault-list-resolution-service").wakeCustomVaultCreationDependents({ db: tx, agencyId: delivery.agencyId, creatorId: delivery.creatorId });
     if (isMassQueueCancelKind(kind)) {
@@ -1652,6 +1724,7 @@ async function failProgrammaticWrite(input) {
     const now = await dbAuthorityNow({ db: tx, fallbackNow: new Date() });
     const reconciliationLease = reconcile ? mintLease(now, DEFAULT_LEASE_MS) : null;
     const nextStatus = reconcile ? "RECONCILE_REQUIRED" : (category === FAILURE_CATEGORIES.TERMINAL ? "FAILED" : "RETRY_SCHEDULED");
+    if (reachedWire) await massAttempts.observeClosed(tx, delivery, { status: nextStatus, outcome: "UNKNOWN", failureCode, providerStatus: Number.isInteger(facts.httpStatus) ? facts.httpStatus : null, observedAt: now.toISOString() });
     const changed = await tx.automationDelivery.updateMany({
       where: { id: delivery.id, status: delivery.status, leaseRevision: delivery.leaseRevision, claimedByDeviceId: input.deviceId },
       data: {

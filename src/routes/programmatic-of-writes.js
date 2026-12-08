@@ -166,8 +166,22 @@ function massRoute(path, schema, method) {
     }
   });
 }
+massRoute("/mass-warnings/list", z.object({ creatorId: z.string().min(1).max(180), deviceId: z.string().min(1).max(180),
+  limit: z.number().int().min(1).max(100).optional(), cursor: z.string().max(1000).optional().nullable() }).strict(), massObservation.listMassLateReceiptWarnings);
+router.post("/mass-warning/:warningId/viewed", async (req, res) => {
+  try {
+    const input = z.object({ creatorId: z.string().min(1).max(180), deviceId: z.string().min(1).max(180) }).strict().parse(req.body || {});
+    requireProductDevice(req, input.deviceId, { requiredCode: "PROGRAMMATIC_WRITE_DEVICE_REQUIRED", mismatchCode: "PROGRAMMATIC_WRITE_DEVICE_IDENTITY_MISMATCH" });
+    return res.json(await massObservation.markMassLateReceiptWarningViewed({ ...actor(req), ...input, warningId: req.params.warningId }));
+  } catch (error) {
+    if (error instanceof z.ZodError) return res.status(400).json({ ok: false, code: "VALIDATION_ERROR", error: error.issues?.[0]?.message || "Validation error" });
+    return sendError(res, error, "MASS_WARNING_VIEW_FAILED");
+  }
+});
 massRoute("/mass-queue/history", z.object({ creatorId: z.string().min(1).max(180), deviceId: z.string().min(1).max(180),
-  limit: z.number().int().min(1).max(100).optional(), cursor: z.string().max(1000).optional().nullable() }).strict(), massObservation.listNativeMassOperationHistory);
+  historyVersion: z.enum(["MASS_ATTEMPT_HISTORY_V1"]).optional(),
+  limit: z.number().int().min(1).max(100).optional(), cursor: z.string().max(1000).optional().nullable() }).strict(),
+  input => massObservation.listNativeMassOperationHistory({ ...input, legacyHistory: input.historyVersion !== "MASS_ATTEMPT_HISTORY_V1" }));
 massRoute("/mass-queue/retirement-state", z.object({ deviceId: z.string().min(1).max(180), cursor: z.string().max(180).optional().nullable() }).strict(), massObservation.listMassRetirementState);
 massRoute("/mass-queue/snapshot-fence", z.object({ ...massIdentity, protocol: z.string().optional(), snapshotRequestId: z.string().uuid().optional() }).strict(), massObservation.beginMassRemoteQueueSnapshot);
 massRoute("/mass-queue/snapshot-page", z.object({ ...massIdentity, snapshotFenceToken: massToken,

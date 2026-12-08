@@ -528,11 +528,24 @@ test("Phase3 Refollow UNFOLLOW commit validator requests refresh while compensat
 
 test("Phase3 Bump SEND commit validator turns missing canonical current into retryable refresh admission", async () => {
   const { validateBumpDelivery } = require("./bump-service");
-  const db = {
+  // The durable UNKNOWN check now shares the real transaction kernel. Supply
+  // its empty-history ports rather than pretending a bare object is a tx.
+  const { commitDatabaseFixture } = require("../../scripts/test-support/commit-database-fixture");
+  const db = commitDatabaseFixture({
     automationBumpFanState: { async findUnique() { return null; } },
     creatorFan: { async findMany() { return []; } },
-  };
-  const control = { modules: { bumps: { settings: { onlineObservationTtlMs: 3 * 60 * 60_000 } } } };
+    automationDelivery: { async findMany({ where }) {
+      assert.equal(where.agencyId, "agency-1"); assert.equal(where.creatorId, "creator-1");
+      assert.equal(where.fanId, "fan-bump"); return [];
+    } },
+    async $executeRawUnsafe(sql) {
+      assert.match(sql, /SELECT pg_advisory_xact_lock|UPDATE "AutomationBumpPotentialEffect"|^SET CONSTRAINTS ALL IMMEDIATE$/); return 0;
+    },
+    async $queryRawUnsafe(sql) {
+      assert.match(sql, /SELECT MAX[\s\S]*FROM "AutomationBumpPotentialEffect"/); return [{ deadline: null }];
+    },
+  });
+  const control = { modules: { bumps: { settings: { onlineObservationTtlMs: 3 * 60 * 60_000, afterSendCooldownMs: 6 * 60 * 60_000 } } } };
   const result = await validateBumpDelivery({
     delivery: {
       id: "bump-d-1", agencyId: "agency-1", creatorId: "creator-1", moduleKey: "bumps", actionType: "SEND_MESSAGE",

@@ -7203,3 +7203,77 @@ model VaultFolderObservation {
   resolution Json?
   @@id([agencyId,creatorId,mediaId,folderId,revision])
 }
+
+// Exact late-MASS history is retained separately from dismissible presentation.
+model MassIntentReplacement {
+  id String @id
+  agencyId String
+  creatorId String
+  oldWriteId String
+  oldWriteCommitRevision Int
+  replacementWriteId String
+  oldDispatchId String?
+  replacementDispatchId String?
+  oldKind String
+  replacementKind String
+  unknownClosedAt DateTime @db.Timestamp(3)
+  replacementCreatedAt DateTime @db.Timestamp(3)
+  recordedAt DateTime @default(dbgenerated("(clock_timestamp() AT TIME ZONE 'UTC'::text)")) @db.Timestamp(3)
+  fact MassLateReceiptFact?
+  @@unique([oldWriteId, oldWriteCommitRevision, replacementWriteId], map: "MassIntentReplacement_attempt_key")
+  @@index([agencyId, creatorId, oldWriteId, oldWriteCommitRevision], map: "MassIntentReplacement_scope_idx")
+}
+model MassLateReceiptFact {
+  id String @id
+  relation MassIntentReplacement @relation(fields: [id], references: [id], onDelete: Restrict, onUpdate: NoAction)
+  agencyId String
+  creatorId String
+  oldWriteId String
+  oldWriteCommitRevision Int
+  replacementWriteId String
+  replacementWriteCommitRevision Int?
+  queueId String
+  detectedAt DateTime @default(dbgenerated("(clock_timestamp() AT TIME ZONE 'UTC'::text)")) @db.Timestamp(3)
+  viewedAt DateTime? @db.Timestamp(3)
+  viewedByUserId String?
+  viewedByMemberId String?
+  viewedByDeviceId String?
+  warning MassLateReceiptWarning?
+  @@index([agencyId, creatorId, detectedAt(sort: Desc), id(sort: Desc)], map: "MassLateReceiptFact_scope_idx")
+}
+model MassLateReceiptWarning {
+  factId String @id
+  fact MassLateReceiptFact @relation(fields: [factId], references: [id], onDelete: Restrict, onUpdate: NoAction)
+}
+model AutomationBumpPotentialEffect {
+  deliveryId String
+  writeCommitRevision Int
+  agencyId String
+  creatorId String
+  fanId String
+  templateId String?
+  anchorAt DateTime @db.Timestamp(3)
+  anchorSource String
+  holdUntil DateTime @db.Timestamp(3)
+  templateHoldUntil DateTime @db.Timestamp(3)
+  resolution String?
+  resolvedAt DateTime? @db.Timestamp(3)
+  createdAt DateTime @default(now()) @db.Timestamp(3)
+  @@id([deliveryId, writeCommitRevision])
+}
+model MassWriteAttempt {
+  writeId String
+  writeCommitRevision Int
+  agencyId String
+  creatorId String
+  kind String
+  binding Json
+  writeCommitAt DateTime @db.Timestamp(3)
+  tokenHashes String[] @default([])
+  observation Json?
+  receipt Json?
+  acknowledgement Json?
+  settledAt DateTime? @db.Timestamp(3)
+  @@id([writeId, writeCommitRevision])
+  @@index([agencyId, creatorId, writeCommitAt(sort: Desc), writeId, writeCommitRevision], map: "MassWriteAttempt_scope_idx")
+}

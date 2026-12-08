@@ -11,6 +11,7 @@ const { projectFanObservationBatch, scheduleFanDataPointRefresh, scheduleDurable
 const { dbAuthorityNow } = require("./db-time-authority-service");
 const { onlineObservationFresh } = require("./bump-write-window-service");
 const { readDailyQuota } = require("./automation-daily-quota-service");
+const { ensureBumpPotentialEffect, resolveBumpPotentialEffect, bumpPotentialEffectDeadline } = require("./bump-potential-effect-service");
 const { assertSubscriberPublicationIdle, validateSubscriberPublicationIdle } = require("./subscriber-publication-fence-service");
 const { PRECOMMIT_MUTABLE_STATUSES, ACTIVE_WRITE_WORKFLOW_STATUSES } = require("./automation-delivery-statuses");
 const { nextAutomationWriteSlot } = require("./automation-pacing-service");
@@ -332,6 +333,11 @@ async function planBumps({ agencyId, creatorId, userId = null, source = "manual"
         if (!alternate) { skipped.push({ fanId: candidate.fanId, code: "template_cooldown" }); continue; }
         template = alternate;
         timing = templateTiming(template, settings, normalizedSource);
+      }
+      const uncertainUntil = await bumpPotentialEffectDeadline({ db: tx, agencyId, creatorId,
+        fanId: candidate.fanId, templateId: template.id, settings });
+      if (uncertainUntil && uncertainUntil > new Date()) {
+        skipped.push({ fanId: candidate.fanId, code: "bump_effect_unknown", retryAt: uncertainUntil }); continue;
       }
       const generation = Math.max(0, Number(fanState?.sendGeneration || 0)) + 1;
       const plannedAt = new Date();
@@ -669,6 +675,9 @@ async function validateBumpDelivery({ delivery, control = null, now = new Date()
     });
     if (cooldownUntil && cooldownUntil > now) return { ok: false, terminal: false, code: "fan_cooldown", retryAt: cooldownUntil };
     if (templateDeadline && templateDeadline > now) return { ok: false, terminal: false, code: "template_cooldown", retryAt: templateDeadline };
+    const uncertainUntil = await bumpPotentialEffectDeadline({ db, agencyId: delivery.agencyId,
+      creatorId: delivery.creatorId, fanId: delivery.fanId, templateId: template.id, settings: snapshot.modules.bumps.settings });
+    if (uncertainUntil && uncertainUntil > now) return { ok: false, terminal: false, code: "bump_effect_unknown", retryAt: uncertainUntil };
     const currentByFan = await readFanCurrentMap(db, {
       agencyId: delivery.agencyId,
       creatorId: delivery.creatorId,
@@ -745,6 +754,7 @@ async function finalizeBumpSend({ delivery, result, db = prisma }) {
     const cancelKey = `bump_cancel:${delivery.creatorId}:${messageId}`;
     let cancel = assertAutomationDeliveryAdoption(await tx.automationDelivery.findUnique({ where: { idempotencyKey: cancelKey } }),
       { agencyId: delivery.agencyId, creatorId: delivery.creatorId, moduleKey: BUMPS_MODULE_KEY, actionType: DELETE_ACTION });
+    await resolveBumpPotentialEffect({ db: tx, delivery, resolution: "PROVEN_SUCCESS" });
     if (!await recordBumpFact(tx, delivery, "sent", sentAt)) return { cancelDelivery: cancel, cancelAt, messageId, sentAt, duplicate: true };
     const cancelPayload = { schemaVersion: 1, sourceDeliveryId: delivery.id, messageOwnership: ownership,
       source: payload.source || delivery.trigger || "manual", messageId, dialogId: delivery.dialogId, fanId: delivery.fanId,
@@ -928,6 +938,7 @@ async function finalizeBumpFailure(args) {
 async function finalizeBumpFailureInTransaction({ delivery, failureCode, retryable = false, db = prisma }) {
   if (!delivery || delivery.moduleKey !== BUMPS_MODULE_KEY) return null;
   if (retryable) return { retryable: true };
+  await ensureBumpPotentialEffect({ db, delivery });
   const state = await db.automationBumpFanState.findUnique({
     where: { creatorId_fanId: { creatorId: delivery.creatorId, fanId: delivery.fanId } },
   });

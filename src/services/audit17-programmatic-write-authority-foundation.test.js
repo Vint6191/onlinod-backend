@@ -106,6 +106,41 @@ function makeDb() {
   const billing = {};
   require("../../scripts/test-support/billing-execution-fixture").installTrialBillingRows(db, { billing });
   require("../../scripts/test-support/custom-manual-attempt-fixture").installCustomManualAttemptRows(db);
+  // Preserve this lease/billing fixture's assertions while modelling its new
+  // durable MASS attempt SQL port. Full SQL runs in the A245 PGlite tests.
+  const attempts = new Map(), key = (id, revision) => JSON.stringify([id, revision]);
+  const priorQuery = db.$queryRawUnsafe.bind(db), priorExecute = db.$executeRawUnsafe.bind(db);
+  db.$queryRawUnsafe = async (sql, ...args) => {
+    if (sql.startsWith('SELECT * FROM "MassWriteAttempt"')) {
+      const value = attempts.get(key(args[0], args[1])); return value ? [clone(value)] : [];
+    }
+    if (sql.includes('FROM "AutomationDelivery" WHERE "agencyId"=$1') && sql.includes("'outcome_unresolved_do_not_retry'")) {
+      // This fixture intentionally has one delivery; the just-created row is
+      // explicitly excluded by the query, so there is no older replacement.
+      assert.equal(args[2], row.id); return [];
+    }
+    if (sql.startsWith('SELECT f.*,r."oldDispatchId"') && sql.includes('JOIN "MassLateReceiptWarning"')) return [];
+    if (sql.startsWith('WITH inserted AS (') && sql.includes('INSERT INTO "MassLateReceiptFact"')) return [];
+    if (sql.includes('"MassWriteAttempt"') || sql.includes('"MassIntentReplacement"') || sql.includes('"MassLateReceiptFact"')) throw new Error(`Unsupported MASS fixture query: ${sql}`);
+    return priorQuery(sql, ...args);
+  };
+  db.$executeRawUnsafe = async (sql, ...args) => {
+    if (sql.startsWith('INSERT INTO "MassWriteAttempt"')) {
+      const identity = key(args[0], args[1]);
+      if (!attempts.has(identity)) attempts.set(identity, { writeId: args[0], writeCommitRevision: args[1], agencyId: args[2], creatorId: args[3], kind: args[4], binding: JSON.parse(args[5]), writeCommitAt: args[6], tokenHashes: [...args[7]], observation: null, receipt: null, acknowledgement: null, settledAt: null });
+      return 1;
+    }
+    if (sql.startsWith('UPDATE "MassWriteAttempt"')) {
+      const value = attempts.get(key(args[0], args[1])); if (!value) return 0;
+      if (sql.includes('SET "tokenHashes"')) value.tokenHashes = [...new Set([...value.tokenHashes, ...args[2]])];
+      else if (sql.includes('SET "observation"')) { if (value.observation) return 0; value.observation = JSON.parse(args[2]); }
+      else if (sql.includes('SET "receipt"')) { if (value.receipt) return 0; value.receipt = JSON.parse(args[2]); value.acknowledgement = JSON.parse(args[3]); value.settledAt = new Date(); }
+      else throw new Error(`Unsupported MASS attempt fixture mutation: ${sql}`);
+      return 1;
+    }
+    if (sql.includes('"MassWriteAttempt"') || sql.includes('"MassIntentReplacement"') || sql.includes('"MassLateReceiptFact"')) throw new Error(`Unsupported MASS fixture mutation: ${sql}`);
+    return priorExecute(sql, ...args);
+  };
   return { db, billing, getRow: () => row };
 }
 
