@@ -1,4 +1,5 @@
 "use strict";
+const { followCandidateOwnerWhere, followCandidateOwnerSql } = require("./follow-automation-ownership");
 
 const prisma = require("../prisma");
 const { lockAutomationWriteCommitFence } = require("./automation-write-commit-fence-service");
@@ -346,7 +347,7 @@ async function projectControlDeliveryState(db, delivery, status, failureCode = n
   if (delivery.moduleKey === FOLLOW_AUTOMATION_MODULE_KEY) {
     const fanId = delivery.targetId || delivery.fanId;
     if (fanId) await db.followAutomationCandidate.updateMany({
-      where: { agencyId: delivery.agencyId, creatorId: delivery.creatorId, fanId, ...staleFence },
+      where: followCandidateOwnerWhere(delivery),
       data: { latestDeliveryId: delivery.id, latestActionType: delivery.actionType, latestStatus: status, latestError: failureCode },
     });
   }
@@ -438,7 +439,7 @@ async function projectResumedDeliveryBatch(db, rows) {
     { module: LIKES_MODULE_KEY, table: "AutomationContentCandidate", state: true,
       match: 'c."agencyId"=d."agencyId" AND c."creatorId"=d."creatorId" AND c."contentType"=\'post\' AND c."contentId"=d."targetId"' },
     { module: FOLLOW_AUTOMATION_MODULE_KEY, table: "FollowAutomationCandidate", state: false,
-      match: 'c."agencyId"=d."agencyId" AND c."creatorId"=d."creatorId" AND c."fanId"=d."targetId"' },
+      match: 'c."agencyId"=d."agencyId" AND c."creatorId"=d."creatorId" AND c."fanId"=d."targetId" AND ' + followCandidateOwnerSql() },
     { module: SFS_MODULE_KEY, table: "SfsTargetCandidate", state: false,
       match: 'c."agencyId"=d."agencyId" AND c."creatorId"=d."creatorId" AND c."id"=d."candidateId" AND c."generation"=d."generation" AND c."completedAt" IS NULL AND c."state"<>\'COMPLETED\'' },
   ];
@@ -453,14 +454,14 @@ async function projectResumedDeliveryBatch(db, rows) {
     await db.$executeRawUnsafe(`WITH input AS (
         SELECT * FROM jsonb_to_recordset($1::jsonb) AS d(id text,"agencyId" text,"creatorId" text,"actionType" text,"targetId" text,"candidateId" text,generation integer)
       ), chosen AS (
-        SELECT DISTINCT ON (c."id") c."id",d.id AS "deliveryId",d."actionType"
+        SELECT DISTINCT ON (c."id") c."id",d.id AS "deliveryId",d."actionType",d."generation"
         FROM "${domain.table}" c JOIN input d ON ${domain.match}
         WHERE c."latestDeliveryId" IS NULL OR c."latestDeliveryId"=d.id
         ORDER BY c."id",d.id ASC
       ) UPDATE "${domain.table}" c SET ${domain.state ? '"state"=\'QUEUED\',' : ''}
         "latestDeliveryId"=chosen."deliveryId","latestActionType"=chosen."actionType","latestStatus"='QUEUED',"latestError"=NULL,
         "updatedAt"=clock_timestamp() AT TIME ZONE 'UTC'
-      FROM chosen WHERE c."id"=chosen."id"`, JSON.stringify(records));
+      FROM chosen WHERE c."id"=chosen."id" ${domain.module === FOLLOW_AUTOMATION_MODULE_KEY ? "AND " + followCandidateOwnerSql("c", "chosen", "deliveryId") : ""}`, JSON.stringify(records));
   }
 }
 

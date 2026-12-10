@@ -11,7 +11,7 @@ const {
   requireCreator,
 } = require("./automation-control-service");
 const { nextAutomationWriteSlot } = require("./automation-pacing-service");
-const { withDbAdvisoryXactLock } = require("./db-transaction-service");
+const { runDbTransaction, withDbAdvisoryXactLock } = require("./db-transaction-service");
 const {
   FOLLOW_AUTOMATION_MODULE_KEY,
   UNFOLLOW_FAN_ACTION_TYPE,
@@ -31,6 +31,8 @@ const {
   refollowRequiredFields,
   buildFanCurrentFieldFence,
 } = require("./fan-current-consumer-service");
+
+const { followCandidateScope, followCandidateOwnerWhere, ownsFollowCandidate, lockFollowCandidate, maxFollowDeadline, followEpisodeBlockReason } = require("./follow-automation-ownership");
 
 function object(value) { return value && typeof value === "object" && !Array.isArray(value) ? value : {}; }
 function clean(value, max = 500) { const text = String(value ?? "").trim(); return text ? text.slice(0, max) : null; }
@@ -267,7 +269,22 @@ async function planFollowAutomationLocked({ db, agencyId, creatorId, userId, fan
       creatorId,
       fanIds: candidates.map((candidate) => candidate.fanId),
     });
-    for (const candidate of candidates) {
+    for (const selectedCandidate of candidates) {
+      const candidate = await lockFollowCandidate(db, { agencyId, creatorId, fanId: selectedCandidate.fanId });
+      if (!candidate) continue;
+      const pendingEpisode = await db.automationDelivery.findFirst({ where: {
+        agencyId, creatorId, moduleKey: FOLLOW_AUTOMATION_MODULE_KEY, targetId: candidate.fanId,
+        status: { in: ["COMMITTING", "RECONCILE_REQUIRED"] },
+      }, orderBy: { createdAt: "asc" } });
+      const pendingReason = followEpisodeBlockReason(pendingEpisode);
+      if (pendingReason) {
+        skip(pendingReason);
+        if (fanId) await db.followAutomationCandidate.updateMany({
+          where: { id: candidate.id, generation: candidate.generation, latestDeliveryId: candidate.latestDeliveryId },
+          data: { eligibilityReason: pendingReason, latestError: pendingReason },
+        });
+        continue;
+      }
       const current = currentByFan.get(String(candidate.fanId || "")) || null;
       const eligibility = evaluateRefollowCurrent(candidate, current, settings, now);
       if (!eligibility.eligible) {
@@ -403,7 +420,7 @@ async function validateFollowAutomationDelivery({ delivery, control, now = new D
     where: { agencyId: delivery.agencyId, creatorId: delivery.creatorId, fanId: delivery.targetId || delivery.fanId },
   });
   if (!candidate) return { ok: false, terminal: true, status: "SKIPPED", code: "invalid_target" };
-  if (Number(candidate.generation) !== Number(delivery.generation)) return { ok: false, terminal: true, status: "SKIPPED", code: "stale_candidate" };
+  if (!ownsFollowCandidate(candidate, delivery)) return { ok: false, terminal: true, status: "SKIPPED", code: "stale_candidate" };
   if (delivery.actionType === FOLLOW_FAN_ACTION_TYPE) {
     if (!object(delivery.payload).recovery) return { ok: false, terminal: true, status: "SKIPPED", code: "invalid_payload" };
     if (!["FOLLOW", "RECOVERY"].includes(candidate.phase)) {
@@ -456,9 +473,15 @@ async function validateFollowAutomationDelivery({ delivery, control, now = new D
 
 async function finalizeFollowAutomationSuccess({ delivery, outcomeCode, result = {}, db = prisma, now = new Date() }) {
   if (!delivery || delivery.moduleKey !== FOLLOW_AUTOMATION_MODULE_KEY) return null;
+  return runDbTransaction(db, async (tx) => {
+  db = tx;
   const fanId = delivery.targetId || delivery.fanId;
-  const candidate = await db.followAutomationCandidate.findFirst({ where: { agencyId: delivery.agencyId, creatorId: delivery.creatorId, fanId } });
-  if (!candidate) return null;
+  const candidate = await lockFollowCandidate(db, followCandidateScope(delivery));
+  if (!ownsFollowCandidate(candidate, delivery)) return { projectionApplied: false, reason: "stale_owner" };
+  const confirmed = await db.automationDelivery.findUnique({ where: { id: delivery.id } });
+  if (!confirmed || confirmed.status !== "COMPLETED" || !ownsFollowCandidate(candidate, confirmed)) {
+    return { projectionApplied: false, reason: "source_not_confirmed" };
+  }
   if (delivery.actionType === UNFOLLOW_FAN_ACTION_TYPE) {
     const control = await getAutomationControlSnapshot({ agencyId: delivery.agencyId, creatorId: delivery.creatorId, db });
     const settings = normalizeFollowAutomationSettings(control.modules.follow.settings);
@@ -469,7 +492,22 @@ async function finalizeFollowAutomationSuccess({ delivery, outcomeCode, result =
     const pauseMs = randomBetween(settings.refollowPauseMinMs, settings.refollowPauseMaxMs);
     const notBefore = new Date(Math.max(baseSlot.getTime(), now.getTime() + pauseMs));
     const idempotencyKey = refollowFollowKey({ creatorId: delivery.creatorId, fanId, generation: delivery.generation });
-    let follow = assertAutomationDeliveryAdoption(await db.automationDelivery.findUnique({ where: { idempotencyKey } }), { agencyId: delivery.agencyId, creatorId: delivery.creatorId, moduleKey: FOLLOW_AUTOMATION_MODULE_KEY, actionType: FOLLOW_FAN_ACTION_TYPE });
+    let follow;
+    try {
+      follow = assertAutomationDeliveryAdoption(await db.automationDelivery.findUnique({ where: { idempotencyKey } }), {
+        agencyId: delivery.agencyId, creatorId: delivery.creatorId, moduleKey: FOLLOW_AUTOMATION_MODULE_KEY, actionType: FOLLOW_FAN_ACTION_TYPE,
+      });
+    } catch (error) {
+      if (error?.code !== "AUTOMATION_IDEMPOTENCY_CONFLICT") throw error;
+      return { projectionApplied: false, reason: "recovery_authority_mismatch" };
+    }
+    if (follow && (follow.agencyId !== delivery.agencyId || follow.creatorId !== delivery.creatorId
+      || follow.moduleKey !== FOLLOW_AUTOMATION_MODULE_KEY || follow.actionType !== FOLLOW_FAN_ACTION_TYPE
+      || (follow.targetId || follow.fanId) !== fanId || Number(follow.generation) !== Number(delivery.generation)
+      || object(follow.payload).sourceDeliveryId !== delivery.id)) {
+      // A conflicting recovery identity never rolls back the original receipt.
+      return { projectionApplied: false, reason: "recovery_source_mismatch" };
+    }
     if (!follow) {
       follow = await db.automationDelivery.create({
         data: {
@@ -487,8 +525,8 @@ async function finalizeFollowAutomationSuccess({ delivery, outcomeCode, result =
         },
       });
     }
-    await db.followAutomationCandidate.update({
-      where: { id: candidate.id },
+    await db.followAutomationCandidate.updateMany({
+      where: followCandidateOwnerWhere(delivery),
       data: {
         creatorFollowsFan: false, state: "QUEUED_FOLLOW", phase: "FOLLOW", eligibilityReason: "refollow_restore_pending",
         latestDeliveryId: follow.id, latestActionType: follow.actionType, latestStatus: follow.status, latestError: null,
@@ -500,13 +538,22 @@ async function finalizeFollowAutomationSuccess({ delivery, outcomeCode, result =
   if (delivery.actionType === FOLLOW_FAN_ACTION_TYPE) {
     const control = await getAutomationControlSnapshot({ agencyId: delivery.agencyId, creatorId: delivery.creatorId, db });
     const settings = normalizeFollowAutomationSettings(control.modules.follow.settings);
-    const waitReturnUntil = future(settings.refollowCooldownDays * 24 * 60 * 60_000, now);
-    await db.followAutomationCandidate.update({
-      where: { id: candidate.id },
+    if (object(candidate.metadata).lastFollowDeliveryId === delivery.id) {
+      return { candidateId: candidate.id, projectionApplied: false, reason: "already_projected" };
+    }
+    const proposed = future(settings.refollowCooldownDays * 24 * 60 * 60_000, now);
+    const currentByFan = await readFanCurrentMap(db, { agencyId: delivery.agencyId, creatorId: delivery.creatorId, fanIds: [fanId] });
+    const relationship = currentByFan.get(String(fanId))?.relationship;
+    const returned = relationship?.fanSubscriptionActive === true
+      && Boolean(relationship.fieldAuthority?.fanSubscriptionActive?.authorityVersion);
+    const waitReturnUntil = returned ? null : maxFollowDeadline(candidate.waitReturnUntil, proposed);
+    const cooldownUntil = maxFollowDeadline(candidate.cooldownUntil, proposed);
+    await db.followAutomationCandidate.updateMany({
+      where: followCandidateOwnerWhere(delivery),
       data: {
-        creatorFollowsFan: true, state: "WAITING_RETURN", phase: "WAIT_RETURN",
-        nudgeCount: { increment: 1 }, cooldownUntil: waitReturnUntil, waitReturnUntil,
-        eligibilityReason: "refollow_nudge_sent_waiting_return", latestDeliveryId: delivery.id,
+        creatorFollowsFan: true, state: returned ? "RETURNED" : "WAITING_RETURN", phase: returned ? "DONE" : "WAIT_RETURN",
+        nudgeCount: { increment: 1 }, cooldownUntil, waitReturnUntil,
+        eligibilityReason: returned ? "fan_returned" : "refollow_nudge_sent_waiting_return", latestDeliveryId: delivery.id,
         latestActionType: delivery.actionType, latestStatus: "COMPLETED", latestError: null,
         metadata: { ...object(candidate.metadata), lastFollowDeliveryId: delivery.id, lastRefollowAt: now.toISOString(), lastFollowOutcome: outcomeCode || null, result: object(result) },
       },
@@ -514,6 +561,7 @@ async function finalizeFollowAutomationSuccess({ delivery, outcomeCode, result =
     return { candidateId: candidate.id, waitReturnUntil };
   }
   return null;
+  });
 }
 
 async function finalizeFollowAutomationFailure({ delivery, failureCode, retryable, db = prisma, now = new Date() }) {
@@ -521,7 +569,7 @@ async function finalizeFollowAutomationFailure({ delivery, failureCode, retryabl
   const fanId = delivery.targetId || delivery.fanId;
   const recovery = delivery.actionType === FOLLOW_FAN_ACTION_TYPE;
   await db.followAutomationCandidate.updateMany({
-    where: { agencyId: delivery.agencyId, creatorId: delivery.creatorId, fanId },
+    where: followCandidateOwnerWhere(delivery),
     data: {
       state: retryable
         ? (recovery ? "QUEUED_FOLLOW" : "QUEUED_UNFOLLOW")
@@ -539,6 +587,8 @@ async function finalizeFollowAutomationFailure({ delivery, failureCode, retryabl
 async function finalizeFollowAutomationTerminal({ delivery, status, failureCode, db = prisma }) {
   if (!delivery || delivery.moduleKey !== FOLLOW_AUTOMATION_MODULE_KEY) return null;
   if (delivery.actionType === FOLLOW_FAN_ACTION_TYPE && status === "CANCELED") {
+    const candidate = await db.followAutomationCandidate.findFirst({ where: followCandidateOwnerWhere(delivery) });
+    if (!candidate) return { projectionApplied: false, reason: "stale_owner" };
     throw Object.assign(new Error("A refollow recovery action cannot be canceled"), { code: "UNSAFE_RECOVERY_CANCEL", status: 409 });
   }
   return finalizeFollowAutomationFailure({ delivery, failureCode: failureCode || status.toLowerCase(), retryable: false, db });
@@ -548,7 +598,7 @@ async function prepareFollowAutomationRetry({ delivery, db = prisma }) {
   if (!delivery || delivery.moduleKey !== FOLLOW_AUTOMATION_MODULE_KEY) return null;
   const recovery = delivery.actionType === FOLLOW_FAN_ACTION_TYPE;
   const changed = await db.followAutomationCandidate.updateMany({
-    where: { agencyId: delivery.agencyId, creatorId: delivery.creatorId, fanId: delivery.targetId || delivery.fanId },
+    where: followCandidateOwnerWhere(delivery),
     data: {
       state: recovery ? "QUEUED_FOLLOW" : "QUEUED_UNFOLLOW",
       phase: recovery ? "FOLLOW" : "UNFOLLOW",
@@ -560,18 +610,28 @@ async function prepareFollowAutomationRetry({ delivery, db = prisma }) {
 }
 
 async function setFollowAutomationCandidateState({ agencyId, creatorId, fanId, action, db = prisma }) {
-  const candidate = await db.followAutomationCandidate.findFirst({ where: { agencyId, creatorId, fanId } });
-  if (!candidate) throw Object.assign(new Error("Follow candidate not found"), { code: "candidate_not_found", status: 404 });
-  const activeRecovery = ["FOLLOW", "RECOVERY"].includes(candidate.phase);
-  const data = action === "ignore"
-    ? { ignored: true, blocked: false, ...(activeRecovery ? {} : { state: "IGNORED", phase: "IDLE" }), eligibilityReason: "ignored" }
-    : action === "block"
-      ? { blocked: true, ignored: false, ...(activeRecovery ? {} : { state: "BLOCKED", phase: "IDLE" }), eligibilityReason: "blocked" }
-      : action === "restore"
-        ? { blocked: false, ignored: false, state: activeRecovery ? candidate.state : "CANDIDATE", eligibilityReason: activeRecovery ? candidate.eligibilityReason : "restored" }
-        : null;
-  if (!data) throw Object.assign(new Error("Unsupported candidate action"), { code: "invalid_candidate_action", status: 400 });
-  return db.followAutomationCandidate.update({ where: { id: candidate.id }, data });
+  return runDbTransaction(db, async (tx) => {
+    const candidate = await lockFollowCandidate(tx, { agencyId, creatorId, fanId });
+    if (!candidate) throw Object.assign(new Error("Follow candidate not found"), { code: "candidate_not_found", status: 404 });
+    const pending = await tx.automationDelivery.findFirst({ where: {
+      agencyId, creatorId, moduleKey: FOLLOW_AUTOMATION_MODULE_KEY, targetId: fanId,
+      status: { in: ["COMMITTING", "RECONCILE_REQUIRED"] },
+    }, orderBy: { createdAt: "asc" } });
+    const blockReason = followEpisodeBlockReason(pending);
+    const activeEpisode = Boolean(blockReason) || ["UNFOLLOW", "FOLLOW", "RECOVERY"].includes(candidate.phase);
+    const data = action === "ignore"
+      ? { ignored: true, blocked: false, ...(activeEpisode ? {} : { state: "IGNORED", phase: "IDLE" }), eligibilityReason: blockReason || "ignored" }
+      : action === "block"
+        ? { blocked: true, ignored: false, ...(activeEpisode ? {} : { state: "BLOCKED", phase: "IDLE" }), eligibilityReason: blockReason || "blocked" }
+        : action === "restore"
+          ? { blocked: false, ignored: false, state: activeEpisode ? candidate.state : "CANDIDATE", eligibilityReason: blockReason || (activeEpisode ? candidate.eligibilityReason : "restored") }
+          : null;
+    if (!data) throw Object.assign(new Error("Unsupported candidate action"), { code: "invalid_candidate_action", status: 400 });
+    await tx.followAutomationCandidate.updateMany({ where: {
+      id: candidate.id, generation: candidate.generation, latestDeliveryId: candidate.latestDeliveryId,
+    }, data });
+    return tx.followAutomationCandidate.findFirst({ where: { id: candidate.id } });
+  });
 }
 
 async function countCanonicalEligibleRefollowCandidates({ agencyId, creatorId, settings, now = new Date(), db = prisma }) {
@@ -651,13 +711,20 @@ async function listFollowAutomation({ agencyId, creatorId, search = "", state = 
     agencyId, creatorId, onlyFansUserIds: items.map((item) => item.fanId),
   });
   const currentByFan = new Map(currentRows.map((row) => [String(row.onlyFansUserId), row]));
+  const pendingEpisodes = items.length ? await db.automationDelivery.findMany({ where: {
+    agencyId, creatorId, moduleKey: FOLLOW_AUTOMATION_MODULE_KEY, targetId: { in: items.map((item) => item.fanId) },
+    status: { in: ["COMMITTING", "RECONCILE_REQUIRED"] },
+  }, orderBy: { createdAt: "asc" } }) : [];
+  const pendingByFan = new Map();
+  for (const episode of pendingEpisodes) if (!pendingByFan.has(episode.targetId || episode.fanId)) pendingByFan.set(episode.targetId || episode.fanId, episode);
   const mapped = items.map((item) => {
     const current = currentByFan.get(String(item.fanId)) || null;
     const eligibility = evaluateRefollowCurrent(item, current, settings, now);
     return {
       ...item,
-      eligible: eligibility.eligible,
-      currentEligibility: eligibility.code,
+      eligible: !pendingByFan.has(item.fanId) && eligibility.eligible,
+      currentEligibility: followEpisodeBlockReason(pendingByFan.get(item.fanId)) || eligibility.code,
+      episodeBlockReason: followEpisodeBlockReason(pendingByFan.get(item.fanId)),
       platformIdentity: current?.platformIdentity || null,
       relationship: current?.relationship || null,
       value: current?.value || null,

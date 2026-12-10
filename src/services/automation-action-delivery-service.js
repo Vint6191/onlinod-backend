@@ -1,4 +1,5 @@
 "use strict";
+const { followCandidateOwnerWhere } = require("./follow-automation-ownership");
 const { preserveBumpPotentialEffect, ensureBumpPotentialEffect, resolveBumpPotentialEffect, projectBumpPotentialEffects, cleanupBumpPotentialEffects } = require("./bump-potential-effect-service");
 const { lockSfsDeliveryMutation, lockSfsScope } = require("./sfs-mutation-authority-service");
 async function lockCleanupMutation(db, delivery) {
@@ -413,7 +414,7 @@ async function sweepExpiredAutomationLeases(input = new Date()) {
   const stranded = await client.automationDelivery.findMany({
     where: { ...scopeWhere, status: "RECONCILE_REQUIRED", claimUntil: null,
       OR: [{ writeCommitAt: { lte: new Date(now.getTime() - MAX_RECONCILIATION_WAIT_MS) } }, { writeCommitAt: null, updatedAt: { lte: new Date(now.getTime() - MAX_RECONCILIATION_WAIT_MS) } }] },
-    select: { id: true, agencyId: true, creatorId: true, moduleKey: true, actionType: true, fanId: true, targetId: true, payload: true, status: true, result: true, failureCode: true, writeCommitAt: true, updatedAt: true, leaseRevision: true, attempts: true, maxAttempts: true },
+    select: { id: true, agencyId: true, creatorId: true, moduleKey: true, actionType: true, fanId: true, targetId: true, payload: true, status: true, result: true, failureCode: true, writeCommitAt: true, updatedAt: true, leaseRevision: true, generation: true, attempts: true, maxAttempts: true },
     orderBy: [{ writeCommitAt: "asc" }, { id: "asc" }], take: 100,
   });
   for (const row of stranded) {
@@ -508,10 +509,7 @@ async function updateFollowAutomationCandidateProgress(delivery, status, failure
     ? (status === "RUNNING" ? "FOLLOWING" : "QUEUED_FOLLOW")
     : (status === "RUNNING" ? "UNFOLLOWING" : "QUEUED_UNFOLLOW");
   await db.followAutomationCandidate.updateMany({
-    where: {
-      agencyId: delivery.agencyId, creatorId: delivery.creatorId, fanId,
-      ...(claimOwnership ? {} : { OR: [{ latestDeliveryId: null }, { latestDeliveryId: delivery.id }] }),
-    },
+    where: followCandidateOwnerWhere(delivery),
     data: { state, phase, latestDeliveryId: delivery.id, latestActionType: delivery.actionType, latestStatus: status, latestError: failureCode },
   });
 }
@@ -721,7 +719,7 @@ async function applyFollowAutomationValidationTransition(delivery, validation, n
       });
     } else {
       await tx.followAutomationCandidate.updateMany({
-        where: { agencyId: delivery.agencyId, creatorId: delivery.creatorId, fanId: delivery.targetId || delivery.fanId },
+        where: followCandidateOwnerWhere(delivery),
         data: { latestStatus: status, latestError: validation.code || "follow_validation_failed" },
       });
     }
