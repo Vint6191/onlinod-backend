@@ -57,6 +57,7 @@ async function retireCreatorCryptoMaterialOnRemoval({
       revision: { increment: 1 },
       status: "REVOKED",
       capturedAt: retiredAt,
+      receivedAt: null,
       capturedByUserId: actorUserId || null,
       capturedByDeviceId: null,
       sourceRequestId: sourceRequestId || `creator-removal:${id}:${retiredAt.getTime()}`,
@@ -87,6 +88,7 @@ async function retireCreatorCryptoMaterialOnRemoval({
         algorithm: null,
         credentialHash: null,
         coherenceHash: null,
+        receivedAt: null,
       },
     }),
     db.creatorDeviceKeyWrap.updateMany({

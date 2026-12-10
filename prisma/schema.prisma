@@ -1084,6 +1084,7 @@ model CreatorSessionState {
   credentialHash       String?
   coherenceHash        String?
   capturedAt           DateTime?
+  receivedAt           DateTime?
   capturedByUserId     String?
   capturedByDeviceId   String?
   sourceRequestId      String?

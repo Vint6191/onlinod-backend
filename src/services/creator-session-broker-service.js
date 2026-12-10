@@ -9,7 +9,6 @@ const { CREATOR_CONNECTION_STATES, creatorConnectionLockKey } = require("./creat
 const { authorizeCreatorAccountWrite } = require("./database-write-contract-service");
 
 const CREATOR_SESSION_MAX_VERSION = 2_147_483_647;
-const CREATOR_SESSION_CAPTURE_CLOCK_SKEW_MS = 5 * 60 * 1000;
 
 function requireVersion(value, { minimum = 0, code, label }) {
   if (!Number.isInteger(value) || value < minimum || value > CREATOR_SESSION_MAX_VERSION) {
@@ -92,7 +91,7 @@ async function requireLiveCreatorSessionWriteTarget({ db, agencyId, creatorId, p
   return creator;
 }
 
-function assertWriteBelongsToConnectionGeneration({ creator, capturedAt, connectionGeneration }) {
+function assertWriteBelongsToConnectionGeneration({ creator, connectionGeneration }) {
   const currentGeneration = Number(creator?.connectionGeneration || 0);
   if (connectionGeneration !== currentGeneration) {
     const error = new Error("Verified creator session evidence belongs to another connection generation");
@@ -112,21 +111,19 @@ function assertWriteBelongsToConnectionGeneration({ creator, capturedAt, connect
     error.connectionState = state || null;
     throw error;
   }
-  if (connected) return capturedAt;
-
-  const startedAt = creator.connectionStartedAt ? new Date(creator.connectionStartedAt) : null;
-  const captured = capturedAt instanceof Date ? capturedAt : new Date(capturedAt);
-  if (!startedAt || Number.isNaN(startedAt.getTime()) || Number.isNaN(captured.getTime()) || captured.getTime() < startedAt.getTime() - CREATOR_SESSION_CAPTURE_CLOCK_SKEW_MS) {
-    const error = new Error("Verified creator session evidence predates the current connection generation");
-    error.code = "CREATOR_SESSION_CONNECTION_GENERATION_STALE";
-    error.status = 409;
-    error.currentConnectionGeneration = currentGeneration;
-    throw error;
+  // The explicit generation is captured before the verified browser read.
+  // Device clocks cannot establish whether evidence belongs to this server
+  // generation; generation identity and revision CAS provide that authority.
+  if (!connected) {
+    const startedAt = creator.connectionStartedAt ? new Date(creator.connectionStartedAt) : null;
+    if (!startedAt || Number.isNaN(startedAt.getTime())) {
+      const error = new Error("Creator connection generation has no valid server start timestamp");
+      error.code = "CREATOR_SESSION_CONNECTION_GENERATION_STALE";
+      error.status = 409;
+      error.currentConnectionGeneration = currentGeneration;
+      throw error;
+    }
   }
-  // The explicit generation was captured before the verified browser read.
-  // Tolerate bounded device clock skew while keeping the canonical watermark
-  // at or after the server's connection boundary. Never relabel a generation.
-  return captured.getTime() < startedAt.getTime() ? startedAt : captured;
 }
 
 async function requireLiveCreatorSessionReader({ db, agencyId, creatorId, userId = null, member = null }) {
@@ -204,7 +201,7 @@ function publicState(record, { includePayload = false } = {}) {
   if (!record) {
     return {
       revision: 0, status: "MISSING", connectionGeneration: 0, payloadVersion: 1, portableReady: false, encryptionMode: null, keyVersion: null, platformUserId: null,
-      credentialHash: null, coherenceHash: null, capturedAt: null, capturedByDeviceId: null, sourceRequestId: null,
+      credentialHash: null, coherenceHash: null, capturedAt: null, receivedAt: null, capturedByDeviceId: null, sourceRequestId: null,
       revokedAt: null, updatedAt: null, ...(includePayload ? { payload: null, opaquePayload: null } : {}),
     };
   }
@@ -230,7 +227,7 @@ function publicState(record, { includePayload = false } = {}) {
   return {
     revision: Number(record.revision || 0), status: String(record.status || "MISSING"), connectionGeneration: Number(record.connectionGeneration || 0), payloadVersion: Number(record.payloadVersion || 1),
     portableReady: record.portableReady === true, encryptionMode, keyVersion: record.keyVersion == null ? null : Number(record.keyVersion), platformUserId: record.platformUserId || null,
-    credentialHash: record.credentialHash || null, coherenceHash: record.coherenceHash || null, capturedAt: record.capturedAt || null,
+    credentialHash: record.credentialHash || null, coherenceHash: record.coherenceHash || null, capturedAt: record.capturedAt || null, receivedAt: record.receivedAt || null,
     capturedByDeviceId: record.capturedByDeviceId || null, sourceRequestId: record.sourceRequestId || null, revokedAt: record.revokedAt || null, updatedAt: record.updatedAt || null,
     ...(includePayload ? { payload: null, opaquePayload } : {}),
   };
@@ -290,39 +287,6 @@ function sessionConflict(current) {
   return error;
 }
 
-function captureTimeConflict(code, message, current = null) {
-  const error = new Error(message);
-  error.code = code;
-  error.status = 409;
-  if (current) error.current = publicState(current, { includePayload: false });
-  return error;
-}
-
-function assertCapturedAtNotFromFuture(captured, now = new Date()) {
-  if (captured.getTime() > now.getTime() + CREATOR_SESSION_CAPTURE_CLOCK_SKEW_MS) {
-    throw captureTimeConflict(
-      "CREATOR_SESSION_CAPTURED_AT_FUTURE",
-      "Creator session evidence is too far in the future",
-    );
-  }
-}
-
-function canonicalCapturedAtForWrite(current, captured) {
-  if (!current?.capturedAt) return captured;
-  const currentCaptured = new Date(current.capturedAt);
-  if (Number.isNaN(currentCaptured.getTime())) return captured;
-  if (captured.getTime() < currentCaptured.getTime() - CREATOR_SESSION_CAPTURE_CLOCK_SKEW_MS) {
-    throw captureTimeConflict(
-      "CREATOR_SESSION_CAPTURED_AT_STALE",
-      "Creator session evidence is older than the current canonical evidence",
-      current,
-    );
-  }
-  // Tolerate bounded clock skew between devices without ever moving the
-  // canonical freshness watermark backwards.
-  return captured.getTime() >= currentCaptured.getTime() ? captured : currentCaptured;
-}
-
 function sameWriteRequest(current, { requestId, deviceId, coherenceHash, credentialHash, platformUserId, portableReady, connectionGeneration, stored }) {
   if (!current || current.sourceRequestId !== requestId || current.capturedByDeviceId !== deviceId) return false;
   if (current.status !== "ACTIVE"
@@ -351,6 +315,9 @@ async function writeCreatorSession({
   db, agencyId, creatorId, actorUserId, actorMember, deviceId, baseRevision, requestId, capturedAt, connectionGeneration, platformUserId,
   opaquePayload, credentialHash: suppliedCredentialHash, coherenceHash: suppliedCoherenceHash, portableReady: suppliedPortableReady = false,
 }) {
+  // Diagnostic server receipt time is stable across transaction retries. It is
+  // persisted only with newly accepted evidence, never an idempotent/no-op write.
+  const receivedAt = new Date();
   const revision = requireVersion(baseRevision, { code: "CREATOR_SESSION_BASE_REVISION_INVALID", label: "baseRevision" });
   const generation = requireVersion(connectionGeneration, { code: "CREATOR_SESSION_CONNECTION_GENERATION_INVALID", label: "connectionGeneration" });
   const normalizedRequestId = nullableText(requestId, 180);
@@ -371,7 +338,6 @@ async function writeCreatorSession({
   const captured = capturedAt instanceof Date ? new Date(capturedAt.getTime())
     : typeof capturedAt === "string" && capturedAt.trim() ? new Date(capturedAt) : new Date(NaN);
   if (Number.isNaN(captured.getTime())) { const error = new Error("capturedAt is invalid"); error.code = "CREATOR_SESSION_CAPTURED_AT_INVALID"; error.status = 400; throw error; }
-  assertCapturedAtNotFromFuture(captured);
   const writeIdentity = {
     requestId: normalizedRequestId, deviceId, coherenceHash, credentialHash, platformUserId: identity,
     portableReady, connectionGeneration: generation, stored,
@@ -380,7 +346,7 @@ async function writeCreatorSession({
   return runSessionSerializable(db, async (tx) => {
     await lockDbAdvisoryXact({ db: tx, key: creatorConnectionLockKey(agencyId, creatorId) });
     const creator = await requireLiveCreatorSessionWriteTarget({ db: tx, agencyId, creatorId, platformUserId: identity });
-    const connectionCapturedAt = assertWriteBelongsToConnectionGeneration({ creator, capturedAt: captured, connectionGeneration: generation });
+    assertWriteBelongsToConnectionGeneration({ creator, connectionGeneration: generation });
     await assertDeviceCanUseCreatorKey({ db: tx, agencyId, creatorId, keyVersion: stored.keyVersion, deviceId, member: actorMember });
     const current = await tx.creatorSessionState.findUnique({ where: { creatorId } });
     if (current && current.agencyId !== agencyId) throw sessionConflict(current);
@@ -390,7 +356,7 @@ async function writeCreatorSession({
       try {
         const created = await tx.creatorSessionState.create({ data: {
           agencyId, creatorId, revision: 1, status: "ACTIVE", connectionGeneration: generation, payloadVersion: stored.payloadVersion, portableReady, encryptionMode: "CLIENT_E2E_V1", keyVersion: stored.keyVersion,
-          encryptedPayload: stored.ciphertext, iv: stored.iv, tag: stored.tag, algorithm: stored.algorithm, platformUserId: identity, credentialHash, coherenceHash, capturedAt: connectionCapturedAt,
+          encryptedPayload: stored.ciphertext, iv: stored.iv, tag: stored.tag, algorithm: stored.algorithm, platformUserId: identity, credentialHash, coherenceHash, capturedAt: captured, receivedAt,
           capturedByUserId: actorUserId, capturedByDeviceId: deviceId, sourceRequestId: normalizedRequestId, revokedAt: null, revokeReason: null,
         } });
         return { state: publicState(created, { includePayload: false }), idempotent: false, unchanged: false };
@@ -415,12 +381,11 @@ async function writeCreatorSession({
       error.current = publicState(current, { includePayload: false });
       throw error;
     }
-    const canonicalCapturedAt = canonicalCapturedAtForWrite(current, connectionCapturedAt);
     const sameRepresentation = Number(current.keyVersion) === Number(stored.keyVersion);
     if (current.status === "ACTIVE" && current.coherenceHash === coherenceHash && current.credentialHash === credentialHash && current.platformUserId === identity && current.portableReady === portableReady && sameRepresentation) return { state: publicState(current, { includePayload: false }), idempotent: false, unchanged: true };
     const updated = await tx.creatorSessionState.updateMany({ where: { creatorId, agencyId, revision, encryptionMode: "CLIENT_E2E_V1" }, data: {
       revision: { increment: 1 }, status: "ACTIVE", connectionGeneration: generation, payloadVersion: stored.payloadVersion, portableReady, encryptionMode: "CLIENT_E2E_V1", keyVersion: stored.keyVersion,
-      encryptedPayload: stored.ciphertext, iv: stored.iv, tag: stored.tag, algorithm: stored.algorithm, platformUserId: identity, credentialHash, coherenceHash, capturedAt: canonicalCapturedAt,
+      encryptedPayload: stored.ciphertext, iv: stored.iv, tag: stored.tag, algorithm: stored.algorithm, platformUserId: identity, credentialHash, coherenceHash, capturedAt: captured, receivedAt,
       capturedByUserId: actorUserId, capturedByDeviceId: deviceId, sourceRequestId: normalizedRequestId, revokedAt: null, revokeReason: null,
     } });
     if (updated.count !== 1) {
@@ -479,6 +444,7 @@ async function reinitializeCreatorSessionInTransaction({
       credentialHash: null,
       coherenceHash: null,
       capturedAt: startedAt,
+      receivedAt: null,
       capturedByUserId: actorUserId,
       capturedByDeviceId: nullableText(deviceId, 180),
       sourceRequestId: `connection-generation:${generation}`,
@@ -561,6 +527,7 @@ async function revokeCreatorSessionInTransaction({ tx, agencyId, creatorId, acto
       coherenceHash: null,
       portableReady: false,
       capturedAt: now,
+      receivedAt: null,
       capturedByUserId: actorUserId,
       capturedByDeviceId: deviceId,
       sourceRequestId: normalizedRequestId,

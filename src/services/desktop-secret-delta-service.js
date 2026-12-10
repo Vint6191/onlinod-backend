@@ -18,6 +18,32 @@ function codedError(code, message, status = 409, extra = null) {
   return error;
 }
 
+const CREATOR_LOCAL_ERROR_CODES = new Set([
+  "CREATOR_NOT_FOUND",
+  "DESKTOP_SECRET_CREATOR_ACCESS_REVOKED",
+  "CREATOR_SESSION_CREATOR_INACTIVE",
+  "CREATOR_SESSION_LEGACY_ENVELOPE_UNSUPPORTED",
+  "CREATOR_SESSION_CORRUPT",
+  "CREATOR_PROXY_MISSING",
+  "CREATOR_PROXY_OWNER_MISMATCH",
+  "CREATOR_PROXY_DISABLED",
+  "PROXY_E2E_OWNER_MISSING",
+  "PROXY_LEGACY_CREDENTIALS_UNSUPPORTED",
+  "PROXY_CREDENTIALS_CORRUPT",
+  "CRYPTO_CREATOR_KEY_VERSION_CONFLICT",
+  "CRYPTO_CREATOR_KEY_NOT_ENROLLED",
+  "CRYPTO_OWNER_KEY_NOT_ENROLLED",
+]);
+
+// Only explicit, synchronous creator validation failures become item errors.
+// Database and shared authority failures remain failures of the whole read.
+function recordCreatorFailure(failures, creatorId, error) {
+  if (!CREATOR_LOCAL_ERROR_CODES.has(error?.code)) throw error;
+  if (!failures.has(creatorId)) {
+    failures.set(creatorId, { code: error.code, message: error.message, status: error.status });
+  }
+}
+
 function clean(value, max = 180) {
   const text = String(value || "").trim();
   return text.length > max ? text.slice(0, max) : text;
@@ -103,25 +129,38 @@ function networkRuntime(row) {
   };
 }
 
-async function assertBatchKeyAccess({ tx, agencyId, userId, deviceId, member, rows, requestsById }) {
+async function assertBatchKeyAccess({ tx, agencyId, userId, deviceId, member, rows, requestsById, failures }) {
+  // Keep shared crypto authority checks even if local validation rejects every
+  // requested envelope. Non-secret DIRECT metadata needs no crypto enrollment.
+  const needsCryptoAuthority = rows.some((row) => {
+    const request = requestsById.get(row.id);
+    return (request?.session && row.sessionState?.status === "ACTIVE")
+      || (request?.network && row.networkProfile?.mode === "PROXY" && row.networkProfile?.proxyEndpoint?.hasCredentials);
+  });
   const requirements = [];
   for (const row of rows) {
     const request = requestsById.get(row.id);
-    if (!request) continue;
-    for (const keyVersion of requiredKey(row, request)) {
-      const state = row.cryptoKeyState || null;
-      if (!state || Number(state.activeVersion) !== keyVersion) {
-        throw codedError("CRYPTO_CREATOR_KEY_VERSION_CONFLICT", "Creator encryption key version is stale or not initialized", 409, { creatorId: row.id, currentVersion: state?.activeVersion || null });
-      }
-      requirements.push({ creatorId: row.id, keyVersion, rootVersion: Number(state.rootVersion || 1) });
+    if (!request || failures.has(row.id)) continue;
+    try {
+      const creatorRequirements = requiredKey(row, request).map((keyVersion) => {
+        const state = row.cryptoKeyState || null;
+        if (!state || Number(state.activeVersion) !== keyVersion) {
+          throw codedError("CRYPTO_CREATOR_KEY_VERSION_CONFLICT", "Creator encryption key version is stale or not initialized", 409, { creatorId: row.id, currentVersion: state?.activeVersion || null });
+        }
+        return { creatorId: row.id, keyVersion, rootVersion: Number(state.rootVersion || 1) };
+      });
+      requirements.push(...creatorRequirements);
+    } catch (error) {
+      recordCreatorFailure(failures, row.id, error);
     }
   }
-  if (!requirements.length) return;
+  if (!needsCryptoAuthority) return;
 
   const identity = await tx.deviceCryptoIdentity.findUnique({ where: { agencyId_deviceId: { agencyId, deviceId } } });
   assertIdentity(identity, { agencyId, userId });
 
   if (!isOwner(member)) {
+    if (!requirements.length) return;
     const creatorIds = Array.from(new Set(requirements.map((x) => x.creatorId)));
     const wraps = await tx.creatorDeviceKeyWrap.findMany({
       where: { agencyId, deviceId, revokedAt: null, creatorId: { in: creatorIds } },
@@ -130,7 +169,7 @@ async function assertBatchKeyAccess({ tx, agencyId, userId, deviceId, member, ro
     const allowed = new Set(wraps.map((row) => `${row.creatorId}|${Number(row.keyVersion)}`));
     for (const required of requirements) {
       if (!allowed.has(`${required.creatorId}|${required.keyVersion}`)) {
-        throw codedError("CRYPTO_CREATOR_KEY_NOT_ENROLLED", "This device is not enrolled for the creator encryption key", 403, { creatorId: required.creatorId });
+        recordCreatorFailure(failures, required.creatorId, codedError("CRYPTO_CREATOR_KEY_NOT_ENROLLED", "This device is not enrolled for the creator encryption key", 403));
       }
     }
     return;
@@ -138,6 +177,7 @@ async function assertBatchKeyAccess({ tx, agencyId, userId, deviceId, member, ro
 
   const root = await tx.agencyCryptoRoot.findUnique({ where: { agencyId } });
   if (!root || root.status !== "ACTIVE") throw codedError("CRYPTO_ROOT_NOT_INITIALIZED", "Agency encryption root is not initialized", 409);
+  if (!requirements.length) return;
   const currentRootVersion = Number(root.version);
   const requiredVersions = Array.from(new Set(requirements.map((x) => x.rootVersion)));
   const wrapVersions = Array.from(new Set([...requiredVersions, currentRootVersion]));
@@ -159,7 +199,7 @@ async function assertBatchKeyAccess({ tx, agencyId, userId, deviceId, member, ro
     const rootVersion = required.rootVersion;
     const allowed = direct.has(rootVersion) || (hasCurrent && rootVersion < currentRootVersion && bridged.has(rootVersion));
     if (!allowed) {
-      throw codedError("CRYPTO_OWNER_KEY_NOT_ENROLLED", "This owner device cannot reach the Agency Master Key generation required by this creator", 403, { creatorId: required.creatorId });
+      recordCreatorFailure(failures, required.creatorId, codedError("CRYPTO_OWNER_KEY_NOT_ENROLLED", "This owner device cannot reach the Agency Master Key generation required by this creator", 403));
     }
   }
 }
@@ -195,27 +235,41 @@ async function buildDesktopSecretDelta({ db, agencyId, userId, member, deviceId,
       },
     });
     const byId = new Map(rows.map((row) => [row.id, row]));
+    const failures = new Map();
     for (const request of normalized) {
       const row = byId.get(request.creatorId);
-      if (!row) throw codedError("CREATOR_NOT_FOUND", "Creator not found", 404, { creatorId: request.creatorId });
-      if (!canAccessCreator(liveMember, request.creatorId)) {
-        throw codedError("DESKTOP_SECRET_CREATOR_ACCESS_REVOKED", "Creator access was revoked before secret delta could be read", 403, { creatorId: request.creatorId });
+      try {
+        if (!row) throw codedError("CREATOR_NOT_FOUND", "Creator not found", 404);
+        if (!canAccessCreator(liveMember, request.creatorId)) {
+          throw codedError("DESKTOP_SECRET_CREATOR_ACCESS_REVOKED", "Creator access was revoked before secret delta could be read", 403);
+        }
+        if (request.session && row.sessionState?.status === "ACTIVE") assertCreatorSessionTargetActive(row);
+      } catch (error) {
+        recordCreatorFailure(failures, request.creatorId, error);
       }
-      if (request.session && row.sessionState?.status === "ACTIVE") assertCreatorSessionTargetActive(row);
     }
     const requestsById = new Map(normalized.map((x) => [x.creatorId, x]));
-    await assertBatchKeyAccess({ tx, agencyId, userId, deviceId, member: liveMember, rows, requestsById });
+    await assertBatchKeyAccess({ tx, agencyId, userId, deviceId, member: liveMember, rows, requestsById, failures });
     const creatorCatalogGeneration = await currentCreatorCatalogGeneration({ db: tx, agencyId });
     return {
       ok: true,
       authority: desktopAuthorityProof(liveMember, creatorCatalogGeneration),
       items: normalized.map((request) => {
-        const row = byId.get(request.creatorId);
-        return {
-          creatorId: request.creatorId,
-          ...(request.session ? { session: publicState(row.sessionState, { includePayload: true }) } : {}),
-          ...(request.network ? { network: networkRuntime(row) } : {}),
-        };
+        if (!failures.has(request.creatorId)) {
+          const row = byId.get(request.creatorId);
+          try {
+            return {
+              creatorId: request.creatorId,
+              ...(request.session ? { session: publicState(row.sessionState, { includePayload: true }) } : {}),
+              ...(request.network ? { network: networkRuntime(row) } : {}),
+            };
+          } catch (error) {
+            recordCreatorFailure(failures, request.creatorId, error);
+          }
+        }
+        // Omit both secret fields: old clients reject this creator's missing
+        // component while still resolving healthy items in the same batch.
+        return { creatorId: request.creatorId, error: failures.get(request.creatorId) };
       }),
     };
   });

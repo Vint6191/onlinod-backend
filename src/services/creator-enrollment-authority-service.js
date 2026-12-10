@@ -279,8 +279,11 @@ function assertCanonicalForConnection({ creator, canonical, remoteId, connection
   }
   const startedAt = creator.connectionStartedAt ? new Date(creator.connectionStartedAt) : null;
   const capturedAt = canonical.capturedAt ? new Date(canonical.capturedAt) : null;
-  if (!startedAt || Number.isNaN(startedAt.getTime()) || !capturedAt || Number.isNaN(capturedAt.getTime()) || capturedAt.getTime() < startedAt.getTime()) {
-    throw codedError("CREATOR_CANONICAL_SESSION_STALE_GENERATION", "Canonical creator session predates the current connection generation", 409);
+  // Device capture clocks do not order connection generations. The explicit
+  // generation and positive canonical revision above establish that boundary;
+  // retain timestamp shape checks without comparing client and server clocks.
+  if (!startedAt || Number.isNaN(startedAt.getTime()) || !capturedAt || Number.isNaN(capturedAt.getTime())) {
+    throw codedError("CREATOR_CANONICAL_SESSION_STALE_GENERATION", "Canonical creator session or connection start timestamp is invalid", 409);
   }
 }
 
