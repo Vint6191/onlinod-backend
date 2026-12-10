@@ -12,7 +12,8 @@ const { lockSfsScope, sfsCandidateWhere, readSfsProjectionAuthority } = require(
 const { readDailyQuota, readDailyQuotaBatch } = require("./automation-daily-quota-service");
 const { projectFanObservationBatch, scheduleFanDataPointRefresh, scheduleDurableFanDataRefreshDebt } = require("./fan-data-authority-service");
 const { consumeFanObservationToken } = require("./fan-observation-token-service");
-const { PRECOMMIT_MUTABLE_STATUSES, ACTIVE_WRITE_WORKFLOW_STATUSES } = require("./automation-delivery-statuses");
+const { PRECOMMIT_MUTABLE_STATUSES } = require("./automation-delivery-statuses");
+const { readSfsEpisodeBlocks } = require("./sfs-active-episode");
 const {
   getAutomationControlSnapshot,
   assertAutomationEnabled,
@@ -43,7 +44,6 @@ const {
   isSfsCleanupDelivery,
 } = require("./sfs-constants");
 
-const ACTIVE_DELIVERY_STATUSES = [...ACTIVE_WRITE_WORKFLOW_STATUSES];
 const RETRYABLE_FAILURES = new Set(["network_error", "timeout", "rate_limited", "temporary_of_error", "backend_unavailable", "lease_lost", "creator_unavailable", "comment_result_unknown"]);
 function object(value) { return value && typeof value === "object" && !Array.isArray(value) ? value : {}; }
 function clean(value, max = 500) { const text = String(value ?? "").trim(); return text ? text.slice(0, max) : null; }
@@ -335,12 +335,18 @@ async function planSfsTargets({ agencyId, creatorId, userId = null, candidateId 
       creatorId,
       fanIds: candidates.map((candidate) => candidate.targetUserId).filter(Boolean),
     });
+    const episodeBlocks = await readSfsEpisodeBlocks(tx, { agencyId, creatorId, candidates });
     const created = []; const skipped = []; const refreshFanIds = new Set(); const refreshFields = new Set();
     const now = new Date();
     for (const candidate of candidates) {
       if (!remaining) break;
+      const episode = episodeBlocks.get(candidate.id);
+      if (episode?.reason) {
+        skipped.push({ id: candidate.id, reason: "active_delivery", episodeBlockReason: episode.reason });
+        continue;
+      }
       const current = currentByFan.get(String(candidate.targetUserId || "")) || null;
-      const eligibility = evaluateSfsFollowCurrent(candidate, current, settings, now);
+      const eligibility = evaluateSfsFollowCurrent(candidate, current, settings, now, {}, { planningEpisodeTerminal: episode?.terminal === true });
       const reason = eligibility.code;
       if (!eligibility.eligible) {
         if (eligibility.refreshRequired === true && candidate.targetUserId) {
@@ -365,10 +371,6 @@ async function planSfsTargets({ agencyId, creatorId, userId = null, candidateId 
         skipped.push({ id: candidate.id, reason, refreshRequired: eligibility.refreshRequired === true, refreshFields: eligibility.refreshFields || [] }); continue;
       }
       if (!candidate.targetUserId) { skipped.push({ id: candidate.id, reason: "invalid_target" }); continue; }
-      const active = await tx.automationDelivery.findFirst({
-        where: { agencyId, creatorId, moduleKey: SFS_MODULE_KEY, fanId: candidate.targetUserId, status: { in: ACTIVE_DELIVERY_STATUSES } }, select: { id: true },
-      });
-      if (active) { skipped.push({ id: candidate.id, reason: "active_delivery" }); continue; }
       const generation = candidate.generation + 1;
       const idempotencyKey = `${sfsTargetGenerationKey(creatorId, candidate.targetUserId, generation)}:follow`;
       const notBefore = await nextAutomationWriteSlot({
@@ -794,17 +796,20 @@ async function listSfs({ agencyId, creatorId, search = "", state = null, offset 
   ]);
   const [candidates, used, recoveryRequired, queued, running, commentsToday, likesToday, targetsToday, targetsMonth, failed] = metricsRows;
   const currentByFan = await readFanCurrentMap(db, { agencyId, creatorId, fanIds: items.map((item) => item.targetUserId).filter(Boolean) });
+  const episodeBlocks = await readSfsEpisodeBlocks(db, { agencyId, creatorId, candidates: items });
   const decisionRows = items.map((item) => {
     const current = currentByFan.get(String(item.targetUserId || "")) || null;
-    const decision = evaluateSfsFollowCurrent(item, current, settings, new Date());
+    const episode = episodeBlocks.get(item.id);
+    const decision = evaluateSfsFollowCurrent(item, current, settings, new Date(), {}, { planningEpisodeTerminal: episode?.terminal === true });
     const rel = current?.relationship || null;
     return {
       ...item,
       relationship: rel,
       creatorFollowing: rel?.creatorFollowsFan ?? null,
       subscribePriceCents: rel?.subscribePriceCents ?? null,
-      currentEligibility: decision.code,
-      eligible: decision.eligible === true,
+      episodeBlockReason: episode?.reason || null,
+      currentEligibility: episode?.reason ? "active_delivery" : decision.code,
+      eligible: !episode?.reason && decision.eligible === true,
       currentRefreshRequired: decision.refreshRequired === true,
       currentRefreshFields: decision.refreshFields || [],
     };

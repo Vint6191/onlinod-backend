@@ -141,7 +141,7 @@ function normalizeSfsTarget(value, sourcePostIds = []) {
   };
 }
 
-function targetEligibility(candidate, settings, now = new Date(), { activeFollowDeliveryId = null } = {}) {
+function targetEligibility(candidate, settings, now = new Date(), { activeFollowDeliveryId = null, planningEpisodeTerminal = false } = {}) {
   if (!candidate) return "invalid_target";
   if (settings?.commentsEnabled === false && settings?.commentLikesEnabled === false) return "actions_disabled";
   if (candidate.blocked) return "blocked";
@@ -175,7 +175,9 @@ function targetEligibility(candidate, settings, now = new Date(), { activeFollow
     && candidate.latestActionType === "SFS_FOLLOW_TARGET"
     && candidate.phase === "FOLLOW"
     && ["QUEUED", "FOLLOWING"].includes(candidate.state);
-  if (!ownsActiveFollow && ["QUEUED", "FOLLOWING", "SCANNING", "ACTING", "UNFOLLOW_DUE", "UNFOLLOWING", "RECOVERY_REQUIRED"].includes(String(candidate.state || ""))) return "active_delivery";
+  // Only the planner/card's live episode read may discharge a stale state after
+  // a proven terminal outcome. Write admission never supplies this option.
+  if (!ownsActiveFollow && !planningEpisodeTerminal && ["QUEUED", "FOLLOWING", "SCANNING", "ACTING", "UNFOLLOW_DUE", "UNFOLLOWING", "RECOVERY_REQUIRED"].includes(String(candidate.state || ""))) return "active_delivery";
   return "eligible";
 }
 
