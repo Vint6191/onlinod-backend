@@ -5,6 +5,10 @@ const { createHash } = require("node:crypto");
 const EXACT_OF_RECEIPT_PROTOCOL = "EXACT_OF_RECEIPT_V1";
 const EXACT_RECEIPT_KINDS = Object.freeze(["MASS_QUEUE_CREATE", "VAULT_RELAY_SEND", "CUSTOM_RELAY_SEND", "VAULT_CREATE_LIST"]);
 const BINDING_FIELDS = Object.freeze(["writeId", "agencyId", "creatorId", "userId", "deviceId", "kind", "requestKey", "payloadFingerprint", "writeCommitRevision"]);
+// V1 clients already journaled unbounded diagnostic strings. Keep the existing
+// HTTP transport budget for those immutable receipts; newer clients bound and
+// sanitize diagnostics before their first local journal write.
+const UNKNOWN_RESULT_MAX_BYTES = 2 * 1024 * 1024;
 
 function invalid(message) {
   throw Object.assign(new Error(message), { code: "EXACT_RECEIPT_INVALID", status: 400 });
@@ -40,7 +44,11 @@ function validateExactReceipt(receipt) {
   if (receipt.outcome === "OBSERVED_UNKNOWN") {
     // No endpoint/status pair currently has an independently established strong
     // no-effect contract. HTTP errors are observations, not resend authority.
-    exactKeys(receipt.result, [], "unknown result");
+    exactKeys(receipt.result, ["code", "error"], "unknown result");
+    if (Object.hasOwn(receipt.result, "code") && typeof receipt.result.code !== "string") invalid("Invalid unknown diagnostic code");
+    // Existing Desktop producers persisted error:null when no text was present.
+    if (Object.hasOwn(receipt.result, "error") && receipt.result.error !== null && typeof receipt.result.error !== "string") invalid("Invalid unknown diagnostic error");
+    if (Buffer.byteLength(JSON.stringify(receipt.result), "utf8") > UNKNOWN_RESULT_MAX_BYTES) invalid("Unknown result diagnostics exceed the V1 transport budget");
   } else {
     if (receipt.providerStatus < 200 || receipt.providerStatus >= 300) invalid("Success requires an actual successful provider response");
     if (binding.kind === "MASS_QUEUE_CREATE") {

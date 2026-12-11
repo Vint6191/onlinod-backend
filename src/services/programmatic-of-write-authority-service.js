@@ -1570,8 +1570,12 @@ async function settleExactProgrammaticWrite(input) {
     // Null/omitted optional receipt fields mean unknown, not deletion.
     const completedResult = { ...result };
     if (preserveCompletedProof) {
-      for (const [key, value] of Object.entries(receipt.result)) {
-        if (completedResult[key] == null && value != null) completedResult[key] = value;
+      // UNKNOWN diagnostics belong only to exactReceipt. Even a late observation
+      // must not turn diagnostic code/error into canonical provider proof fields.
+      if (success) {
+        for (const [key, value] of Object.entries(receipt.result)) {
+          if (completedResult[key] == null && value != null) completedResult[key] = value;
+        }
       }
       const messageId = clean(result.messageId || delivery.messageId || receipt.result.messageId, 180);
       if (messageId) completedResult.messageId = messageId;
