@@ -61,6 +61,8 @@ async function selectBillableTelegramWorkIds({ db, agencyId, scope, take, instru
       SELECT t."id",t."createdAt" FROM "TelegramDeliveryIntent" t
       WHERE t."agencyId"=$1 AND t."creatorId"=c."id"
         AND t."state" IN ('PLANNED','CLAIMED','FAILED_PRECOMMIT')
+        AND NOT EXISTS (SELECT 1 FROM "AgencyTelegramMtprotoAccount" a
+          WHERE a."agencyId"=t."agencyId" AND a."id"=t."accountId" AND a."sendPauseUntil">clock.at)
         AND (t."state"<>'CLAIMED' OR t."claimUntil" IS NULL OR t."claimUntil"<=clock.at)
         AND NOT (t."state"='PLANNED' AND t."commitStartedAt" IS NULL
           AND starts_with(COALESCE(t."outcomeReason",''),'PRECOMMIT_PROVIDER_UNAVAILABLE:'))

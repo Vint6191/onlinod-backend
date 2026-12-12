@@ -204,9 +204,23 @@ test("Telegram MTProto storage is agency-scoped, owner/admin managed and never r
   const listed = await service.getTelegramMtprotoSettings({ agencyId: "agency-1", member: owner, db: telegramReadDb });
   assert.match(listed.remindersRevision, /^[a-f0-9]{64}$/);
   assert.match(listed.accounts[0].revision, /^[a-f0-9]{64}$/);
-  assert.deepEqual(listed, { available: true, remindersRevision: listed.remindersRevision, accounts: [{ revision: listed.accounts[0].revision, id: "tg-1", apiId: 12345678, sessionReady: true, lifecycleState: "ACTIVE", retirementRequestedAt: null, drainRequired: false, drainCompleted: false, forceRetireAvailable: false }], reminders: DEFAULT_REMINDERS });
+  assert.deepEqual(listed, { available: true, remindersRevision: listed.remindersRevision, accounts: [{ revision: listed.accounts[0].revision, sendPause: null, id: "tg-1", apiId: 12345678, sessionReady: true, lifecycleState: "ACTIVE", retirementRequestedAt: null, drainRequired: false, drainCompleted: false, forceRetireAvailable: false }], reminders: DEFAULT_REMINDERS });
   assert.equal(JSON.stringify(listed).includes("SESSION_SECRET_VALUE"), false);
   assert.equal(JSON.stringify(listed).includes("0123456789abcdef"), false);
+
+  const clock = new Date("2026-12-12T10:00:00Z");
+  stored.sendPauseUntil = new Date(+clock + 60000);
+  stored.sendPauseObservation = { key: "internal-only", rawSeconds: "6000000" };
+  const paused = await service.getTelegramMtprotoSettings({ agencyId: "agency-1", member: owner, db: {
+    ...telegramReadDb,
+    $queryRawUnsafe: (sql, ...params) => sql.includes("clock_timestamp")
+      ? Promise.resolve([{ authorityNow: clock }]) : telegramReadDb.$queryRawUnsafe(sql, ...params),
+  } });
+  assert.deepEqual(paused, { ...listed, accounts: [{ ...listed.accounts[0],
+    sendPause: { reason: "FLOOD_WAIT", until: stored.sendPauseUntil.toISOString(), serverNow: clock.toISOString() },
+  }] });
+  delete stored.sendPauseUntil;
+  delete stored.sendPauseObservation;
 
   const adminListed = await service.getTelegramMtprotoSettings({ agencyId: "agency-1", member: admin, db: telegramReadDb });
   assert.equal(adminListed.available, true);

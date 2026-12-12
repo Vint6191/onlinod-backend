@@ -1,4 +1,5 @@
 "use strict";
+const { sendPause } = require("./telegram-send-pause");
 const { digest } = require("./team-command-contract");
 const { SETTINGS_KEY, normalizeTelegramCustomReminders } = require("./custom-order-reminders");
 const { decryptTelegramCredentials } = require("./telegram-mtproto-credentials");
@@ -35,6 +36,7 @@ function publicAccount(row, now) {
     id: row.id,
     apiId: row.apiId,
     sessionReady,
+    sendPause: sendPause(row, now),
     lifecycleState: row.lifecycleState,
     retirementRequestedAt: iso(row.retirementRequestedAt),
     drainRequired: retiring && !drained,

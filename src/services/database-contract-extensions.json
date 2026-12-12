@@ -1,5 +1,5 @@
 {
-  "version": "nod_current_v51_creator_session_receipt",
+  "version": "nod_current_v52_telegram_send_pause",
   "migrations": [
     {
       "migration": "20261014000000_notification_source_ledger",
@@ -232,6 +232,10 @@
     {
       "migration": "20261210000000_creator_session_received_at",
       "checksum": "ae6d29625fa0c1f73ee7ce6d9538f19b336a2eb95a27cefa245606d8a7854af4"
+    },
+    {
+      "migration": "20261212000000_telegram_send_pause",
+      "checksum": "d6068769d1d2d2ca30f905cfe94da21790153a6a5e2f12c5c8b10f69b12d0852"
     }
   ],
   "extension": {
@@ -5763,6 +5767,30 @@
         "name": "receivedAt",
         "data_type": "timestamp without time zone",
         "udt_name": "timestamp",
+        "is_nullable": "YES",
+        "column_default": null
+      },
+      {
+        "table": "AgencyTelegramMtprotoAccount",
+        "name": "sendPauseUntil",
+        "data_type": "timestamp without time zone",
+        "udt_name": "timestamp",
+        "is_nullable": "YES",
+        "column_default": null
+      },
+      {
+        "table": "AgencyTelegramMtprotoAccount",
+        "name": "sendPauseObservation",
+        "data_type": "jsonb",
+        "udt_name": "jsonb",
+        "is_nullable": "YES",
+        "column_default": null
+      },
+      {
+        "table": "TelegramDeliveryIntent",
+        "name": "providerWait",
+        "data_type": "jsonb",
+        "udt_name": "jsonb",
         "is_nullable": "YES",
         "column_default": null
       }

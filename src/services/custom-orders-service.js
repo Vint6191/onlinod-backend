@@ -3,6 +3,8 @@ const { runDbTransaction, lockDbAdvisoryXact } = require("./db-transaction-servi
 
 
 const crypto = require("node:crypto");
+const { dbAuthorityNow } = require("./db-time-authority-service");
+const { sendPause } = require("./telegram-send-pause");
 const { readInstructionManifest, instructionDeliveryState } = require("./custom-instruction-manifest");
 const { audit } = require("./audit-service");
 const { allowedCreatorScope, requireCreatorAccess } = require("../middleware/automation-permissions");
@@ -182,13 +184,29 @@ const ORDER_INCLUDE = Object.freeze({
   createdByMember: { select: { id: true, displayName: true, roleKey: true, user: { select: { name: true, email: true } } } },
 });
 
-async function attachInstructionSummaries({ rows, agencyId, member, db }) {
+async function attachInstructionSummaries({ rows, agencyId, member, db, now }) {
   if (!rows.length || !db.telegramDeliveryIntent?.findMany) return rows;
   const instructions = await db.telegramDeliveryIntent.findMany({ where: { agencyId, customOrderId: { in: rows.map(row => row.id) }, kind: { in: ["TASK", "REVISION_REQUEST", "INSTRUCTION_CONTINUATION"] } },
     orderBy: [{ createdAt: "desc" }, { id: "desc" }], distinct: ["customOrderId"] });
   const canContinue = member && await require("./team-access-control").canUsePermission({ member, key: "content.review_customs", db });
+  // A historical instruction stays bound to its original Telegram account.
+  // Fetch only the pause projection, once for this authorized page of orders.
+  const byOrder = new Map(instructions.map(item => [item.customOrderId, item]));
+  const accountFor = row => byOrder.get(row.id)?.accountId || row.creator?.telegramAccountId;
+  const ids = [...new Set(rows.map(accountFor).filter(Boolean))];
+  const accounts = ids.length ? await db.agencyTelegramMtprotoAccount.findMany({
+    where: { agencyId, id: { in: ids } }, select: { id: true, sendPauseUntil: true },
+  }) : [];
+  const auto = rows.some(row => !accountFor(row)) ? await db.agencyTelegramMtprotoAccount.findMany({
+    where: { agencyId, lifecycleState: "ACTIVE" }, select: { id: true, sendPauseUntil: true },
+    orderBy: { id: "asc" }, take: 2,
+  }) : [];
+  const clock = [...accounts, ...auto].some(a => a.sendPauseUntil)
+    ? await dbAuthorityNow({ db, fallbackNow: now }) : now;
   for (const row of rows) {
-    const instruction = instructions.find(item => item.customOrderId === row.id);
+    const instruction = byOrder.get(row.id);
+    const account = accountFor(row) ? accounts.find(a => a.id === accountFor(row)) : auto.length === 1 ? auto[0] : null;
+    row.telegramSendPause = sendPause(account, clock);
     if (!instruction) continue;
     const manifest = readInstructionManifest(instruction);
     const legacyIncomplete = require("./custom-instruction-continuation-service").sourceLooksIncomplete(instruction, row);
@@ -250,6 +268,7 @@ function serializeOrder(row, now = new Date()) {
     priceCents: Math.max(0, Number(row.priceCents || 0)), price: Math.max(0, Number(row.priceCents || 0)) / 100,
     ...paymentSnapshot(row.priceCents, row.paidAmountCents),
     telegramTaskMessageId: row.telegramTaskMessageId == null ? null : String(row.telegramTaskMessageId),
+    telegramSendPause: row.telegramSendPause || null,
     ...(row.telegramInstruction ? { telegramInstruction: row.telegramInstruction } : {}),
     telegramReferenceMessageIds: Array.isArray(row.telegramReferenceMessageIds) ? row.telegramReferenceMessageIds.map(String) : [],
     telegramLastModelMessageId: row.telegramLastModelMessageId == null ? null : String(row.telegramLastModelMessageId),
@@ -303,7 +322,7 @@ async function listCustomOrders({ agencyId, member, creatorId = null, dialogId =
   }
   const overdueCount = Number(contentOverdueCount || 0) + Number(oldCallOverdueCount || 0) + recentCallOverdueCount;
   const dueSoonCount = Number(contentDueSoonCount || 0) + Number(upcomingCallCount || 0) + callDueNowCount;
-  await attachInstructionSummaries({ rows: items, agencyId, member, db: client });
+  await attachInstructionSummaries({ rows: items, agencyId, member, db: client, now });
   const pendingContent = items.filter((row) => row.type === "CONTENT" && row.status === "PENDING" && !row.fanDeliveredAt);
   if (pendingContent.length) {
     const blocks = await require("./vault-list-resolution-service").listCurrentCustomVaultCreationBlocks({ db: client, agencyId, creatorIds: [...new Set(pendingContent.map((row) => row.creatorId))] });
@@ -442,7 +461,7 @@ async function loadOwnedOrder({ agencyId, member, orderId, db = null }) {
 
 async function getCustomOrder({ agencyId, member, orderId, now = new Date(), db = null } = {}) {
   const row = await loadOwnedOrder({ agencyId, member, orderId, db });
-  await attachInstructionSummaries({ rows: [row], agencyId, member, db: db || require("../prisma") });
+  await attachInstructionSummaries({ rows: [row], agencyId, member, db: db || require("../prisma"), now });
   return { ok: true, order: serializeOrder(row, now) };
 }
 

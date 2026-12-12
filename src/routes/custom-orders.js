@@ -73,7 +73,8 @@ const router = express.Router();
 function bool(value) { return value === true || value === "1" || String(value || "").toLowerCase() === "true"; }
 function sendError(res, err, fallbackCode) {
   const status = Number(err?.status);
-  return res.status(Number.isFinite(status) && status >= 400 && status < 600 ? status : 500).json({ ok: false, code: err?.code || fallbackCode, error: err?.message || "Request failed" });
+  return res.status(Number.isFinite(status) && status >= 400 && status < 600 ? status : 500).json({ ok: false, code: err?.code || fallbackCode, error: err?.message || "Request failed",
+    ...(err?.code === "TELEGRAM_SEND_PAUSED" && { meta: { sendPause: err.meta.sendPause } }) });
 }
 
 router.get("/", async (req, res) => {
@@ -659,15 +660,15 @@ router.post("/telegram-deliveries/:intentId/begin", async (req, res) => {
   catch (err) { return sendError(res, err, "TELEGRAM_DELIVERY_BEGIN_FAILED"); }
 });
 router.post("/telegram-deliveries/:intentId/confirm", async (req, res) => {
-  try { requireProductDevice(req, req.body?.deviceId); return res.json(await confirmTelegramDeliveryIntent({ agencyId: req.auth.agencyId, member: req.auth.membership || req.member, intentId: req.params.intentId, deviceId: req.body?.deviceId, claimToken: req.body?.claimToken, remoteMessageId: req.body?.remoteMessageId, remoteRecipientTelegramUserId: req.body?.remoteRecipientTelegramUserId, remoteSentAt: req.body?.remoteSentAt, db: prisma })); }
+  try { requireProductDevice(req, req.body?.deviceId); return res.json(await confirmTelegramDeliveryIntent({ agencyId: req.auth.agencyId, providerWait: req.body?.providerWait, member: req.auth.membership || req.member, intentId: req.params.intentId, deviceId: req.body?.deviceId, claimToken: req.body?.claimToken, remoteMessageId: req.body?.remoteMessageId, remoteRecipientTelegramUserId: req.body?.remoteRecipientTelegramUserId, remoteSentAt: req.body?.remoteSentAt, db: prisma })); }
   catch (err) { return sendError(res, err, "TELEGRAM_DELIVERY_CONFIRM_FAILED"); }
 });
 router.post("/telegram-deliveries/:intentId/unknown", async (req, res) => {
-  try { requireProductDevice(req, req.body?.deviceId); return res.json(await markTelegramDeliveryUnknown({ agencyId: req.auth.agencyId, member: req.auth.membership || req.member, intentId: req.params.intentId, deviceId: req.body?.deviceId, claimToken: req.body?.claimToken, reason: req.body?.reason, db: prisma })); }
+  try { requireProductDevice(req, req.body?.deviceId); return res.json(await markTelegramDeliveryUnknown({ agencyId: req.auth.agencyId, providerWait: req.body?.providerWait, member: req.auth.membership || req.member, intentId: req.params.intentId, deviceId: req.body?.deviceId, claimToken: req.body?.claimToken, reason: req.body?.reason, db: prisma })); }
   catch (err) { return sendError(res, err, "TELEGRAM_DELIVERY_UNKNOWN_FAILED"); }
 });
 router.post("/telegram-deliveries/:intentId/proven-not-sent", async (req, res) => {
-  try { requireProductDevice(req, req.body?.deviceId); return res.json(await markTelegramDeliveryProvenNotSent({ agencyId: req.auth.agencyId, member: req.auth.membership || req.member, intentId: req.params.intentId, deviceId: req.body?.deviceId, claimToken: req.body?.claimToken, reason: req.body?.reason, db: prisma })); }
+  try { requireProductDevice(req, req.body?.deviceId); return res.json(await markTelegramDeliveryProvenNotSent({ agencyId: req.auth.agencyId, providerWait: req.body?.providerWait, member: req.auth.membership || req.member, intentId: req.params.intentId, deviceId: req.body?.deviceId, claimToken: req.body?.claimToken, reason: req.body?.reason, db: prisma })); }
   catch (err) { return sendError(res, err, "TELEGRAM_DELIVERY_PROVEN_NOT_SENT_FAILED"); }
 });
 

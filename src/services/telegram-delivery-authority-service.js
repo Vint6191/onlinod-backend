@@ -1,4 +1,6 @@
 "use strict";
+const { dbAuthorityNow } = require("./db-time-authority-service");
+const { normalizeTelegramWait, assertSendAllowed, isSavedTelegramWait, recordDeliveryWait } = require("./telegram-send-pause");
 const { classifyCommitConflict } = require("./db-commit-kernel");
 
 const crypto = require("node:crypto");
@@ -637,6 +639,11 @@ async function planTelegramDeliveryIntent({ agencyId, member, orderId, kind, cli
     if (!name || !/^[0-9a-f]{64}$/.test(sha256Value) || !Number.isSafeInteger(size) || size < 0) throw fail("CUSTOM_ORDER_REFERENCE_PROOF_REQUIRED", "Reference name, size and sha256 are required");
     payload = { reference: { name, size, sha256: sha256Value }, replyToDeliveryId: null, replyToMessageId: binding.replyToMessageId, recipientTelegramUserId: binding.recipientTelegramUserId };
   }
+  // Reject explicit retries before allocating a new manual intent.
+  const account = await client.agencyTelegramMtprotoAccount.findFirst({
+    where: { id: accountId, agencyId }, select: { sendPauseUntil: true },
+  });
+  if (account?.sendPauseUntil) assertSendAllowed(account, await dbAuthorityNow({ db: client, fallbackNow: now }));
   const reserved = await createOrReadIntent({
     agencyId, order, accountId: String(accountId), kind: normalizedKind, identity, clientIntentId: normalizedClientIntentId, referenceOrdinal, payload, now, db: client,
     reactivateCancelledTask,
@@ -1226,6 +1233,7 @@ async function claimTelegramDeliveryIntent({ agencyId, member, intentId, deviceI
   if (!id || !normalizedDeviceId) throw fail("TELEGRAM_DELIVERY_CLAIM_INPUT_INVALID", "intentId and deviceId are required");
   let row = await client.telegramDeliveryIntent.findFirst({ where: { id, agencyId } });
   if (!row) throw fail("TELEGRAM_DELIVERY_INTENT_NOT_FOUND", "Telegram delivery intent not found", 404);
+  await requireCreatorAccess({ agencyId, member, creatorId: row.creatorId, db: client });
   if (["PLANNED", "CLAIMED", "FAILED_PRECOMMIT"].includes(String(row.state)) && row.commitStartedAt == null) {
     const refreshed = await refreshPrecommitIntentFromCurrentState({ row, agencyId, now, db: client });
     if (refreshed) row = refreshed;
@@ -1234,7 +1242,6 @@ async function claimTelegramDeliveryIntent({ agencyId, member, intentId, deviceI
       return { ok: true, claimed: false, busy: false, intent: publicIntent(fresh), claimToken: null };
     }
   }
-  await requireCreatorAccess({ agencyId, member, creatorId: row.creatorId, db: client });
   const runtime = await assertTelegramSendRuntimeLease({ agencyId, member, accountId: row.accountId, deviceId: normalizedDeviceId, claimToken: runtimeClaimToken, now, db: client });
   const fence = actor(member);
   await assertExecutionAccessFence({ db: client, agencyId, creatorId: row.creatorId, ...fence, lock: true });
@@ -1277,6 +1284,17 @@ async function claimTelegramDeliveryIntent({ agencyId, member, intentId, deviceI
 function verifyStoredClaim(row, { deviceId, claimToken }) {
   if (!row || row.state !== "CLAIMED" || !row.claimTokenHash || tokenHash(claimToken) !== String(row.claimTokenHash) || String(row.deviceId || "") !== clean(deviceId, 180)) {
     throw fail("TELEGRAM_DELIVERY_CLAIM_STALE", "Telegram delivery claim is no longer valid", 409);
+  }
+}
+async function assertTelegramReplayAccess({ agencyId, member, row, deviceId, claimToken, db }) {
+  // An exact late receipt remains valid after loss of the interactive session.
+  // Without that capability this is a read of the actual creator's delivery.
+  try {
+    verifyCommitClaim(row, { deviceId, claimToken }, { allowConfirmed: true });
+  } catch (error) {
+    if (error?.code !== "TELEGRAM_DELIVERY_COMMIT_LEASE_STALE") throw error;
+    if (!member?.id) throw fail("TELEGRAM_DELIVERY_REPLAY_FORBIDDEN", "Delivery replay is not authorized", 403);
+    await requireCreatorAccess({ agencyId, member, creatorId: row.creatorId, db });
   }
 }
 function verifyCommitClaim(row, { deviceId, claimToken }, { allowConfirmed = false } = {}) {
@@ -1414,7 +1432,10 @@ async function beginTelegramDeliveryIntent({ agencyId, member, intentId, deviceI
   const client = db || require("../prisma");
   const initial = await client.telegramDeliveryIntent.findFirst({ where: { id: clean(intentId, 180), agencyId } });
   if (!initial) throw fail("TELEGRAM_DELIVERY_INTENT_NOT_FOUND", "Telegram delivery intent not found", 404);
-  if (["CONFIRMED", "RECONCILE_REQUIRED", "COMMITTING"].includes(String(initial.state))) return { ok: true, begun: false, intent: publicIntent(initial) };
+  if (["CONFIRMED", "RECONCILE_REQUIRED", "COMMITTING"].includes(String(initial.state))) {
+    await requireCreatorAccess({ agencyId, member, creatorId: initial.creatorId, db: client });
+    return { ok: true, begun: false, intent: publicIntent(initial) };
+  }
   assertInstructionCapability(initial, instructionManifestVersion);
   verifyStoredClaim(initial, { deviceId, claimToken });
 
@@ -1425,7 +1446,10 @@ async function beginTelegramDeliveryIntent({ agencyId, member, intentId, deviceI
     // COMMITTING and write a new model-visible revision after the external effect was permitted.
     const row = await tx.telegramDeliveryIntent.findFirst({ where: { id: initial.id, agencyId } });
     if (!row) throw fail("TELEGRAM_DELIVERY_INTENT_NOT_FOUND", "Telegram delivery intent not found", 404);
-    if (["CONFIRMED", "RECONCILE_REQUIRED", "COMMITTING"].includes(String(row.state))) return { ok: true, begun: false, intent: publicIntent(row) };
+    if (["CONFIRMED", "RECONCILE_REQUIRED", "COMMITTING"].includes(String(row.state))) {
+      await requireCreatorAccess({ agencyId, member, creatorId: row.creatorId, db: tx });
+      return { ok: true, begun: false, intent: publicIntent(row) };
+    }
     verifyStoredClaim(row, { deviceId, claimToken });
 
     const { order, runtime } = await currentBeginGuard({ row, member, agencyId, runtimeClaimToken, deviceId, now, db: tx });
@@ -1475,8 +1499,8 @@ async function beginTelegramDeliveryIntent({ agencyId, member, intentId, deviceI
     const domainCancelled = String(error?.code || "") === "TELEGRAM_DELIVERY_CONTROL_CHANGED";
     await client.telegramDeliveryIntent.updateMany({
       where: { id: initial.id, agencyId, state: "CLAIMED", claimRevision: initial.claimRevision },
-      data: domainCancelled
-        ? { state: "CANCELLED", deviceId: null, userId: null, memberId: null, accessEpoch: null, claimTokenHash: null, claimUntil: null, outcomeReason: reason }
+      data: domainCancelled || error?.code === "TELEGRAM_SEND_PAUSED"
+        ? { state: domainCancelled ? "CANCELLED" : "PLANNED", deviceId: null, userId: null, memberId: null, accessEpoch: null, claimTokenHash: null, claimUntil: null, outcomeReason: reason }
         : { state: "FAILED_PRECOMMIT", deviceId: null, userId: null, memberId: null, accessEpoch: null, claimTokenHash: null, claimUntil: null, outcomeReason: `FAILED_PRECOMMIT:${reason}` },
     }).catch(() => undefined);
     if (!domainCancelled && String(error?.code || "") === "TELEGRAM_DELIVERY_PRECOMMIT_REFRESH_REQUIRED") {
@@ -1677,15 +1701,22 @@ async function assertProviderReceiptIdentityAvailable({ agencyId, accountId, rem
   if (existing) throw fail("TELEGRAM_DELIVERY_REMOTE_MESSAGE_CONFLICT", "This Telegram account/message receipt is already owned by another delivery intent", 409);
 }
 
-async function confirmTelegramDeliveryIntent({ agencyId, member, intentId, deviceId, claimToken, remoteMessageId, remoteRecipientTelegramUserId = null, remoteSentAt, now = new Date(), db = null, exactReceipt = false } = {}) {
+async function confirmTelegramDeliveryIntent({ agencyId, member, intentId, deviceId, claimToken, remoteMessageId, remoteRecipientTelegramUserId = null, remoteSentAt, now = new Date(), db = null, exactReceipt = false, providerWait = null } = {}) {
   const client = db || require("../prisma"); const id = clean(intentId, 180); const row = await client.telegramDeliveryIntent.findFirst({ where: { id, agencyId } });
   if (!row) throw fail("TELEGRAM_DELIVERY_INTENT_NOT_FOUND", "Telegram delivery intent not found", 404);
+  if (row.state === "CONFIRMED") await assertTelegramReplayAccess({ agencyId, member, row, deviceId, claimToken, db: client });
   const messageId = positiveInt(remoteMessageId, "remoteMessageId"); const recipientTelegramUserId = clean(remoteRecipientTelegramUserId, 40);
   if (recipientTelegramUserId && !/^\d{1,20}$/.test(recipientTelegramUserId)) throw fail("TELEGRAM_DELIVERY_RECIPIENT_ID_INVALID", "remoteRecipientTelegramUserId must be a numeric Telegram user id");
   if (String(row.kind) === "TASK" && !/^\d{1,20}$/.test(recipientTelegramUserId)) throw fail("TELEGRAM_DELIVERY_TASK_RECIPIENT_REQUIRED", "TASK confirmation requires the proven Telegram recipient user id", 409);
   if ((row.instructionParentId || row.instructionManifest) && (!/^\d{1,20}$/.test(recipientTelegramUserId)
       || recipientTelegramUserId !== String(row.payload?.recipientTelegramUserId))) throw fail("CUSTOM_INSTRUCTION_RECEIPT_RECIPIENT_MISMATCH", "Instruction receipt must identify the committed recipient", 409);
   const sentAt = iso(remoteSentAt, "remoteSentAt", now) || now;
+  const wait = normalizeTelegramWait(providerWait);
+  const waitNow = wait && await dbAuthorityNow({ db: client, fallbackNow: now });
+  const checkpoint = async tx => {
+    verifyCommitClaim(row, { deviceId, claimToken }, { allowConfirmed: true });
+    await recordDeliveryWait({ db: tx, row, deviceId, claimToken, wait, now: waitNow });
+  };
   if (row.state === "CONFIRMED") {
     if (Number(row.remoteMessageId) !== messageId) throw fail("TELEGRAM_DELIVERY_CONFIRM_CONFLICT", "Telegram delivery was already confirmed with a different remote message id", 409);
     if (recipientTelegramUserId && row.remoteRecipientTelegramUserId && String(row.remoteRecipientTelegramUserId) !== recipientTelegramUserId) throw fail("TELEGRAM_DELIVERY_CONFIRM_CONFLICT", "Telegram delivery was already confirmed for a different recipient identity", 409);
@@ -1693,6 +1724,7 @@ async function confirmTelegramDeliveryIntent({ agencyId, member, intentId, devic
         && new Date(row.remoteSentAt).getTime() !== sentAt.getTime()) {
       throw fail("TELEGRAM_DELIVERY_CONFIRM_CONFLICT", "Telegram delivery was already confirmed with a different provider timestamp", 409);
     }
+    if (wait) await runDbTransaction(client, checkpoint);
     // A late actual provider receipt is stronger than an earlier manual reconciliation of the
     // same exact message. It may upgrade provenance, but never change canonical remote identity.
     let confirmedRow = row;
@@ -1716,10 +1748,11 @@ async function confirmTelegramDeliveryIntent({ agencyId, member, intentId, devic
     // Repair-safe idempotency: historical/partially-settled rows are projected from the same canonical receipt.
     await projectConfirmedIntentObserved({ row: confirmedRow, now: confirmedRow.confirmedAt ? new Date(confirmedRow.confirmedAt) : now, db: client });
     await reconcileInboundAfterConfirmedReceipt({ row: confirmedRow, member, now, db: client });
-    return { ok: true, idempotent: true, intent: publicIntent(confirmedRow) };
+    return { ok: true, idempotent: true, intent: publicIntent(confirmedRow), ...(wait && { providerWaitAccepted: true }) };
   }
   verifyCommitClaim(row, { deviceId, claimToken });
   const settle = async (tx) => {
+    if (wait) await checkpoint(tx);
     // A durable provider receipt captured by the committing Desktop is affirmative proof and may
     // settle a row that became RECONCILE_REQUIRED only because the backend acknowledgement was lost.
     await assertProviderReceiptIdentityAvailable({ agencyId, accountId: row.accountId, remoteMessageId: messageId, excludeIntentId: row.id, db: tx });
@@ -1752,7 +1785,7 @@ async function confirmTelegramDeliveryIntent({ agencyId, member, intentId, devic
   await projectConfirmedIntentObserved({ row: confirmed, now, db: client });
   await reconcileInboundAfterConfirmedReceipt({ row: confirmed, member, now, db: client });
   await audit({ agencyId, actorUserId: member?.userId || row.userId || null, action: "custom_order.telegram_delivery_confirm", targetType: "TelegramDeliveryIntent", targetId: row.id, metadata: { orderId: row.customOrderId, creatorId: row.creatorId, kind: row.kind, remoteMessageId: messageId }, db: client });
-  return { ok: true, idempotent: false, intent: publicIntent(confirmed) };
+  return { ok: true, idempotent: false, intent: publicIntent(confirmed), ...(wait && { providerWaitAccepted: true }) };
 }
 
 // The original random commit claim is a receipt-only capability after begin.
@@ -1760,7 +1793,7 @@ async function confirmTelegramDeliveryIntent({ agencyId, member, intentId, devic
 // state. Retirement/logout cannot revoke a provider fact already observed by
 // that physical sender. Validate even terminal replays before any projection.
 async function settleTelegramDeliveryWithClaim({ intentId, deviceId, claimToken, creatorId, accountId, kind, outcome,
-  remoteMessageId = null, remoteRecipientTelegramUserId = null, remoteSentAt = null, reason = null, db = null } = {}) {
+  remoteMessageId = null, remoteRecipientTelegramUserId = null, remoteSentAt = null, reason = null, providerWait = null, db = null } = {}) {
   const client = db || require("../prisma");
   const row = await client.telegramDeliveryIntent.findFirst({ where: { id: clean(intentId, 180) } });
   if (!row || !row.commitStartedAt) throw fail("TELEGRAM_DELIVERY_SETTLEMENT_CAPABILITY_INVALID", "Telegram settlement capability is invalid", 403);
@@ -1782,11 +1815,11 @@ async function settleTelegramDeliveryWithClaim({ intentId, deviceId, claimToken,
     }
     if (!remoteSentAt) throw fail("TELEGRAM_DELIVERY_SETTLEMENT_TIMESTAMP_REQUIRED", "The exact provider timestamp is required", 400);
     result = await confirmTelegramDeliveryIntent({ agencyId: row.agencyId, member: null, intentId: row.id,
-      deviceId, claimToken, remoteMessageId, remoteRecipientTelegramUserId: recipient, remoteSentAt, db: client, exactReceipt: true });
+      deviceId, claimToken, remoteMessageId, remoteRecipientTelegramUserId: recipient, remoteSentAt, providerWait, db: client, exactReceipt: true });
   } else {
-    result = await markTelegramDeliveryUnknown({ agencyId: row.agencyId, member: null, intentId: row.id, deviceId, claimToken, reason, db: client });
+    result = await markTelegramDeliveryUnknown({ agencyId: row.agencyId, member: null, intentId: row.id, deviceId, claimToken, reason, providerWait, db: client });
   }
-  return { ok: true, idempotent: !!result.idempotent, intentId: row.id, state: result.intent.state };
+  return { ok: true, idempotent: !!result.idempotent, intentId: row.id, state: result.intent.state, ...(result.providerWaitAccepted && { providerWaitAccepted: true }) };
 }
 
 async function repairConfirmedTelegramDeliveryProjectionItem({ agencyId, intentId, now = new Date(), db = null } = {}) {
@@ -2125,10 +2158,45 @@ async function repairCustomModelCommunicationConvergence({ agencyId, now = new D
   };
 }
 
-async function markTelegramDeliveryProvenNotSent({ agencyId, member, intentId, deviceId, claimToken, reason, db = null } = {}) {
+// Record the wait and the outcome in the same transaction. Release to PLANNED
+// is never visible without the corresponding account gate. Receipt-only
+// recovery after a lost ACK must not start a fresh timer.
+async function withTelegramWait(args, apply) {
+  const wait = normalizeTelegramWait(args.providerWait, args.reason);
+  if (!wait) return apply(args);
+  const { agencyId, intentId, deviceId, claimToken } = args;
+  const client = args.db || require("../prisma");
+  const now = await dbAuthorityNow({ db: client, fallbackNow: args.now || new Date() });
+  return runDbTransaction(client, async db => {
+    const row = await db.telegramDeliveryIntent.findFirst({ where: { id: clean(intentId, 180), agencyId } });
+    if (!row) throw fail("TELEGRAM_DELIVERY_INTENT_NOT_FOUND", "Telegram delivery intent not found", 404);
+    if (!isSavedTelegramWait(row, args)) {
+      if (["PLANNED", "FAILED_PRECOMMIT", "CANCELLED"].includes(row.state)) return apply({ ...args, db });
+      if (row.state === "CLAIMED") verifyStoredClaim(row, args);
+      else verifyCommitClaim(row, args, { allowConfirmed: true });
+      await recordDeliveryWait({ db, row, deviceId, claimToken, wait, now });
+    }
+    const result = await apply({ ...args, db });
+    return { ...result, providerWaitAccepted: true };
+  });
+}
+
+async function markTelegramDeliveryProvenNotSent(args = {}) {
+  return withTelegramWait(args, applyTelegramProvenNotSent);
+}
+
+async function applyTelegramProvenNotSent({ agencyId, member, intentId, deviceId, claimToken, reason, db = null } = {}) {
   const client = db || require("../prisma"); const row = await client.telegramDeliveryIntent.findFirst({ where: { id: clean(intentId, 180), agencyId } });
   if (!row) throw fail("TELEGRAM_DELIVERY_INTENT_NOT_FOUND", "Telegram delivery intent not found", 404);
-  if (row.state === "PLANNED" || row.state === "FAILED_PRECOMMIT" || row.state === "CANCELLED") return { ok: true, idempotent: true, intent: publicIntent(row) };
+  if (row.state === "PLANNED" || row.state === "FAILED_PRECOMMIT" || row.state === "CANCELLED") {
+    if (isSavedTelegramWait(row, { deviceId, claimToken })) {
+      // A no-send replay can acknowledge its own fact. It cannot read a
+      // changed payload or a later editor's work through an old capability.
+      return { ok: true, idempotent: true, providerWaitAccepted: true, intent: { id: row.id, state: row.state } };
+    }
+    await assertTelegramReplayAccess({ agencyId, member, row, deviceId, claimToken, db: client });
+    return { ok: true, idempotent: true, intent: publicIntent(row) };
+  }
   if (row.state === "CONFIRMED") throw fail("TELEGRAM_DELIVERY_PROVEN_NOT_SENT_CONFLICT", "A confirmed Telegram outcome cannot be downgraded to not-sent", 409);
   // A Desktop may lose the /begin response before it ever invokes the Telegram provider send.
   // In that exact case the canonical row can still be CLAIMED or can already be COMMITTING.
@@ -2241,10 +2309,17 @@ async function assertTelegramDeliveryMaterialAccess({ agencyId, member, intentId
   return { row, recipientTelegramUserId, replyToMessageId };
 }
 
-async function markTelegramDeliveryUnknown({ agencyId, member, intentId, deviceId, claimToken, reason, now = new Date(), db = null } = {}) {
+async function markTelegramDeliveryUnknown(args = {}) {
+  return withTelegramWait(args, applyTelegramUnknown);
+}
+
+async function applyTelegramUnknown({ agencyId, member, intentId, deviceId, claimToken, reason, now = new Date(), db = null } = {}) {
   const client = db || require("../prisma"); const row = await client.telegramDeliveryIntent.findFirst({ where: { id: clean(intentId, 180), agencyId } });
   if (!row) throw fail("TELEGRAM_DELIVERY_INTENT_NOT_FOUND", "Telegram delivery intent not found", 404);
-  if (row.state === "CONFIRMED" || row.state === "RECONCILE_REQUIRED") return { ok: true, idempotent: true, intent: publicIntent(row) };
+  if (row.state === "CONFIRMED" || row.state === "RECONCILE_REQUIRED") {
+    await assertTelegramReplayAccess({ agencyId, member, row, deviceId, claimToken, db: client });
+    return { ok: true, idempotent: true, intent: publicIntent(row) };
+  }
   verifyCommitClaim(row, { deviceId, claimToken });
   const changed = await client.telegramDeliveryIntent.updateMany({ where: { id: row.id, agencyId, state: "COMMITTING", claimRevision: row.claimRevision, claimTokenHash: row.claimTokenHash }, data: { state: "RECONCILE_REQUIRED", outcomeReason: clean(reason, 500) || "OUTCOME_UNKNOWN" } });
   if (Number(changed?.count || 0) !== 1) throw fail("TELEGRAM_DELIVERY_UNKNOWN_RACE", "Telegram delivery changed while recording unknown outcome", 409);
@@ -2341,8 +2416,10 @@ async function failTelegramDeliveryPrecommit({ agencyId, member, intentId, devic
     return { ok: true, ignored: false, orphanCustomOrder: false, intent: publicIntent(await client.telegramDeliveryIntent.findFirst({ where: { id: row.id, agencyId } })) };
   }
 
-  if (row.state !== "CLAIMED") return { ok: true, ignored: true, intent: publicIntent(row) };
-  if (!clean(claimToken, 500)) return { ok: true, ignored: true, intent: publicIntent(row) };
+  if (row.state !== "CLAIMED" || !clean(claimToken, 500)) {
+    await requireCreatorAccess({ agencyId, member, creatorId: row.creatorId, db: client });
+    return { ok: true, ignored: true, intent: publicIntent(row) };
+  }
   verifyStoredClaim(row, { deviceId, claimToken });
   const orderExists = await client.customOrder.findFirst({ where: { id: row.customOrderId, agencyId }, select: { id: true } });
   const orphan = !orderExists;

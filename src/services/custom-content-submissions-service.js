@@ -150,13 +150,13 @@ function sameMessageIds(a, b) {
   return left.length === right.length && left.every((value, index) => value === right[index]);
 }
 
-function assertManualImportTargetMatches(existing, requestedCustomOrderId) {
-  const existingOrderId = existing?.customOrderId == null ? null : String(existing.customOrderId);
-  const requestedOrderId = requestedCustomOrderId == null ? null : String(requestedCustomOrderId);
-  if (existingOrderId === requestedOrderId) return;
+function assertManualImportTargetMatches(existing, { agencyId, creatorId, customOrderId }) {
+  // Source ownership is agency-wide. Return only a row covered by the live
+  // creator authorization locked in this transaction, including on a reread.
+  if (existing.agencyId === agencyId && existing.creatorId === creatorId && existing.customOrderId === customOrderId) return;
   throw fail(
     "CUSTOM_SUBMISSION_MANUAL_IMPORT_TARGET_CONFLICT",
-    "These Telegram messages already belong to a submission with a different CustomOrder assignment; use the dedicated reassignment workflow",
+    "Telegram messages cannot be imported for the requested target",
     409,
   );
 }
@@ -347,7 +347,7 @@ async function createCustomContentSubmission({ agencyId, member, input = {}, now
       // provider overlap must report the source conflict rather than an unrelated order-busy state.
       const existingExact = await tx.customContentSubmission.findFirst({ where: { id: submissionId, agencyId } });
       if (existingExact) {
-        assertManualImportTargetMatches(existingExact, customOrderId);
+        assertManualImportTargetMatches(existingExact, { agencyId, creatorId, customOrderId });
         return { deduped: true, row: existingExact };
       }
       // Legacy rows created before the provider-source ledger cutover are checked globally,
@@ -358,7 +358,7 @@ async function createCustomContentSubmission({ agencyId, member, input = {}, now
       });
       if (overlapping) {
         if (sameMessageIds(overlapping.telegramMessageIds, messageIds)) {
-          assertManualImportTargetMatches(overlapping, customOrderId);
+          assertManualImportTargetMatches(overlapping, { agencyId, creatorId, customOrderId });
           return { deduped: true, row: overlapping };
         }
         throw fail("CUSTOM_SUBMISSION_TELEGRAM_MESSAGE_CONFLICT", "One or more Telegram provider messages already belong to another submission", 409);
@@ -432,7 +432,7 @@ async function createCustomContentSubmission({ agencyId, member, input = {}, now
 
       let row = await tx.customContentSubmission.findFirst({ where: { id: submissionId, agencyId } });
       if (row) {
-        assertManualImportTargetMatches(row, customOrderId);
+        assertManualImportTargetMatches(row, { agencyId, creatorId, customOrderId });
       } else {
         await bindContentOrderForSubmission({ agencyId, creatorId, customOrderId, now, db: tx });
         await validateSubmissionLifecycleTarget({ agencyId, creatorId, customOrderId, humanOverridePrecheck: true, db: tx });

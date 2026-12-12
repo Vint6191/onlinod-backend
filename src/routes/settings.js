@@ -108,6 +108,7 @@ function sendError(res, err, fallbackCode) {
     ok: false,
     code: err?.code || fallbackCode,
     error: err?.message || "Request failed",
+    ...(err?.code === "TELEGRAM_SEND_PAUSED" && { meta: { sendPause: err.meta.sendPause } }),
     ...(Number(err?.retryAfterSeconds || 0) > 0 ? { retryAfterSeconds: Math.ceil(Number(err.retryAfterSeconds)) } : {}),
   });
 }
@@ -269,7 +270,7 @@ router.post("/telegram/runtime/claim", async (req, res) => {
 router.post("/telegram/runtime/:accountId/release", async (req, res) => {
   try {
     requireProductDevice(req, req.body?.deviceId);
-    return res.json(await releaseTelegramExecutionRuntime({ agencyId: req.auth.agencyId, member: req.auth.membership, accountId: req.params.accountId, deviceId: req.body?.deviceId, claimToken: req.body?.claimToken, drained: req.body?.drained === true, handoffVersion: req.body?.handoffVersion, db: require("../prisma") }));
+    return res.json(await releaseTelegramExecutionRuntime({ agencyId: req.auth.agencyId, member: req.auth.membership, accountId: req.params.accountId, deviceId: req.body?.deviceId, claimToken: req.body?.claimToken, drained: req.body?.drained === true, providerWait: req.body?.providerWait, handoffVersion: req.body?.handoffVersion, db: require("../prisma") }));
   } catch (err) { return sendError(res, err, "SETTINGS_TELEGRAM_RUNTIME_RELEASE_FAILED"); }
 });
 

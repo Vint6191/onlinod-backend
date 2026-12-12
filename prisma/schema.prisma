@@ -376,6 +376,8 @@ model AgencyTelegramMtprotoAccount {
   tag                         String
   algorithm                   String    @default("aes-256-gcm")
   payloadVersion              Int       @default(1)
+  sendPauseUntil              DateTime?
+  sendPauseObservation        Json?
   runtimeClaimedByDeviceId    String?
   runtimeClaimToken           String?
   runtimeClaimUntil           DateTime?
@@ -885,6 +887,7 @@ model TelegramDeliveryIntent {
   remoteRecipientTelegramUserId String?
   remoteSentAt                  DateTime?
   outcomeReason                 String?
+  providerWait                  Json?
   providerBindingRepairAttempts Int       @default(0)
   providerBindingRetryAt        DateTime?
   confirmationAuthority         String?

@@ -1,5 +1,6 @@
 "use strict";
 const { runDbTransaction } = require("./db-transaction-service");
+const { sendPause, assertSendAllowed, recordAccountWait, normalizeTelegramWait } = require("./telegram-send-pause");
 const { dbAuthorityNow } = require("./db-time-authority-service");
 
 const crypto = require("node:crypto");
@@ -18,6 +19,7 @@ const RUNTIME_LEASE_MS = 90 * 1000;
 const MAX_RUNTIME_CLAIMS = 100;
 const RUNTIME_ACCOUNT_STATE_BATCH = 250;
 const RUNTIME_AUTHORITY_SELECT = Object.freeze({
+  sendPauseUntil: true, sendPauseObservation: true,
   id: true, lifecycleState: true, runtimeClaimedByDeviceId: true, runtimeClaimToken: true, runtimeClaimUntil: true,
   runtimeLeaseUserId: true, runtimeLeaseMemberId: true, runtimeLeaseAccessEpoch: true, runtimeLeaseCreatorId: true,
   runtimeClaimGeneration: true, runtimeDrainedGeneration: true, runtimeClaimInboundEligible: true,
@@ -349,6 +351,7 @@ async function claimTelegramExecutionRuntimes({ agencyId, member, deviceId, acco
     if (Number(changed?.count || 0) !== 1) return null;
     return {
       accountId: account.id,
+      sendPause: sendPause(account, now),
       anchorCreatorId: candidate.anchorCreatorId,
       messagingEligible: !drainOnly && candidate.messagingEligible === true,
       inboundEligible: !drainOnly && candidate.inboundEligible === true,
@@ -427,6 +430,7 @@ async function assertTelegramRuntimeLease({ agencyId, member, accountId, deviceI
   if (!valid) throw fail("TELEGRAM_EXECUTION_LEASE_INVALID", "Telegram runtime lease is no longer valid", 409);
   return {
     account,
+    authorityNow: now,
     anchorCreatorId: anchor.anchorCreatorId,
     messagingEligible: lifecycleState === "ACTIVE" && anchor.messagingEligible === true,
     inboundEligible: lifecycleState === "ACTIVE" && anchor.inboundEligible === true,
@@ -457,11 +461,12 @@ async function assertTelegramSendRuntimeLease(args) {
   if (runtime.account?.lifecycleState !== "ACTIVE" || runtime.drainOnly === true || runtime.retiring === true) {
     throw fail("TELEGRAM_EXECUTION_NEW_SEND_FORBIDDEN", "Telegram runtime is draining or no longer eligible for new sends", 409);
   }
+  assertSendAllowed(runtime.account, runtime.authorityNow);
   await args.db.$executeRawUnsafe("SELECT set_config('onlinod.telegram_send_generation','external_delivery_v2',true)");
   return runtime;
 }
 
-async function releaseTelegramExecutionRuntime({ agencyId, member, accountId, deviceId, claimToken, drained = false, handoffVersion = 0, now = new Date(), db }) {
+async function releaseTelegramExecutionRuntime({ agencyId, member, accountId, deviceId, claimToken, drained = false, providerWait = null, handoffVersion = 0, now = new Date(), db }) {
   const normalizedAccountId = clean(accountId);
   const normalizedDeviceId = clean(deviceId);
   const normalizedToken = clean(claimToken, 180);
@@ -473,6 +478,11 @@ async function releaseTelegramExecutionRuntime({ agencyId, member, accountId, de
     const retiring = isRetiringTelegramAccount(runtime.account);
     const generation = Math.max(0, Number(runtime.account?.runtimeClaimGeneration) || 0);
     const drainedRelease = drained === true;
+    // A signed owner may drain before its settlement ACK arrives. Persist the
+    // remaining provider wait atomically with ownership transfer.
+    const wait = drainedRelease && normalizeTelegramWait(providerWait);
+    if (wait) await recordAccountWait({ db: tx, agencyId, accountId: normalizedAccountId, deviceId: normalizedDeviceId,
+      account: runtime.account, wait, now: runtime.authorityNow, attempt: generation });
     const changed = await tx.agencyTelegramMtprotoAccount.updateMany({
       where: { id: normalizedAccountId, agencyId, runtimeClaimedByDeviceId: normalizedDeviceId, runtimeClaimToken: normalizedToken, runtimeClaimGeneration: generation },
       data: drainedRelease
@@ -493,7 +503,7 @@ async function releaseTelegramExecutionRuntime({ agencyId, member, accountId, de
             runtimeClaimUntil: null,
           },
     });
-    return { ok: true, released: Number(changed?.count || 0) === 1, retirementDrained: retiring && drainedRelease, drained: drainedRelease, anchorCreatorId: runtime.anchorCreatorId };
+    return { ok: true, ...(wait && { providerWaitAccepted: true }), released: Number(changed?.count || 0) === 1, retirementDrained: retiring && drainedRelease, drained: drainedRelease, anchorCreatorId: runtime.anchorCreatorId };
   });
 }
 

@@ -914,7 +914,10 @@ async function issueTelegramMtprotoLocalMaterial({ agencyId, member, accountId, 
         customsDelivery = { recipientTelegramUserId: context.telegramUserId };
       }
     }
-    await assertTelegramRuntimeLease({ agencyId, member, accountId, deviceId, claimToken, db: client });
+    const runtime = await assertTelegramRuntimeLease({ agencyId, member, accountId, deviceId, claimToken, db: client });
+    if (normalizedPurpose === "customs-delivery-write") {
+      require("./telegram-send-pause").assertSendAllowed(runtime.account, runtime.authorityNow);
+    }
   }
   const secret = await readTelegramMtprotoAccountSecret({ agencyId, accountId, db: client, requireActive: normalizedPurpose === "authorize" });
   if (!/^[a-fA-F0-9]{32}$/.test(secret.apiHash)) {

@@ -9,6 +9,12 @@ const receipt = z.object({
   deviceId: z.string().min(1).max(180), claimToken: z.string().min(20).max(500),
   creatorId: z.string().min(1).max(180), accountId: z.string().min(1).max(180), kind: z.string().min(1).max(40),
   outcome: z.enum(["CONFIRMED", "UNKNOWN"]),
+  // A damaged wait duration must not discard an otherwise exact receipt.
+  providerWait: z.object({
+    receivedAtMs: z.number().optional().nullable(), elapsedMs: z.number().optional().nullable(),
+    seconds: z.union([z.number(), z.string().max(1024)]).optional().nullable(),
+    rawSeconds: z.string().max(1024).optional().nullable(),
+  }).strict().optional().nullable(),
   remoteMessageId: z.string().regex(/^[1-9]\d*$/).max(20).optional().nullable(),
   remoteRecipientTelegramUserId: z.string().regex(/^\d{1,20}$/).optional().nullable(),
   remoteSentAt: z.string().datetime().optional().nullable(), reason: z.string().max(500).optional().nullable(),

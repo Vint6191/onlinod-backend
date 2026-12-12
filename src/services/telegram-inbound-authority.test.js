@@ -673,6 +673,7 @@ test("concurrent submission materialization wins over human SKIP/RETRY and conve
         injected=true;
         const durable=fx.events.find((row)=>row.id===seeded.id);
         durable.submissionId=`submission-race-${resolution}`;
+        fx.submissions.push({id:durable.submissionId,agencyId:durable.agencyId,creatorId:durable.creatorId,customOrderId:durable.customOrderId});
         durable.updatedAt=new Date(new Date(durable.updatedAt).getTime()+1);
       }
       return original({where,data});
@@ -680,6 +681,7 @@ test("concurrent submission materialization wins over human SKIP/RETRY and conve
     const result=await resolveTelegramInboundReview({agencyId:"agency-1",member:fx.member,eventId:seeded.id,resolution,reason:"manager stale action",now:new Date(fx.now.getTime()+7000),db:commitDatabaseFixture(fx.db)});
     assert.equal(result.state,"APPLIED");
     assert.equal(result.idempotent,true);
+    assert.equal(result.submissionId,`submission-race-${resolution}`);
     assert.equal(fx.events[0].projectionState,"APPLIED");
     assert.match(String(fx.events[0].submissionId),/^submission-race-/);
     assert.equal(fx.audits.some((row)=>String(row.action||"").endsWith(resolution === "SKIP" ? "_skip" : "_retry")),false,"losing human action must not audit itself as the winner");
