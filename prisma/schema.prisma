@@ -4518,6 +4518,7 @@ model ContentUsageEvent {
 }
 
 model AutomationDelivery {
+  controlPausedFrom        String?
   bumpFinalizationFacts AutomationBumpFinalizationFact[]
   id                        String    @id @default(cuid())
   agencyId                  String
@@ -4637,7 +4638,28 @@ model AutomationMonthlyAggregate {
   @@index([creatorId, moduleKey, periodStart])
 }
 
+model AutomationControlTransition {
+  id                BigInt   @id @default(autoincrement())
+  agencyId          String
+  scopeKey          String
+  creatorId         String?
+  moduleKey         String?
+  mode              String
+  total             Int?
+  processed         Int      @default(0)
+  changedDeliveries Int      @default(0)
+  changedJobs       Int      @default(0)
+  nextRunAt         DateTime @default(now())
+  createdAt         DateTime @default(now())
+
+  control AutomationControlState @relation(fields: [agencyId, scopeKey], references: [agencyId, scopeKey], onDelete: Cascade, onUpdate: Cascade)
+
+  @@index([agencyId, id])
+  @@index([nextRunAt, id])
+}
+
 model AutomationControlState {
+  transitions     AutomationControlTransition[]
   id              String   @id @default(cuid())
   agencyId        String
   scopeKey        String
@@ -4842,6 +4864,8 @@ model AutomationBumpFanState {
 }
 
 model AutomationContentCandidate {
+  decisionRevision  Int       @default(0)
+  manualDecision    String?
   id                String    @id @default(cuid())
   agencyId          String
   creatorId         String

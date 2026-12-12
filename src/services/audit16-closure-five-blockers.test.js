@@ -195,7 +195,7 @@ test("Audit16 delivery admin routes propagate actor and service rechecks scope a
   for (const call of ["retryActionDelivery", "cancelActionDelivery", "releaseClaimByAdmin", "retrySafeFailures"]) {
     assert.match(route, new RegExp(`${call}\\([\\s\\S]{0,220}actorUserId:\\s*req\\.auth\\.userId`));
   }
-  assert.match(service, /retryActionDelivery\(\{ agencyId, actorUserId, deliveryId, db = prisma \}\)[\s\S]*requireLiveAutomationManagementActor\(\{ db, agencyId, actorUserId, creatorId: delivery\.creatorId \}\)[\s\S]*runDbTransaction\(db, async \(tx\) => \{[\s\S]*requireLiveAutomationManagementActor\(\{ db: tx, agencyId, actorUserId, creatorId: delivery\.creatorId \}\)/);
+  assert.match(service, /retryActionDelivery\(\{ agencyId, actorUserId, deliveryId, db = prisma, expectedRetry = null \}\)[\s\S]*requireLiveAutomationManagementActor\(\{ db, agencyId, actorUserId, creatorId: delivery\.creatorId \}\)[\s\S]*runDbTransaction\(db, async \(tx\) => \{[\s\S]*requireLiveAutomationManagementActor\(\{ db: tx, agencyId, actorUserId, creatorId: delivery\.creatorId \}\)/);
   assert.match(service, /cancelActionDelivery\(\{ agencyId, actorUserId[\s\S]*runDbTransaction\(db, async \(tx\) => \{[\s\S]*requireLiveAutomationManagementActor\(\{ db: tx, agencyId, actorUserId, creatorId: delivery\.creatorId \}\)/);
   assert.match(service, /releaseClaimByAdmin\(\{ agencyId, actorUserId[\s\S]*runDbTransaction\(db, async \(tx\) => \{[\s\S]*requireLiveAutomationManagementActor\(\{ db: tx, agencyId, actorUserId, creatorId: delivery\.creatorId \}\)/);
   assert.match(service, /retrySafeFailures\(\{ agencyId, actorUserId[\s\S]*allowedCreatorScope\([\s\S]*creatorId:\s*\{ in: scope\.creatorIds/);

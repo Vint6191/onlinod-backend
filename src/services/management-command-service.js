@@ -170,6 +170,18 @@ async function apply(tx, agencyId, userId, member, deviceId, c, context) {
     };
   return { ok: true, ...(await network.setCreatorNetworkProfile({ ...common, creatorId: c.targetId, ...p })) };
 }
+// Progress is live state, not part of the immutable committed setting.
+function commandResultDigest(command, result) {
+  if(command.action !== "automation.control" || !result) return digest(result);
+  const canonical = { ...result };
+  delete canonical.transition;
+  if (canonical.snapshot) {
+    canonical.snapshot = { ...canonical.snapshot };
+    delete canonical.snapshot.transition;
+  }
+  return digest(canonical);
+}
+
 async function executeManagementCommand({ db, agencyId, userId, actorMember, deviceId = null, input, cancel = false }) {
   if (!agencyId || !userId || actorMember?.userId !== userId || !actorMember?.id)
     throw fail("MANAGEMENT_COMMAND_ACTOR_REQUIRED", "Current membership is required", 403);
@@ -273,7 +285,7 @@ async function executeManagementCommand({ db, agencyId, userId, actorMember, dev
       if (prior?.status === "ABANDONED") throw fail("MANAGEMENT_COMMAND_ABANDONED", "This command was cancelled");
       if (prior) {
         const current = await currentResult(tx, agencyId, userId, authority.member, c, prior.reference);
-        const available = boundedResult(current) && digest(stable(current)) === prior.reference.resultDigest;
+        const available = boundedResult(current) && commandResultDigest(c,stable(current)) === prior.reference.resultDigest;
         return {
           ok: true,
           commandId: c.commandId,
@@ -319,7 +331,7 @@ async function executeManagementCommand({ db, agencyId, userId, actorMember, dev
         targetId: value.creator?.id || value.proxy?.id || c.targetId || agencyId,
         metadata: { commandId: c.commandId },
       });
-      await store("COMMITTED", { ...reference, resultDigest: digest(result) });
+      await store("COMMITTED", { ...reference, resultDigest: commandResultDigest(c,result) });
       if (c.action.startsWith("network.")) {
         for (const creatorId of creatorIds) {
           const profile = await tx.creatorNetworkProfile.findUnique({

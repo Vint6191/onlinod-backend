@@ -692,6 +692,7 @@ async function claimJob({ userId, deviceId, leaseMs, jobKeys, excludedCreatorIds
     financialRecoveryCapable: capabilities?.billingFinancialRecoveryV1 === true,
   });
   const capacityBlockedIds = [];
+  const pausedAutomationJobs = [];
   const fanRefreshBlockedCreatorIds = [];
   let fanRefreshGlobalBlocked = false;
   let rejectedFinancialClaims = 0;
@@ -721,6 +722,9 @@ async function claimJob({ userId, deviceId, leaseMs, jobKeys, excludedCreatorIds
       moneyResolutionSupported: capabilities?.financialMoneyResolutionV1 === true,
       billingFinancialRecoverySupported: capabilities?.billingFinancialRecoveryV1 === true,
     });
+    // Skip the whole disabled creator/job pair for this poll, so a large
+    // paused prefix cannot starve unrelated jobs on the same device.
+    if (pausedAutomationJobs.length) candidateWhere.NOT = pausedAutomationJobs;
     const candidate = await require("./job-claim-fairness-service").selectClaimCandidate({ db: prisma, where: candidateWhere, now });
     if (!candidate) return { job: null, reason: rejectedFinancialClaims ? "invalid-financial-command" : initialStageBlocked ? "initial-stage-wait" : "no-work",
       ...(rejectedFinancialClaims ? { rejectedFinancialClaims } : {}) };
@@ -768,6 +772,9 @@ async function claimJob({ userId, deviceId, leaseMs, jobKeys, excludedCreatorIds
       ...(reuseContinuation ? { continuation: reuseContinuation } : {}),
     };
     const claimWork = async (db) => {
+      if (!await require("./automation-control-transition-service").admitAutomationJob(db,candidate)) {
+        return { __automationPaused: true };
+      }
       await assertExecutionAccessFence({ db, userId, agencyId: device.agencyId, memberId: member.id,
         accessEpoch: Number(member.accessEpoch || 1), creatorId: candidate.creatorId, lock: true });
       await assertJobBillingAccess({ db, job: candidate, recoveryCapable: capabilities?.billingRecoveryLeaseV1 === true, financialRecoveryCapable: capabilities?.billingFinancialRecoveryV1 === true });
@@ -857,7 +864,6 @@ async function claimJob({ userId, deviceId, leaseMs, jobKeys, excludedCreatorIds
       }
       const updated = await db.jobInstance.updateMany({
         where: {
-          id: candidate.id,
           ...claimCandidateWhere({
             allowedJobKeys,
             eligibleCreatorIds,
@@ -871,6 +877,11 @@ async function claimJob({ userId, deviceId, leaseMs, jobKeys, excludedCreatorIds
             moneyResolutionSupported: capabilities?.financialMoneyResolutionV1 === true,
             billingFinancialRecoverySupported: capabilities?.billingFinancialRecoveryV1 === true,
           }),
+          // excludedJobIds may supply an id filter. Keep the exact observed
+          // owner and revision last so that filter cannot widen this CAS.
+          id: candidate.id, leaseRevision: candidate.leaseRevision, agencyId: candidate.agencyId,
+          jobKey: { in: allowedJobKeys, equals: candidate.jobKey },
+          creatorId: { in: eligibleCreatorIds, equals: candidate.creatorId },
         },
         data: attemptClaimData,
       });
@@ -898,6 +909,10 @@ async function claimJob({ userId, deviceId, leaseMs, jobKeys, excludedCreatorIds
         continue;
       }
       throw error;
+    }
+    if (claimed?.__automationPaused) {
+      pausedAutomationJobs.push({ creatorId: candidate.creatorId, jobKey: candidate.jobKey });
+      continue;
     }
     if (claimed?.__invalidFinancialClaim === true) {
       require("./runtime-diagnostic-log").emitRuntimeDiagnostic("readonly claim candidate rejected", candidate.id + ":" + claimed.code, {

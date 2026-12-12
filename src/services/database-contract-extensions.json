@@ -1,5 +1,5 @@
 {
-  "version": "nod_current_v53_custom_projection_decisions",
+  "version": "nod_current_v54_automation_control_transitions",
   "migrations": [
     {
       "migration": "20261014000000_notification_source_ledger",
@@ -240,6 +240,10 @@
     {
       "migration": "20261212160000_custom_projection_decisions",
       "checksum": "f94223fbb6099c9cfac3eef2ba7065e5fc03d72ca7ccffab5f2cb43d71d90c9f"
+    },
+    {
+      "migration": "20261212193000_automation_control_transitions",
+      "checksum": "704a6d2877c946857fc55990404e49f8b5485e38fb6c0cbb8018ed49875f0b9a"
     }
   ],
   "extension": {
@@ -490,6 +494,10 @@
       },
       {
         "name": "MassWriteAttempt",
+        "persistence": "p"
+      },
+      {
+        "name": "AutomationControlTransition",
         "persistence": "p"
       }
     ],
@@ -5837,6 +5845,126 @@
         "udt_name": "timestamp",
         "is_nullable": "YES",
         "column_default": null
+      },
+      {
+        "table": "AutomationContentCandidate",
+        "name": "decisionRevision",
+        "data_type": "integer",
+        "udt_name": "int4",
+        "is_nullable": "NO",
+        "column_default": "0"
+      },
+      {
+        "table": "AutomationContentCandidate",
+        "name": "manualDecision",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "YES",
+        "column_default": null
+      },
+      {
+        "table": "AutomationControlTransition",
+        "name": "id",
+        "data_type": "bigint",
+        "udt_name": "int8",
+        "is_nullable": "NO",
+        "column_default": "nextval('\"AutomationControlTransition_id_seq\"'::regclass)"
+      },
+      {
+        "table": "AutomationControlTransition",
+        "name": "agencyId",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "AutomationControlTransition",
+        "name": "scopeKey",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "AutomationControlTransition",
+        "name": "creatorId",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "YES",
+        "column_default": null
+      },
+      {
+        "table": "AutomationControlTransition",
+        "name": "moduleKey",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "YES",
+        "column_default": null
+      },
+      {
+        "table": "AutomationControlTransition",
+        "name": "mode",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "AutomationControlTransition",
+        "name": "total",
+        "data_type": "integer",
+        "udt_name": "int4",
+        "is_nullable": "YES",
+        "column_default": null
+      },
+      {
+        "table": "AutomationControlTransition",
+        "name": "processed",
+        "data_type": "integer",
+        "udt_name": "int4",
+        "is_nullable": "NO",
+        "column_default": "0"
+      },
+      {
+        "table": "AutomationControlTransition",
+        "name": "changedDeliveries",
+        "data_type": "integer",
+        "udt_name": "int4",
+        "is_nullable": "NO",
+        "column_default": "0"
+      },
+      {
+        "table": "AutomationControlTransition",
+        "name": "changedJobs",
+        "data_type": "integer",
+        "udt_name": "int4",
+        "is_nullable": "NO",
+        "column_default": "0"
+      },
+      {
+        "table": "AutomationControlTransition",
+        "name": "nextRunAt",
+        "data_type": "timestamp without time zone",
+        "udt_name": "timestamp",
+        "is_nullable": "NO",
+        "column_default": "CURRENT_TIMESTAMP"
+      },
+      {
+        "table": "AutomationControlTransition",
+        "name": "createdAt",
+        "data_type": "timestamp without time zone",
+        "udt_name": "timestamp",
+        "is_nullable": "NO",
+        "column_default": "CURRENT_TIMESTAMP"
+      },
+      {
+        "table": "AutomationDelivery",
+        "name": "controlPausedFrom",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "YES",
+        "column_default": null
       }
     ],
     "enums": [],
@@ -8326,6 +8454,22 @@
         "deferrable": false,
         "deferred": false,
         "definition": "CHECK ((\"writeCommitRevision\" > 0))"
+      },
+      {
+        "table": "AutomationControlTransition",
+        "name": "AutomationControlTransition_agencyId_scopeKey_fkey",
+        "type": "f",
+        "deferrable": false,
+        "deferred": false,
+        "definition": "FOREIGN KEY (\"agencyId\", \"scopeKey\") REFERENCES \"AutomationControlState\"(\"agencyId\", \"scopeKey\") ON UPDATE CASCADE ON DELETE CASCADE"
+      },
+      {
+        "table": "AutomationControlTransition",
+        "name": "AutomationControlTransition_pkey",
+        "type": "p",
+        "deferrable": false,
+        "deferred": false,
+        "definition": "PRIMARY KEY (id)"
       }
     ],
     "indexes": [
@@ -10126,6 +10270,33 @@
         "unique": false,
         "keys": "3 4 7 1 2",
         "options": "0 0 3 0 0",
+        "expressions": null,
+        "predicate": null
+      },
+      {
+        "table": "AutomationControlTransition",
+        "name": "AutomationControlTransition_agencyId_id_idx",
+        "unique": false,
+        "keys": "2 1",
+        "options": "0 0",
+        "expressions": null,
+        "predicate": null
+      },
+      {
+        "table": "AutomationControlTransition",
+        "name": "AutomationControlTransition_nextRunAt_id_idx",
+        "unique": false,
+        "keys": "11 1",
+        "options": "0 0",
+        "expressions": null,
+        "predicate": null
+      },
+      {
+        "table": "AutomationControlTransition",
+        "name": "AutomationControlTransition_pkey",
+        "unique": true,
+        "keys": "1",
+        "options": "0",
         "expressions": null,
         "predicate": null
       }

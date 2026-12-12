@@ -1,6 +1,8 @@
 "use strict";
 
 const crypto = require("node:crypto");
+const { manualLikeDecision, likeProjectionWhere, likeSnapshotWhere } = require("./like-decision");
+const { deliveryRequiresReconciliation, deliveryOutcomeSnapshotWhere } = require("./automation-outcome-contract");
 const prisma = require("../prisma");
 const { attachSchedulerFailureCause, inheritSchedulerFailureCauses } = require("./scheduler-failure-cause");
 const { assertAutomationDeliveryAdoption } = require("./automation-delivery-adoption-guard");
@@ -185,6 +187,12 @@ async function scheduleLikesDiscoveryLocked({ agencyId, creatorId, userId = null
   return { ok: true, created: jobs.some((job) => job.status === "SCHEDULED"), reason: "scheduled", jobs, fans: fans.length };
 }
 
+function decisionChanged() {
+  return Object.assign(new Error("Like candidate changed; refresh before retrying"), {
+    code: "LIKE_DECISION_CHANGED", status: 409,
+  });
+}
+
 async function applyLikesDiscoveryChunk({ db = prisma, job, chunkResult }) {
   if (!job?.creatorId || !job?.agencyId) throw new Error("Likes discovery job is missing creator scope");
   return withCreatorLock(db, job.agencyId, job.creatorId, async (tx) => {
@@ -205,31 +213,59 @@ async function applyLikesDiscoveryChunk({ db = prisma, job, chunkResult }) {
     }
 
     const posts = (Array.isArray(payload.posts) ? payload.posts : []).map((post) => normalizeDiscoveredLikePost(post, fan, now)).filter(Boolean);
+    // A queued item can predate decisionRevision, including a stale ELIGIBLE
+    // projection. Check the actual workflow owner before publishing availability.
+    const ownerRows = posts.length ? await tx.automationDelivery.findMany({
+      where: {
+        agencyId: job.agencyId, creatorId: job.creatorId, originKind: "AUTOMATION",
+        moduleKey: LIKES_MODULE_KEY, actionType: LIKE_POST_ACTION_TYPE,
+        targetId: { in: posts.map(post => post.contentId) },
+        OR: [{ status: { in: ACTIVE_DELIVERY_STATUSES } }, { status: "CANCELED", failureCode: "canceled" }],
+      },
+      select: { id: true, targetId: true, generation: true, status: true },
+    }) : [];
+    const owners = new Map(ownerRows.map(row => [row.targetId, row]));
     let applied = 0;
     for (const post of posts) {
       const existing = await tx.automationContentCandidate.findUnique({
         where: { creatorId_contentType_contentId: { creatorId: job.creatorId, contentType: "post", contentId: post.contentId } },
       });
-      const preserveLiked = existing?.state === "LIKED" || existing?.isFavorite === true;
-      await tx.automationContentCandidate.upsert({
-        where: { creatorId_contentType_contentId: { creatorId: job.creatorId, contentType: "post", contentId: post.contentId } },
-        create: {
-          agencyId: job.agencyId, creatorId: job.creatorId, ownerFanId: fanId, contentType: "post", contentId: post.contentId,
-          username: clean(fan.username, 160), displayName: clean(fan.displayName || fan.name, 200), avatarUrl: post.avatarUrl,
-          publishedAt: post.publishedAt, canToggleFavorite: post.canToggleFavorite, canViewMedia: post.canViewMedia, isFavorite: post.isFavorite, state: post.state,
-          eligibilityReason: post.reason, skipReason: post.state === "SKIPPED" ? post.reason : null,
-          snapshotRunId, metadata: { ...post.metadata, ...likesAuthorityMetadata(job) },
-        },
-        update: {
-          ownerFanId: fanId, username: clean(fan.username, 160), displayName: clean(fan.displayName || fan.name, 200), avatarUrl: post.avatarUrl,
-          publishedAt: post.publishedAt, canToggleFavorite: post.canToggleFavorite, canViewMedia: post.canViewMedia, isFavorite: preserveLiked ? true : post.isFavorite,
-          state: preserveLiked ? existing.state : post.state,
-          eligibilityReason: preserveLiked ? existing.eligibilityReason : post.reason,
-          skipReason: preserveLiked ? existing.skipReason : (post.state === "SKIPPED" ? post.reason : null),
-          snapshotRunId, metadata: { ...object(existing?.metadata), ...post.metadata, ...likesAuthorityMetadata(job) },
-        },
+      const facts = {
+        ownerFanId: fanId, username: clean(fan.username, 160), displayName: clean(fan.displayName || fan.name, 200), avatarUrl: post.avatarUrl,
+        publishedAt: post.publishedAt, canToggleFavorite: post.canToggleFavorite, canViewMedia: post.canViewMedia,
+        isFavorite: existing?.state === "LIKED" || existing?.isFavorite === true || post.isFavorite,
+        snapshotRunId, metadata: { ...object(existing?.metadata), ...post.metadata, ...likesAuthorityMetadata(job) },
+      };
+      const discovered = { state: post.state, eligibilityReason: post.reason, skipReason: post.state === "SKIPPED" ? post.reason : null };
+      if (!existing) {
+        // Never fall through to an unconditional UPDATE on a concurrent insert.
+        const created = await tx.automationContentCandidate.createMany({
+          data: [{ agencyId: job.agencyId, creatorId: job.creatorId, contentType: "post", contentId: post.contentId, ...facts, ...discovered }],
+          skipDuplicates: true,
+        });
+        applied += created.count;
+        continue;
+      }
+      const owner = owners.get(post.contentId);
+      const owned = owner && owner.generation === existing.generation && (!existing.latestDeliveryId || existing.latestDeliveryId === owner.id);
+      const manual = manualLikeDecision(existing);
+      let progress;
+      if (manual) {
+        progress = manual === existing.state ? {} : { state: manual, skipReason: existing.latestError };
+      } else if (existing.state === "LIKED" || existing.isFavorite === true) {
+        progress = {};
+      } else if (owned) {
+        progress = {
+          state: owner.status, latestDeliveryId: owner.id, latestStatus: owner.status, latestActionType: LIKE_POST_ACTION_TYPE,
+          ...(owner.status === "CANCELED" ? { skipReason: "canceled", latestError: "canceled" } : {}),
+        };
+      } else {
+        progress = discovered;
+      }
+      const changed = await tx.automationContentCandidate.updateMany({
+        where: likeSnapshotWhere(existing), data: { ...facts, ...progress },
       });
-      applied += 1;
+      applied += changed.count;
     }
     const sourceErrors = Array.isArray(payload.sourceErrors) ? payload.sourceErrors.map((item) => object(item)).slice(0, 10) : [];
     const failed = posts.length === 0 && sourceErrors.length >= 3;
@@ -269,7 +305,8 @@ async function applyLikesDiscoveryCompletion({ job, result, db = prisma }) {
             agencyId: job.agencyId,
             creatorId: job.creatorId,
             snapshotRunId: { not: snapshotRunId },
-            state: { notIn: ["LIKED", "ALREADY_LIKED", "IGNORED", "BLOCKED"] },
+            manualDecision: null,
+            state: { notIn: ["LIKED", "ALREADY_LIKED", "IGNORED", "BLOCKED", "CANCELED", ...ACTIVE_DELIVERY_STATUSES] },
           },
           data: { state: "STALE", eligibilityReason: "stale_candidate", latestStatus: "STALE" },
         }),
@@ -286,6 +323,8 @@ async function applyLikesDiscoveryCompletion({ job, result, db = prisma }) {
         planning = await planLikes({ agencyId: job.agencyId, creatorId: job.creatorId, source: "discovery_complete", manual: false, db: tx });
       }
     } catch (error) {
+      // A late candidate CAS must roll back its delivery as well.
+      if (error?.code === "LIKE_DECISION_CHANGED") throw error;
       planning = attachSchedulerFailureCause({ ok: false, reason: error?.code || "planning_failed", error: error?.message || String(error) }, error);
     }
     return { type: "likes_discovery", applied: true, result: object(result), planning };
@@ -369,7 +408,7 @@ async function planLikesLocked({ db, agencyId, creatorId, userId = null, candida
     runId: snapshot.currentRunId, consumerKey: "likes:planning", limit: take, findPage, keyOf: (row) => row.contentId, stableAcrossPublications: true });
   // Filter after bounded indexed enumeration, so an ineligible prefix cannot
   // force an unbounded scan or hide the rest of the current publication.
-  const candidates = page.filter((row) => ["ELIGIBLE", "DISCOVERED"].includes(row.state)
+  const candidates = page.filter((row) => !manualLikeDecision(row) && ["ELIGIBLE", "DISCOVERED"].includes(row.state)
     && (!row.cooldownUntil || row.cooldownUntil <= now)
     && row.canToggleFavorite !== false && row.canViewMedia !== false
     && (!settings.onlyUnliked || row.isFavorite !== true)
@@ -378,9 +417,9 @@ async function planLikesLocked({ db, agencyId, creatorId, userId = null, candida
   const skipped = {};
   const refreshFanIds = new Set();
   if (blocked.size) {
-    const blockedIds = candidates.filter((candidate) => blocked.has(candidate.ownerFanId)).map((candidate) => candidate.id);
+    const blockedRows = candidates.filter((candidate) => blocked.has(candidate.ownerFanId));
     await db.automationContentCandidate.updateMany({
-      where: { agencyId, creatorId, contentType: "post", id: { in: blockedIds }, state: { in: ["ELIGIBLE", "DISCOVERED"] } },
+      where: { agencyId, creatorId, contentType: "post", OR: blockedRows.map(likeSnapshotWhere) },
       data: { state: "BLOCKED", skipReason: "blocked", eligibilityReason: "blocked", latestError: "blocked" },
     });
     skipped.blocked = candidates.filter((candidate) => blocked.has(candidate.ownerFanId)).length;
@@ -429,8 +468,13 @@ async function planLikesLocked({ db, agencyId, creatorId, userId = null, candida
     if (active) { skipped.active_delivery = (skipped.active_delivery || 0) + 1; continue; }
     if (!idempotencyKey) { skipped.invalid_target = (skipped.invalid_target || 0) + 1; continue; }
     const existing = assertAutomationDeliveryAdoption(await db.automationDelivery.findUnique({ where: { idempotencyKey } }), { agencyId, creatorId, moduleKey: LIKES_MODULE_KEY, actionType: LIKE_POST_ACTION_TYPE });
+    if (existing && (deliveryRequiresReconciliation(existing) ||
+      (existing.status === "CANCELED" && existing.generation === candidate.generation && existing.failureCode === "canceled"))) {
+      skipped.protected_delivery = (skipped.protected_delivery || 0) + 1;
+      continue;
+    }
     if (existing?.status === "COMPLETED") {
-      await db.automationContentCandidate.update({ where: { id: candidate.id }, data: {
+      await db.automationContentCandidate.updateMany({ where: likeSnapshotWhere(candidate), data: {
         state: "ALREADY_LIKED", isFavorite: true, latestDeliveryId: existing.id, latestActionType: LIKE_POST_ACTION_TYPE,
         latestStatus: existing.status, latestError: null,
       } });
@@ -443,12 +487,18 @@ async function planLikesLocked({ db, agencyId, creatorId, userId = null, candida
     });
     let delivery;
     if (existing && ["FAILED", "SKIPPED", "CANCELED"].includes(existing.status)) {
-      delivery = await db.automationDelivery.update({ where: { id: existing.id }, data: {
-        status: "QUEUED", priority, notBefore, failureCode: null, lastError: null, finishedAt: null,
-        claimedByDeviceId: null, claimedAt: null, claimUntil: null, leaseTokenHash: null, leaseRevision: { increment: 1 },
-        maxAttempts: settings.maxAttempts,
-        payload: { ...object(existing.payload), candidateId: candidate.id, postId: candidate.contentId, authorId: candidate.ownerFanId, source },
-      } });
+      const adopted = await db.automationDelivery.updateMany({
+        where: { id: existing.id, status: existing.status, generation: existing.generation, leaseRevision: existing.leaseRevision,
+          ...deliveryOutcomeSnapshotWhere(existing) },
+        data: {
+          status: "QUEUED", priority, generation: candidate.generation, notBefore, failureCode: null, lastError: null, finishedAt: null,
+          claimedByDeviceId: null, claimedAt: null, claimUntil: null, leaseTokenHash: null, leaseRevision: { increment: 1 },
+          maxAttempts: settings.maxAttempts,
+          payload: { ...object(existing.payload), candidateId: candidate.id, postId: candidate.contentId, authorId: candidate.ownerFanId, source },
+        },
+      });
+      if (!adopted.count) { skipped.stale_delivery = (skipped.stale_delivery || 0) + 1; continue; }
+      delivery = { id: existing.id, status: "QUEUED" };
     } else if (!existing) {
       delivery = await db.automationDelivery.create({ data: {
         agencyId, creatorId, originKind: "AUTOMATION", moduleKey: LIKES_MODULE_KEY, actionType: LIKE_POST_ACTION_TYPE,
@@ -460,10 +510,12 @@ async function planLikesLocked({ db, agencyId, creatorId, userId = null, candida
       skipped.terminal_delivery = (skipped.terminal_delivery || 0) + 1;
       continue;
     }
-    await db.automationContentCandidate.update({ where: { id: candidate.id }, data: {
+    const changed = await db.automationContentCandidate.updateMany({ where: likeSnapshotWhere(candidate), data: {
       state: "QUEUED", latestDeliveryId: delivery.id, latestActionType: LIKE_POST_ACTION_TYPE,
       latestStatus: delivery.status, latestError: null,
+      ...(manual ? { decisionRevision: { increment: 1 } } : {}),
     } });
+    if (!changed.count) throw decisionChanged();
     planned += 1;
     capacity -= 1;
     if (!capacity) break;
@@ -557,6 +609,15 @@ async function validateLikeDelivery({ delivery, control, now = new Date(), db = 
     where: { agencyId: delivery.agencyId, creatorId: delivery.creatorId, contentType: "post", contentId: delivery.targetId || clean(object(delivery.payload).postId, 160) },
   });
   if (!candidate) return { ok: false, terminal: true, status: "SKIPPED", code: "invalid_target" };
+  if ((candidate.latestDeliveryId && candidate.latestDeliveryId !== delivery.id) ||
+    (delivery.payload?.candidateId && delivery.payload.candidateId !== candidate.id) ||
+    (candidate.generation ?? 1) !== (delivery.generation ?? 1)) {
+    return { ok: false, terminal: true, status: "SKIPPED", code: "stale_candidate" };
+  }
+  const decision = manualLikeDecision(candidate);
+  if (decision && !(decision === "CANCELED" && delivery.status === "CANCELED")) {
+    return { ok: false, terminal: true, status: "CANCELED", code: decision.toLowerCase() };
+  }
   const snapshot = await currentSnapshot({ agencyId: delivery.agencyId, creatorId: delivery.creatorId, db });
   if (!snapshot?.currentRunId || candidate.snapshotRunId !== snapshot.currentRunId || candidate.state === "STALE") return { ok: false, terminal: true, status: "SKIPPED", code: "stale_candidate" };
   if (candidate.isFavorite === true || ["LIKED", "ALREADY_LIKED"].includes(candidate.state)) return { ok: false, terminal: true, status: "COMPLETED", code: "already_liked" };
@@ -602,34 +663,45 @@ async function validateLikeDelivery({ delivery, control, now = new Date(), db = 
   };
 }
 
-async function updateLikeCandidateFromDelivery({ delivery, state, status, failureCode = null, result = {}, db = prisma }) {
+async function updateLikeCandidateFromDelivery({ delivery, state, status, failureCode = null, result = {}, db = prisma, manualRetry = false }) {
   if (!delivery || delivery.moduleKey !== LIKES_MODULE_KEY) return;
-  const contentId = delivery.targetId || clean(object(delivery.payload).postId, 160);
-  if (!contentId) return;
-  await db.automationContentCandidate.updateMany({
-    where: { agencyId: delivery.agencyId, creatorId: delivery.creatorId, contentType: "post", contentId },
+  const cancel = status === "CANCELED" && failureCode === "canceled";
+  // All live projectors run inside the transaction that owns the delivery.
+  // A delayed projector with the same delivery id but an earlier retry must
+  // not reuse that id as authority over the candidate.
+  const current = await db.automationDelivery.findFirst({
+    where: { id: delivery.id, agencyId: delivery.agencyId, creatorId: delivery.creatorId, status,
+      generation: delivery.generation, leaseRevision: delivery.leaseRevision },
+    select: { id: true },
+  });
+  if (!current) return;
+  const changed = await db.automationContentCandidate.updateMany({
+    where: likeProjectionWhere(delivery, { manualRetry }),
     data: {
       state,
+      ...(cancel || manualRetry ? { decisionRevision: { increment: 1 }, manualDecision: cancel ? "CANCELED" : null } : {}),
       ...(["LIKED", "ALREADY_LIKED"].includes(state) ? { isFavorite: true } : {}),
       latestDeliveryId: delivery.id, latestActionType: delivery.actionType, latestStatus: status,
       latestError: failureCode, skipReason: status === "SKIPPED" || status === "CANCELED" ? failureCode : null,
       metadata: { ...object(result), lastDeliveryId: delivery.id },
     },
   });
+  if (manualRetry && !changed.count) throw decisionChanged();
 }
 async function finalizeLikeSuccess({ delivery, outcomeCode, result, db = prisma }) {
   const state = outcomeCode === "already_liked" ? "ALREADY_LIKED" : "LIKED";
   await updateLikeCandidateFromDelivery({ delivery, state, status: "COMPLETED", result, db });
 }
 async function finalizeLikeFailure({ delivery, failureCode, retryable, result, db = prisma }) {
-  await updateLikeCandidateFromDelivery({ delivery, state: retryable ? "ELIGIBLE" : "FAILED", status: retryable ? "RETRY_SCHEDULED" : "FAILED", failureCode, result, db });
+  const state = retryable ? "RETRY_SCHEDULED" : "FAILED";
+  await updateLikeCandidateFromDelivery({ delivery, state, status: state, failureCode, result, db });
 }
-async function finalizeLikeTerminal({ delivery, status, failureCode, result, db = prisma }) {
+async function finalizeLikeTerminal({ delivery, status, failureCode, result, db = prisma, manualRetry = false }) {
   const state = status === "COMPLETED" && failureCode === "already_liked" ? "ALREADY_LIKED" : status;
-  await updateLikeCandidateFromDelivery({ delivery, state, status, failureCode, result, db });
+  await updateLikeCandidateFromDelivery({ delivery, state, status, failureCode, result, db, manualRetry });
 }
 async function prepareLikeRetry({ delivery, db = prisma }) {
-  await updateLikeCandidateFromDelivery({ delivery, state: "QUEUED", status: "QUEUED", failureCode: null, db });
+  await updateLikeCandidateFromDelivery({ delivery, state: "QUEUED", status: "QUEUED", failureCode: null, db, manualRetry: true });
 }
 
 async function countCanonicalEligibleLikeCandidates({ agencyId, creatorId, settings, db = prisma }) {
@@ -647,7 +719,8 @@ async function countCanonicalEligibleLikeCandidates({ agencyId, creatorId, setti
     WHERE c."agencyId" = $1
       AND c."creatorId" = $2
       AND c."contentType" = 'post'
-      AND c."state" IN ('ELIGIBLE', 'DISCOVERED')
+      AND c."state" IN ('ELIGIBLE', 'DISCOVERED') AND c."manualDecision" IS NULL
+      AND (c."decisionRevision" > 0 OR COALESCE(c."latestError", '') NOT IN ('block','ignore','canceled'))
       AND r."fanSubscriptionActiveAuthorityVersion" IS NOT NULL
       AND (NOT $7 OR r."fanSubscriptionActive" IS FALSE OR r."fanSubscriptionTypeAuthorityVersion" IS NOT NULL)
       AND CASE
@@ -715,9 +788,11 @@ async function listLikes({ agencyId, creatorId, search = "", state = null, offse
   const publicItems = items.map((item) => {
     const current = currentByFan.get(String(item.ownerFanId || "")) || null;
     const audience = evaluateLikesCurrent(current, settings, now);
-    const workflowEligible = item.state === "ELIGIBLE" || item.state === "DISCOVERED";
+    const decision = manualLikeDecision(item);
+    const workflowEligible = !decision && (item.state === "ELIGIBLE" || item.state === "DISCOVERED");
     return {
       ...item,
+      state: decision || item.state,
       eligible: workflowEligible && audience.eligible === true,
       currentEligibility: audience.code,
       platformIdentity: current?.platformIdentity || null,
@@ -738,29 +813,59 @@ async function listLikes({ agencyId, creatorId, search = "", state = null, offse
 }
 
 async function setLikeCandidateState({ agencyId, creatorId, candidateId, action, db = prisma }) {
-  if (action === "restore") {
-    const candidate = await db.automationContentCandidate.findFirst({ where: { id: candidateId, agencyId, creatorId } });
-    if (!candidate) throw Object.assign(new Error("Like candidate not found"), { code: "candidate_not_found", status: 404 });
-    return db.automationContentCandidate.update({ where: { id: candidate.id }, data: { state: candidate.isFavorite ? "ALREADY_LIKED" : "ELIGIBLE", skipReason: null, latestError: null } });
-  }
-  if (!["ignore", "block"].includes(action)) throw Object.assign(new Error("Unsupported candidate action"), { code: "invalid_candidate_action", status: 400 });
+  if (!["ignore", "block", "restore"].includes(action)) throw Object.assign(new Error("Unsupported candidate action"), { code: "invalid_candidate_action", status: 400 });
   return runWithAutomationWriteCommitFence({
-    db,
-    agencyId, creatorId,
-    options: { timeout: 30_000 },
-    work: async (tx) => {
+    db, agencyId, creatorId, options: { timeout: 30_000 },
+    work: (locked) => withCreatorLock(locked, agencyId, creatorId, async (tx) => {
       const candidate = await tx.automationContentCandidate.findFirst({ where: { id: candidateId, agencyId, creatorId } });
       if (!candidate) throw Object.assign(new Error("Like candidate not found"), { code: "candidate_not_found", status: 404 });
+      const restore = action === "restore";
+      if (restore && !["IGNORED", "BLOCKED"].includes(manualLikeDecision(candidate) || candidate.state)) throw decisionChanged();
       const state = action === "ignore" ? "IGNORED" : "BLOCKED";
-      await tx.automationDelivery.updateMany({
-        where: { agencyId, creatorId, moduleKey: LIKES_MODULE_KEY, targetId: candidate.contentId, status: { in: PRECOMMIT_MUTABLE_STATUSES } },
-        data: { status: "CANCELED", failureCode: action === "ignore" ? "ignored" : "blocked", lastError: action, finishedAt: new Date(), claimedByDeviceId: null, claimedAt: null, claimUntil: null, leaseTokenHash: null, leaseRevision: { increment: 1 } },
+      const scope = { agencyId, creatorId, originKind: "AUTOMATION", moduleKey: LIKES_MODULE_KEY,
+        actionType: LIKE_POST_ACTION_TYPE, generation: candidate.generation, targetId: candidate.contentId };
+      let progress;
+      if (restore) {
+        const owner = candidate.latestDeliveryId ? await tx.automationDelivery.findFirst({
+          where: { ...scope, id: candidate.latestDeliveryId }, select: { status: true, failureCode: true },
+        }) : null;
+        const active = ACTIVE_DELIVERY_STATUSES.includes(owner?.status);
+        const canceled = owner?.status === "CANCELED" && owner.failureCode === "canceled";
+        const liked = candidate.isFavorite || owner?.status === "COMPLETED";
+        progress = {
+          manualDecision: canceled ? "CANCELED" : null,
+          state: active || canceled ? owner.status : liked ? "ALREADY_LIKED" : "ELIGIBLE",
+          skipReason: canceled ? "canceled" : null, latestError: canceled ? "canceled" : null, latestStatus: owner?.status ?? null,
+        };
+      } else {
+        const rows = await tx.automationDelivery.findMany({
+          where: { ...scope, status: { in: PRECOMMIT_MUTABLE_STATUSES } },
+          select: { id: true, status: true, leaseRevision: true, failureCategory: true, result: true },
+        });
+        let canceled = false;
+        for (const row of rows) {
+          if (deliveryRequiresReconciliation(row)) continue;
+          const changed = await tx.automationDelivery.updateMany({
+            where: { ...scope, id: row.id, status: row.status, leaseRevision: row.leaseRevision, ...deliveryOutcomeSnapshotWhere(row) },
+            data: {
+              status: "CANCELED", failureCode: action === "ignore" ? "ignored" : "blocked", lastError: action, finishedAt: new Date(),
+              claimedByDeviceId: null, claimedAt: null, claimUntil: null, leaseTokenHash: null, leaseRevision: { increment: 1 },
+            },
+          });
+          if (!changed.count) throw decisionChanged();
+          await tx.fanObservationReadLease.deleteMany({ where: { deliveryId: row.id, leaseRevision: row.leaseRevision } });
+          canceled = true;
+        }
+        progress = { state, manualDecision: state, skipReason: action, latestError: action, ...(canceled ? { latestStatus: "CANCELED" } : {}) };
+      }
+      const update = await tx.automationContentCandidate.updateMany({
+        where: likeSnapshotWhere(candidate), data: { ...progress, decisionRevision: { increment: 1 } },
       });
-      return tx.automationContentCandidate.update({ where: { id: candidate.id }, data: { state, skipReason: action, latestError: action } });
-    },
+      if (!update.count) throw decisionChanged();
+      return tx.automationContentCandidate.findUniqueOrThrow({ where: { id: candidate.id } });
+    }),
   });
 }
-
 
 module.exports = {
   LIKES_DISCOVERY_JOB_KEY,

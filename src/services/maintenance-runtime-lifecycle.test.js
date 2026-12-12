@@ -1,7 +1,7 @@
 'use strict';
 const test=require('node:test'),assert=require('node:assert/strict'),fs=require('node:fs'),path=require('node:path'),vm=require('node:vm');
 const deferred=()=>{let resolve,reject;const promise=new Promise((a,b)=>{resolve=a;reject=b;});return{promise,resolve,reject};};
-function schedulerHarness(){
+function schedulerHarness({stopControl=async()=>{}}={}){
  const source=fs.readFileSync(path.join(__dirname,'job-scheduler.js'),'utf8');
  const timers=new Map(),cleared=[],calls=[];let id=0;
  const recurring=deferred(),maintenance=deferred(),demand=deferred(),campaign=deferred(),hot=deferred();
@@ -16,6 +16,7 @@ function schedulerHarness(){
   runPhase2MaintenancePump(){calls.push('maintenance');context.phase2MaintenancePromise=maintenance.promise;return maintenance.promise;},
   runAnalyticsCollectionDemandSweep(){calls.push('demand');return demand.promise;},
   require(name){if(name==='./maintenance-lane-registry')return{resolveMaintenanceLanes(){calls.push('validate');}};
+   if(name==='./automation-control-transition-service')return{startAutomationControlWorker(){return stopControl;}};
    if(name==='./analytics-hot-executor')return{start(){return{stop(){calls.push('hot-stop');return hot.promise;}};}};
    if(name==='./campaign-projection-executor')return{startCampaignProjectionExecutor(){return{stop(){calls.push('campaign-stop');return campaign.promise;}};}};throw Error(name);},
  };
@@ -105,4 +106,15 @@ test('scheduler propagates a failed owned sweep after joining all other roots',a
  const stopping=h.context.stop();let finished=false;const observed=stopping.then(()=>finished=true,error=>{finished=true;return error;});
  h.maintenance.reject(Error('commit unknown'));h.recurring.resolve({ok:true});h.demand.resolve({ok:true});await turn();assert.equal(finished,false);
  h.campaign.resolve();h.hot.resolve();assert.match((await observed).message,/Scheduler drain failed/);
+});
+
+test('scheduler waits for the active automation control batch before allowing restart',async()=>{
+ const control=deferred();let stops=0;
+ const h=schedulerHarness({stopControl(){stops++;return control.promise;}});
+ h.context.start();
+ const stopping=h.context.stop();let finished=false;stopping.then(()=>finished=true);
+ assert.equal(h.context.stop(),stopping);assert.equal(stops,1);
+ h.campaign.resolve();h.hot.resolve();await turn();
+ assert.equal(finished,false);assert.throws(()=>h.context.start(),/SCHEDULER_STOPPING/);
+ control.resolve();await stopping;assert.equal(finished,true);
 });

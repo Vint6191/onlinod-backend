@@ -40,13 +40,21 @@ test("INT5.5D-4 worker action fail/release transitions cannot strand the creator
 
 test("INT5.5D-4 direct control/candidate bypasses also release creator read authority with revision fences", () => {
   const root = path.resolve(__dirname, "../..");
-  const control = fs.readFileSync(path.join(root, "src/services/automation-control-service.js"), "utf8");
+  const control = fs.readFileSync(path.join(root, "src/services/automation-control-transition-service.js"), "utf8");
   const lifecycle = fs.readFileSync(path.join(root, "src/services/creator-lifecycle-authority-service.js"), "utf8");
   const followBack = fs.readFileSync(path.join(root, "src/services/follow-back-service.js"), "utf8");
   const sfs = fs.readFileSync(path.join(root, "src/services/sfs-service.js"), "utf8");
 
-  assert.match(control, /cancelAutomationJobsForControl[\s\S]*jobInstance\.updateMany[\s\S]*fanObservationReadLease\?\.deleteMany[\s\S]*jobId: job\.id[\s\S]*leaseRevision: job\.leaseRevision/);
-  assert.match(control, /pauseDeliveriesForControl[\s\S]*automationDelivery\.updateMany[\s\S]*leaseRevision: row\.leaseRevision[\s\S]*fanObservationReadLease\?\.deleteMany[\s\S]*deliveryId: row\.id[\s\S]*leaseRevision: row\.leaseRevision/);
+  for (const [fn, table, owner] of [
+    ["cancelAutomationJobsForControl", "JobInstance", "jobId"],
+    ["pauseDeliveriesForControl", "AutomationDelivery", "deliveryId"],
+  ]) {
+    const body = control.split("async function " + fn + "(")[1].split("\n}")[0];
+    assert.ok(body.includes('UPDATE "' + table + '"'));
+    assert.match(body, /"leaseRevision"=[dj]\."leaseRevision"\+1[\s\S]*\.id=o\.id[\s\S]*\.status=o\.status\s+AND\s+\w\."leaseRevision"=o\."leaseRevision"[\s\S]*RETURNING/);
+    assert.match(body, /DELETE FROM "FanObservationReadLease"[\s\S]*observed\(changed\)/);
+    assert.ok(body.includes('l."' + owner + '"=o.id AND l."leaseRevision"=o."leaseRevision"-1'));
+  }
   assert.match(lifecycle, /jobInstance\.updateMany[\s\S]*fanObservationReadLease\?\.deleteMany[\s\S]*creatorId: creator/);
   assert.match(followBack, /automationDelivery\.findMany[\s\S]*select: \{ id: true, leaseRevision: true \}[\s\S]*id: row\.id, leaseRevision: row\.leaseRevision[\s\S]*fanObservationReadLease\?\.deleteMany[\s\S]*deliveryId: row\.id[\s\S]*leaseRevision: row\.leaseRevision/);
   assert.match(sfs, /automationDelivery\.findMany[\s\S]*select: \{ id: true, leaseRevision: true \}[\s\S]*id: row\.id, leaseRevision: row\.leaseRevision[\s\S]*fanObservationReadLease\?\.deleteMany[\s\S]*deliveryId: row\.id[\s\S]*leaseRevision: row\.leaseRevision/);

@@ -4,13 +4,13 @@ const { followCandidateOwnerWhere, followCandidateOwnerSql } = require("./follow
 const prisma = require("../prisma");
 const { lockAutomationWriteCommitFence } = require("./automation-write-commit-fence-service");
 const { runDbTransaction } = require("./db-transaction-service");
-const { deliveryRequiresReconciliation, deliveryOutcomeSnapshotWhere } = require("./automation-outcome-contract");
+const { currentTransition, enqueueControl, RESUME_ELIGIBLE_DELIVERIES_SQL } = require("./automation-control-transition-service");
 
 const FOLLOW_BACK_MODULE_KEY = "follow_back";
 const BUMPS_MODULE_KEY = "bumps";
-const { LIKES_MODULE_KEY, LIKES_DISCOVERY_JOB_KEY } = require("./likes-constants");
-const { FOLLOW_AUTOMATION_MODULE_KEY, UNFOLLOW_FAN_ACTION_TYPE, FOLLOW_FAN_ACTION_TYPE } = require("./follow-automation-constants");
-const { SFS_MODULE_KEY, SFS_DISCOVERY_JOB_KEY, SFS_TARGET_SCAN_JOB_KEY, SFS_UNFOLLOW_TARGET_ACTION_TYPE } = require("./sfs-constants");
+const { LIKES_MODULE_KEY } = require("./likes-constants");
+const { FOLLOW_AUTOMATION_MODULE_KEY } = require("./follow-automation-constants");
+const { SFS_MODULE_KEY } = require("./sfs-constants");
 const { DEFAULT_SFS_SETTINGS, normalizeSfsSettings } = require("./sfs-rules");
 const SUPPORTED_MODULE_KEYS = new Set([FOLLOW_BACK_MODULE_KEY, BUMPS_MODULE_KEY, LIKES_MODULE_KEY, FOLLOW_AUTOMATION_MODULE_KEY, SFS_MODULE_KEY]);
 const ACTIVE_DELIVERY_STATUSES = ["QUEUED", "CLAIMED", "RUNNING", "RETRY_SCHEDULED"];
@@ -306,6 +306,7 @@ async function getAutomationControlSnapshot({ agencyId, creatorId, db = prisma }
   const sfs = moduleSnapshot(sfsRow, sfsSettings, workspaceEnabled, creatorEnabled);
   return {
     creator,
+    transition: await currentTransition(db,agencyId,{creatorId}),
     workspace: { enabled: workspaceEnabled, settings: workspaceSettings, updatedAt: workspace?.updatedAt || null },
     creatorControl: { enabled: creatorEnabled, settings: object(creatorRow?.settings), updatedAt: creatorRow?.updatedAt || null },
     modules: {
@@ -333,14 +334,14 @@ async function projectControlDeliveryState(db, delivery, status, failureCode = n
   const staleFence = { OR: [{ latestDeliveryId: null }, { latestDeliveryId: delivery.id }] };
   if (delivery.moduleKey === FOLLOW_BACK_MODULE_KEY) {
     await db.followBackCandidate.updateMany({
-      where: { agencyId: delivery.agencyId, creatorId: delivery.creatorId, fanId: delivery.targetId || delivery.fanId, ...staleFence },
+      where: { agencyId: delivery.agencyId, creatorId: delivery.creatorId, fanId: delivery.targetId || delivery.fanId, generation: delivery.generation, ignored: false, blocked: false, ...staleFence },
       data: { state: status, latestDeliveryId: delivery.id, latestActionType: delivery.actionType, latestStatus: status, latestError: failureCode },
     });
   }
   if (delivery.moduleKey === LIKES_MODULE_KEY) {
     const contentId = delivery.targetId || (delivery.payload && typeof delivery.payload === "object" ? delivery.payload.postId : null);
     if (contentId) await db.automationContentCandidate.updateMany({
-      where: { agencyId: delivery.agencyId, creatorId: delivery.creatorId, contentType: "post", contentId: String(contentId), ...staleFence },
+      where: require("./like-decision").likeProjectionWhere(delivery),
       data: { state: status, latestDeliveryId: delivery.id, latestActionType: delivery.actionType, latestStatus: status, latestError: failureCode },
     });
   }
@@ -360,45 +361,6 @@ async function projectControlDeliveryState(db, delivery, status, failureCode = n
   }
 }
 
-async function pauseDeliveriesForControl({ agencyId, creatorId = null, moduleKey = null, reason, failureCode, db = prisma }) {
-  const now = new Date();
-  const rows = await db.automationDelivery.findMany({
-    where: {
-      agencyId, originKind: "AUTOMATION", status: { in: ACTIVE_DELIVERY_STATUSES }, ...(creatorId ? { creatorId } : {}), ...(moduleKey ? { moduleKey } : {}),
-      AND: [
-        { NOT: { moduleKey: FOLLOW_AUTOMATION_MODULE_KEY, actionType: UNFOLLOW_FAN_ACTION_TYPE, status: "RUNNING" } },
-        ...(moduleKey === FOLLOW_AUTOMATION_MODULE_KEY ? [{ NOT: { moduleKey: FOLLOW_AUTOMATION_MODULE_KEY, actionType: FOLLOW_FAN_ACTION_TYPE } }] : []),
-        ...(moduleKey === SFS_MODULE_KEY ? [{ NOT: { moduleKey: SFS_MODULE_KEY, actionType: SFS_UNFOLLOW_TARGET_ACTION_TYPE } }] : []),
-      ],
-    },
-    take: 10000,
-  });
-  let changed = 0;
-  for (const row of rows) {
-    if (deliveryRequiresReconciliation(row)) continue;
-    const applied = await runDbTransaction(db, async (tx) => {
-      const updated = await tx.automationDelivery.updateMany({
-        where: { id: row.id, originKind: "AUTOMATION", status: row.status, leaseRevision: row.leaseRevision, ...deliveryOutcomeSnapshotWhere(row) },
-        data: {
-          status: "PAUSED", failureCode, lastError: reason, claimedByDeviceId: null, claimedAt: null,
-          claimUntil: null, leaseTokenHash: null, leaseRevision: { increment: 1 }, lastCheckedAt: now,
-        },
-      });
-      if (!updated.count) return false;
-      if (typeof tx.fanObservationReadLease?.deleteMany === "function") {
-        await tx.fanObservationReadLease.deleteMany({
-          where: { deliveryId: row.id, leaseRevision: row.leaseRevision },
-        });
-      }
-      const current = await tx.automationDelivery.findUnique({ where: { id: row.id } });
-      await projectControlDeliveryState(tx, current, "PAUSED", failureCode);
-      return true;
-    });
-    if (applied) changed += 1;
-  }
-  return changed;
-}
-
 function effectiveModuleEnabled(snapshot, moduleKey) {
   if (moduleKey === FOLLOW_BACK_MODULE_KEY) return snapshot.effective.followBackEnabled;
   if (moduleKey === BUMPS_MODULE_KEY) return snapshot.effective.bumpsEnabled;
@@ -408,36 +370,18 @@ function effectiveModuleEnabled(snapshot, moduleKey) {
   return snapshot.effective.workspaceEnabled && snapshot.effective.creatorEnabled;
 }
 
-// Control changes hold the creator/workspace commit fence for this transaction.
-// Filter current eligibility BEFORE the bounded page: an arbitrarily large
-// disabled module or an unresolved historical outcome must not hide live work.
-const RESUME_ELIGIBLE_DELIVERIES_SQL = `/* automation216_resume_eligible */
-  SELECT d.* FROM "AutomationDelivery" d
-  JOIN "CreatorAccount" c ON c."id"=d."creatorId" AND c."agencyId"=d."agencyId" AND c."deletedAt" IS NULL
-  LEFT JOIN "AutomationControlState" w ON w."agencyId"=d."agencyId" AND w."scopeKey"='workspace'
-  LEFT JOIN "AutomationControlState" cc ON cc."agencyId"=d."agencyId" AND cc."scopeKey"='creator:'||d."creatorId"
-  JOIN "AutomationControlState" m ON m."agencyId"=d."agencyId"
-    AND m."scopeKey"='creator:'||d."creatorId"||':module:'||d."moduleKey"
-    AND m."enabled"=true AND m."settings"->'enabled'='true'::jsonb
-  WHERE d."agencyId"=$1 AND d."originKind"='AUTOMATION' AND d."status"='PAUSED'
-    AND ($2::text IS NULL OR d."creatorId"=$2)
-    AND ($3::text IS NULL OR d."moduleKey"=$3)
-    AND ($4::text IS NULL OR d."id">$4)
-    AND d."moduleKey"=ANY($5::text[])
-    AND COALESCE(w."enabled",true) AND COALESCE(cc."enabled",true)
-    AND COALESCE(d."failureCategory",'')<>'OUTCOME_UNKNOWN_RECONCILE'
-    AND UPPER(COALESCE(d."result"->>'outcomeState',''))<>'RECONCILE_REQUIRED'
-  ORDER BY d."id" LIMIT 500`;
-
-async function projectResumedDeliveryBatch(db, rows) {
+async function projectControlDeliveryBatch(db, rows) {
   // Match the former per-row projection, including its stale generation/owner
   // fences. One bounded update per domain avoids thousands of network trips
   // while the workspace control transaction holds its exclusive write fence.
+  const noManualLike = `c."manualDecision" IS NULL AND c.state NOT IN ('BLOCKED','IGNORED','CANCELED')
+    AND (c."decisionRevision">0 OR coalesce(c."latestError",'') NOT IN ('block','ignore','canceled')
+      OR c.state NOT IN ('ELIGIBLE','DISCOVERED','SKIPPED','STALE','ALREADY_LIKED'))`;
   const domains = [
     { module: FOLLOW_BACK_MODULE_KEY, table: "FollowBackCandidate", state: true,
-      match: 'c."agencyId"=d."agencyId" AND c."creatorId"=d."creatorId" AND c."fanId"=d."targetId"' },
+      match: 'c."agencyId"=d."agencyId" AND c."creatorId"=d."creatorId" AND c."fanId"=d."targetId" AND c.generation=d.generation AND NOT c.ignored AND NOT c.blocked' },
     { module: LIKES_MODULE_KEY, table: "AutomationContentCandidate", state: true,
-      match: 'c."agencyId"=d."agencyId" AND c."creatorId"=d."creatorId" AND c."contentType"=\'post\' AND c."contentId"=d."targetId"' },
+      match: 'c."agencyId"=d."agencyId" AND c."creatorId"=d."creatorId" AND c."contentType"=\'post\' AND c."contentId"=d."targetId" AND (d."candidateId"=\'\' OR d."candidateId"=c.id) AND c.generation=d.generation AND ' + noManualLike },
     { module: FOLLOW_AUTOMATION_MODULE_KEY, table: "FollowAutomationCandidate", state: false,
       match: 'c."agencyId"=d."agencyId" AND c."creatorId"=d."creatorId" AND c."fanId"=d."targetId" AND ' + followCandidateOwnerSql() },
     { module: SFS_MODULE_KEY, table: "SfsTargetCandidate", state: false,
@@ -446,81 +390,28 @@ async function projectResumedDeliveryBatch(db, rows) {
   for (const domain of domains) {
     const records = rows.filter(row => row.moduleKey === domain.module).map(row => ({
       id: row.id, agencyId: row.agencyId, creatorId: row.creatorId, actionType: row.actionType,
+      status: row.failureCode === "control_outcome_recovery" ? "RECONCILE_REQUIRED" : row.status, error: row.failureCode,
       targetId: row.targetId || (domain.module === LIKES_MODULE_KEY ? object(row.payload).postId : row.fanId) || null,
       candidateId: typeof row.payload?.candidateId === "string" ? row.payload.candidateId.trim().slice(0, 160) : "",
       generation: Number.isSafeInteger(row.generation) ? row.generation : -1,
     }));
     if (!records.length) continue;
     await db.$executeRawUnsafe(`WITH input AS (
-        SELECT * FROM jsonb_to_recordset($1::jsonb) AS d(id text,"agencyId" text,"creatorId" text,"actionType" text,"targetId" text,"candidateId" text,generation integer)
+        SELECT * FROM jsonb_to_recordset($1::jsonb) AS d(id text,"agencyId" text,"creatorId" text,"actionType" text,"targetId" text,"candidateId" text,generation integer,status text,error text)
       ), chosen AS (
-        SELECT DISTINCT ON (c."id") c."id",d.id AS "deliveryId",d."actionType",d."generation"
+        SELECT DISTINCT ON (c."id") c."id",d.id AS "deliveryId",d."actionType",d."generation",d.status,d.error
         FROM "${domain.table}" c JOIN input d ON ${domain.match}
         WHERE c."latestDeliveryId" IS NULL OR c."latestDeliveryId"=d.id
         ORDER BY c."id",d.id ASC
-      ) UPDATE "${domain.table}" c SET ${domain.state ? '"state"=\'QUEUED\',' : ''}
-        "latestDeliveryId"=chosen."deliveryId","latestActionType"=chosen."actionType","latestStatus"='QUEUED',"latestError"=NULL,
+      ) UPDATE "${domain.table}" c SET ${domain.state ? '"state"=chosen.status,' : ''}
+        "latestDeliveryId"=chosen."deliveryId","latestActionType"=chosen."actionType","latestStatus"=chosen.status,"latestError"=chosen.error,
         "updatedAt"=clock_timestamp() AT TIME ZONE 'UTC'
-      FROM chosen WHERE c."id"=chosen."id" ${domain.module === FOLLOW_AUTOMATION_MODULE_KEY ? "AND " + followCandidateOwnerSql("c", "chosen", "deliveryId") : ""}`, JSON.stringify(records));
+      FROM chosen WHERE c."id"=chosen."id" AND (c."latestDeliveryId" IS NULL OR c."latestDeliveryId"=chosen."deliveryId")
+        AND c."generation"=chosen."generation"
+        ${domain.module === LIKES_MODULE_KEY ? "AND " + noManualLike : ""}
+        ${domain.module === FOLLOW_BACK_MODULE_KEY ? "AND NOT c.ignored AND NOT c.blocked" : ""}
+        ${domain.module === FOLLOW_AUTOMATION_MODULE_KEY ? "AND " + followCandidateOwnerSql("c", "chosen", "deliveryId") : ""}`, JSON.stringify(records));
   }
-}
-
-async function resumeDeliveriesForControl({ agencyId, creatorId = null, moduleKey = null, db = prisma }) {
-  let cursor = null, resumed = 0;
-  for (;;) {
-    const rows = await db.$queryRawUnsafe(RESUME_ELIGIBLE_DELIVERIES_SQL, agencyId, creatorId, moduleKey, cursor, [...SUPPORTED_MODULE_KEYS]);
-    if (!rows.length) return resumed;
-    cursor = rows[rows.length - 1].id;
-    const changed = await db.$queryRawUnsafe(`WITH observed AS (
-        SELECT * FROM jsonb_to_recordset($2::jsonb) AS s(id text,"leaseRevision" integer,"failureCategory" text,result jsonb)
-      ) UPDATE "AutomationDelivery" d SET "status"='QUEUED',"failureCode"=NULL,"lastError"=NULL,
-          "lastCheckedAt"=clock_timestamp() AT TIME ZONE 'UTC',"updatedAt"=clock_timestamp() AT TIME ZONE 'UTC'
-        FROM observed s WHERE d."agencyId"=$1 AND d."originKind"='AUTOMATION' AND d."status"='PAUSED'
-          AND d."id"=s.id AND d."leaseRevision"=s."leaseRevision"
-          AND d."failureCategory" IS NOT DISTINCT FROM s."failureCategory" AND d."result" IS NOT DISTINCT FROM s.result
-        RETURNING d.*`, agencyId, JSON.stringify(rows.map(row => ({ id: row.id, leaseRevision: row.leaseRevision, failureCategory: row.failureCategory, result: row.result }))));
-    await projectResumedDeliveryBatch(db, changed);
-    resumed += changed.length;
-    if (rows.length < 500) return resumed;
-  }
-}
-
-async function cancelAutomationJobsForControl({ agencyId, creatorId = null, moduleKey = null, reason, failureCode, db = prisma }) {
-  // Keep the domain failure projector off the module-load path. Automation control
-  // settings are imported by lightweight planning/tests that do not bootstrap Prisma.
-  const { recordJobFailure } = require("./job-result-service");
-  const jobKeys = moduleKey === LIKES_MODULE_KEY ? [LIKES_DISCOVERY_JOB_KEY]
-    : moduleKey === SFS_MODULE_KEY ? [SFS_DISCOVERY_JOB_KEY, SFS_TARGET_SCAN_JOB_KEY]
-      : moduleKey ? [] : [LIKES_DISCOVERY_JOB_KEY, SFS_DISCOVERY_JOB_KEY, SFS_TARGET_SCAN_JOB_KEY];
-  if (!jobKeys.length) return 0;
-  const rows = await db.jobInstance.findMany({
-    where: { agencyId, ...(creatorId ? { creatorId } : {}), jobKey: { in: jobKeys }, status: { in: ["SCHEDULED", "CLAIMED"] } },
-    take: 10000,
-  });
-  const now = new Date();
-  let changed = 0;
-  for (const job of rows) {
-    const applied = await runDbTransaction(db, async (tx) => {
-      const updated = await tx.jobInstance.updateMany({
-        where: { id: job.id, status: job.status, leaseRevision: job.leaseRevision },
-        data: {
-          status: "CANCELLED", claimedAt: null, claimedByDeviceId: null, leaseUntil: null, leaseTokenHash: null, workId: null,
-          leaseRevision: { increment: 1 }, completedAt: now, lastError: reason,
-          result: { controlFailureCode: failureCode, canceledAt: now.toISOString() },
-        },
-      });
-      if (!updated.count) return false;
-      if (typeof tx.fanObservationReadLease?.deleteMany === "function") {
-        await tx.fanObservationReadLease.deleteMany({
-          where: { jobId: job.id, leaseRevision: job.leaseRevision },
-        });
-      }
-      await recordJobFailure({ db: tx, job, error: reason || failureCode || "control_cancelled", terminal: true });
-      return true;
-    });
-    if (applied) changed += 1;
-  }
-  return changed;
 }
 
 async function setAutomationControl({ agencyId, userId, scope, creatorId = null, moduleKey = null, enabled, settings, db = prisma, _commitFenceHeld = false }) {
@@ -580,38 +471,17 @@ async function setAutomationControl({ agencyId, userId, scope, creatorId = null,
     },
   });
 
-  const deliveryScope = normalizedScope === "workspace"
-    ? { agencyId, creatorId: null, moduleKey: null }
-    : normalizedScope === "creator"
-      ? { agencyId, creatorId, moduleKey: null }
-      : { agencyId, creatorId, moduleKey };
-  const disableCode = normalizedScope === "workspace"
-    ? "workspace_disabled"
-    : normalizedScope === "creator"
-      ? "creator_disabled"
-      : "module_disabled";
-  const changedDeliveries = nextEnabled
-    ? await resumeDeliveriesForControl({ ...deliveryScope, db })
-    : await pauseDeliveriesForControl({
-        ...deliveryScope,
-        reason: `${scopeKey} disabled`,
-        failureCode: disableCode,
-        db,
-      });
-  const changedJobs = nextEnabled
-    ? 0
-    : await cancelAutomationJobsForControl({
-        ...deliveryScope,
-        reason: `${scopeKey} disabled`,
-        failureCode: disableCode,
-        db,
-      });
-
+  // Persist only the authoritative switch and its durable work item here.
+  // A parameter-only save must not restart an in-flight transition.
+  const transition = enabled !== undefined || existing?.enabled !== nextEnabled
+    ? await enqueueControl(db, row)
+    : await currentTransition(db, agencyId, {scopeKey});
   return {
     ok: true,
     control: row,
-    changedDeliveries,
-    changedJobs,
+    transition,
+    changedDeliveries: 0,
+    changedJobs: 0,
     snapshot: creatorId ? await getAutomationControlSnapshot({ agencyId, creatorId, db }) : null,
   };
 }
@@ -627,6 +497,8 @@ async function assertAutomationEnabled({ agencyId, creatorId, moduleKey, db = pr
 }
 
 module.exports = {
+  projectControlDeliveryState,
+  projectControlDeliveryBatch,
   RESUME_ELIGIBLE_DELIVERIES_SQL,
   FOLLOW_BACK_MODULE_KEY,
   BUMPS_MODULE_KEY,

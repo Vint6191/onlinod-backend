@@ -539,9 +539,37 @@ function loadLikesForFence(db) {
 test("Closure2 Likes ignore vs prepareWrite has one fence winner", async () => {
   for (const winner of ["control", "prepare"]) {
     const { db, delivery, token } = commitRaceDb({ moduleKey: "likes", targetId: "post-1", actionType: "LIKE_POST" });
-    const candidate = { id: `lc-${winner}`, agencyId: "agency-1", creatorId: "creator-1", contentId: "post-1", isFavorite: false };
-    db.automationContentCandidate.findFirst = async () => candidate;
-    db.automationContentCandidate.update = async ({ data }) => Object.assign(candidate, data);
+    const candidate = {
+      id: `lc-${winner}`, agencyId: "agency-1", creatorId: "creator-1", contentType: "post", contentId: "post-1", isFavorite: false,
+      generation: delivery.generation, state: "RUNNING", latestStatus: "RUNNING", latestDeliveryId: delivery.id,
+      decisionRevision: 4, manualDecision: null,
+    };
+    delivery.failureCategory = null;
+    let creatorLocks = 0;
+    const execute = db.$executeRawUnsafe;
+    db.$executeRawUnsafe = async (sql, value) => {
+      if (sql !== "SELECT pg_advisory_xact_lock(hashtext($1))") return execute(sql, value);
+      assert.equal(value, "p12:likes:agency-1:creator-1");
+      creatorLocks++;
+      return 1;
+    };
+    const retired = [];
+    db.fanObservationReadLease = { deleteMany: async ({ where }) => { retired.push(where); return { count: 1 }; } };
+    db.automationDelivery.findMany = async ({ where }) => rowMatches(delivery, where) ? [{ ...delivery }] : [];
+    db.automationContentCandidate.findFirst = async ({ where }) => rowMatches(candidate, where) ? { ...candidate } : null;
+    db.automationContentCandidate.updateMany = async ({ where, data }) => {
+      if (!data.manualDecision) return { count: 0 };
+      assert.equal(where.decisionRevision, candidate.decisionRevision);
+      assert.equal(where.generation, candidate.generation);
+      assert.equal(where.latestDeliveryId, delivery.id);
+      if (!rowMatches(candidate, where)) return { count: 0 };
+      applyData(candidate, data);
+      return { count: 1 };
+    };
+    db.automationContentCandidate.findUniqueOrThrow = async ({ where }) => {
+      assert.equal(where.id, candidate.id);
+      return { ...candidate };
+    };
     const action = loadActionService(db);
     const likes = loadLikesForFence(db);
     if (winner === "control") {
@@ -557,6 +585,10 @@ test("Closure2 Likes ignore vs prepareWrite has one fence winner", async () => {
       await likes.setLikeCandidateState({ db, agencyId: "agency-1", creatorId: "creator-1", candidateId: candidate.id, action: "ignore" });
       assert.equal(delivery.status, "COMMITTING");
     }
+    assert.equal(creatorLocks, 1);
+    assert.equal(candidate.manualDecision, "IGNORED");
+    assert.equal(candidate.decisionRevision, 5);
+    assert.deepEqual(retired, winner === "control" ? [{ deliveryId: delivery.id, leaseRevision: 2 }] : []);
   }
 });
 

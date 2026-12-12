@@ -1,4 +1,5 @@
 "use strict";
+const { safeRetryPage } = require("./automation-safe-retry");
 const { digest } = require("./team-command-contract");
 const { dbAuthorityNow } = require("./db-time-authority-service");
 const { canUsePermission } = require("./team-access-control");
@@ -22,7 +23,7 @@ async function candidate(db, agencyId, creatorId, p) {
     },
   });
 }
-async function snapshot(db, agencyId, creatorId, p) {
+async function observeOperation(db, agencyId, creatorId, p) {
   const state = await db.operationalControlState.findUnique({ where: { id: stateId(agencyId, creatorId, p.family) } });
   let native = null;
   if (p.family === "dialog_module") {
@@ -76,23 +77,28 @@ async function snapshot(db, agencyId, creatorId, p) {
       });
   } else if (p.family === "automation_candidate") {
     const row = await candidate(db, agencyId, creatorId, p);
-    native = row ? { id: row.id, updatedAt: row.updatedAt, latestDeliveryId: row.latestDeliveryId } : null;
+    native = row ? {
+      id: row.id, updatedAt: row.updatedAt?.toISOString(), latestDeliveryId: row.latestDeliveryId,
+      generation: row.generation,
+      ...(p.input.module === "likes"
+        ? { decisionRevision: row.decisionRevision ?? 0, manualDecision: row.manualDecision ?? null }
+        : {}),
+    } : null;
+  } else if (p.family === "automation_delivery" && p.operation === "retry_safe") {
+    native = await safeRetryPage(db, agencyId, creatorId, p.input);
   } else if (p.family === "automation_delivery") {
+    // All other delivery operations address exactly one id (validated in the contract).
     native = await db.automationDelivery.findMany({
-      where: {
-        agencyId,
-        creatorId,
-        originKind: "AUTOMATION",
-        ...(p.input.deliveryId
-          ? { id: p.input.deliveryId }
-          : { status: "FAILED", ...(p.input.moduleKey ? { moduleKey: p.input.moduleKey } : {}) }),
-      },
-      orderBy: [{ updatedAt: "asc" }, { id: "asc" }],
-      take: p.input.limit || 100,
+      where: { agencyId, creatorId, originKind: "AUTOMATION", id: p.input.deliveryId },
+      take: 1,
       select: { id: true, status: true, leaseRevision: true },
     });
   }
-  return digest([p.family, creatorId, state?.revision || 0, native]);
+  return { revision: digest([p.family, creatorId, state?.revision || 0, native]), native };
+}
+
+async function snapshot(db, agencyId, creatorId, p) {
+  return (await observeOperation(db, agencyId, creatorId, p)).revision;
 }
 async function authorizeExtra(db, member, p) {
   for (const key of permissions(p))
@@ -164,7 +170,8 @@ function compact(value, depth = 0) {
 }
 async function apply(db, agencyId, creatorId, userId, member, p) {
   await authorizeExtra(db, member, p);
-  if ((await snapshot(db, agencyId, creatorId, p)) !== p.expectedRevision)
+  const observed = await observeOperation(db, agencyId, creatorId, p);
+  if (observed.revision !== p.expectedRevision)
     throw fail("OPERATION_VERSION_CONFLICT", "Operation changed; refresh before starting another action");
   const now = await dbAuthorityNow({ db }),
     common = { db, agencyId, creatorId, userId },
@@ -283,20 +290,14 @@ async function apply(db, agencyId, creatorId, userId, member, p) {
   } else if (p.family === "automation_delivery") {
     const owner = require("./automation-action-delivery-service");
     if (p.operation === "retry_safe") {
-      const rows = await db.automationDelivery.findMany({
-        where: {
-          agencyId,
-          creatorId,
-          originKind: "AUTOMATION",
-          status: "FAILED",
-          failureCategory: { in: require("./automation-failure-taxonomy").SAFE_RETRY_CATEGORIES },
-          ...(input.moduleKey ? { moduleKey: input.moduleKey } : {}),
-        },
-        orderBy: [{ updatedAt: "asc" }, { id: "asc" }],
-        take: input.limit || 100,
-        select: { id: true },
-      });
-      for (const row of rows) await owner.retryActionDelivery({ ...common, actorUserId: userId, deliveryId: row.id });
+      // Apply the exact page covered by the version above. Never fill a hole
+      // with a different delivery, even when both have a retryable failure.
+      const rows = observed.native;
+      for (const row of rows) {
+        await owner.retryActionDelivery({
+          ...common, actorUserId: userId, deliveryId: row.id, expectedRetry: row,
+        });
+      }
       value = { requested: rows.length, retried: rows.length };
     } else {
       const row = await db.automationDelivery.findFirst({

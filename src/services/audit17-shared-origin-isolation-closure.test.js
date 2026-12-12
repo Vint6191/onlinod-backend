@@ -7,7 +7,7 @@ const read = (name) => fs.readFileSync(path.join(__dirname, name), "utf8");
 
 test("Audit17 automation product control is origin-isolated while shared write lane remains global", () => {
   const action = read("automation-action-delivery-service.js");
-  const control = read("automation-control-service.js");
+  const control = read("automation-control-transition-service.js");
   const history = read("automation-history-service.js");
   const pacing = read("automation-pacing-service.js");
   const server = read("automation-server-service.js");
@@ -15,9 +15,13 @@ test("Audit17 automation product control is origin-isolated while shared write l
   assert.match(action, /retryActionDelivery[\s\S]*id:\s*deliveryId, agencyId, originKind:\s*"AUTOMATION"/);
   assert.match(action, /retrySafeFailures[\s\S]*originKind:\s*"AUTOMATION"/);
   assert.match(action, /requireLease[\s\S]*originKind !== "AUTOMATION"[\s\S]*DELIVERY_WRONG_AUTHORITY/);
-  assert.match(control, /pauseDeliveriesForControl[\s\S]*originKind:\s*"AUTOMATION"/);
-  assert.match(control, /RESUME_ELIGIBLE_DELIVERIES_SQL[\s\S]*d\."originKind"='AUTOMATION'/);
-  assert.match(control, /resumeDeliveriesForControl[\s\S]*UPDATE "AutomationDelivery"[\s\S]*d\."originKind"='AUTOMATION'/);
+  assert.match(control, /const scopeSQL = [^\n]*d\."originKind"='AUTOMATION'/);
+  assert.match(control, /const PAUSE_ELIGIBLE = [^;]*WHERE \$\{scopeSQL\}/);
+  assert.match(control, /const RESUME_ELIGIBLE_DELIVERIES_SQL = [^;]*WHERE \$\{scopeSQL\}/);
+  for (const fn of ["pauseDeliveriesForControl", "resumeDeliveriesForControl"]) {
+    const body = control.split("async function " + fn + "(")[1].split("\n}")[0];
+    assert.match(body, /UPDATE "AutomationDelivery"[\s\S]*d\."originKind"='AUTOMATION'/);
+  }
   assert.match(history, /compactAutomationDeliveries[\s\S]*originKind:\s*"AUTOMATION"/);
   assert.match(history, /getAutomationMetrics[\s\S]*originKind:\s*"AUTOMATION"/);
   assert.match(pacing, /latestWriteState[\s\S]*originKind:\s*"AUTOMATION"/);

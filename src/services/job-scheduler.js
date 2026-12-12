@@ -2472,6 +2472,7 @@ function scheduleInitialTick(tick, delay) {
  * Start the recurring scheduler. Call once at server startup.
  * Returns a stop function for graceful shutdown.
  */
+let stopAutomationControlWorker = null;
 function startRecurringScheduler({ intervalMs = RECURRING_INTERVAL_MS, runImmediately = true } = {}) {
   if (recurringTimer) {
     console.warn("[scheduler] already running, ignoring start");
@@ -2480,6 +2481,9 @@ function startRecurringScheduler({ intervalMs = RECURRING_INTERVAL_MS, runImmedi
 
   if (schedulerStopPromise) throw new Error("SCHEDULER_STOPPING");
   require("./maintenance-lane-registry").resolveMaintenanceLanes({ db: prisma });
+  stopAutomationControlWorker = require("./automation-control-transition-service").startAutomationControlWorker({
+    db: prisma, onError: error => console.error("[scheduler] Automation control batch failed", error.code || error.name),
+  });
   const epoch = ++schedulerEpoch;
   const tick = () => {
     if (epoch !== schedulerEpoch) return;
@@ -2555,13 +2559,15 @@ function stopRecurringScheduler() {
     clearInterval(phase2MaintenanceTimer);
     phase2MaintenanceTimer = null;
   }
+  const controlStopped = stopAutomationControlWorker?.();
+  stopAutomationControlWorker = null;
   let analyticsHotStopped;
   try { analyticsHotStopped = analyticsHotExecutor?.stop(); }
   catch (error) { analyticsHotStopped = Promise.reject(error); }
   let campaignStopped;
   try { campaignStopped = campaignProjectionExecutor?.stop(); }
   catch (error) { campaignStopped = Promise.reject(error); }
-  schedulerStopPromise = Promise.allSettled([recurringSweepPromise, phase2MaintenancePromise, analyticsDemandPromise, campaignStopped, analyticsHotStopped])
+  schedulerStopPromise = Promise.allSettled([recurringSweepPromise, phase2MaintenancePromise, analyticsDemandPromise, campaignStopped, analyticsHotStopped, controlStopped])
     .then(results => {
       const failures = results.filter(result => result.status === "rejected");
       if (failures.length) throw new AggregateError(failures.map(result => result.reason), "Scheduler drain failed");

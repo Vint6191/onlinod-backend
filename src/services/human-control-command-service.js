@@ -345,6 +345,7 @@ async function current(tx, agencyId, member, c, ref) {
           ok: true,
           control,
           ...ref.humanReference,
+          transition: await require("./automation-control-transition-service").currentTransition(tx, agencyId, {scopeKey:controlKey(c)}),
           snapshot: c.targetId ? await getAutomationControlSnapshot({ agencyId, creatorId: c.targetId, db: tx }) : null,
         }
       : null;
