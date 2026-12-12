@@ -1,6 +1,7 @@
 "use strict";
 const { safeRetryGuard, retryConflict } = require("./automation-safe-retry");
-const { likeProjectionWhere } = require("./like-decision");
+const { likeProjectionWhere, likeSnapshotWhere } = require("./like-decision");
+const { observeCandidateClaim, lockPreviousOwner, claimIdentityWhere, CandidateClaimConflict } = require("./automation-candidate-claim");
 const { followCandidateOwnerWhere } = require("./follow-automation-ownership");
 const { preserveBumpPotentialEffect, ensureBumpPotentialEffect, resolveBumpPotentialEffect, projectBumpPotentialEffects, cleanupBumpPotentialEffects } = require("./bump-potential-effect-service");
 const { lockSfsDeliveryMutation, lockSfsScope } = require("./sfs-mutation-authority-service");
@@ -498,28 +499,35 @@ async function fairCandidates({ agencyId, creatorIds, actionTypes, now, billingW
   return prisma.$queryRawUnsafe(ACTION_FAIR_CANDIDATES_SQL, agencyId, creatorIds, actionTypes, now, paidIds);
 }
 
-async function updateCandidateProgress(delivery, status, failureCode = null, db = prisma) {
+async function updateCandidateProgress(delivery, status, failureCode = null, db = prisma, claim = null) {
   if (!delivery || delivery.moduleKey !== "follow_back" || !(delivery.targetId || delivery.fanId)) return;
-  await db.followBackCandidate.updateMany({
+  const changed = await db.followBackCandidate.updateMany({
     where: {
       agencyId: delivery.agencyId, creatorId: delivery.creatorId, fanId: delivery.targetId || delivery.fanId,
-      generation: delivery.generation, OR: [{ latestDeliveryId: null }, { latestDeliveryId: delivery.id }],
+      generation: delivery.generation,
+      ...(claim ? { id: claim.candidate.id, latestDeliveryId: claim.candidate.latestDeliveryId, blocked: false, ignored: false }
+        : { OR: [{ latestDeliveryId: null }, { latestDeliveryId: delivery.id }] }),
     },
     data: { state: status, latestDeliveryId: delivery.id, latestActionType: delivery.actionType, latestStatus: status, latestError: failureCode },
   });
+  if (claim && changed.count !== 1) throw new CandidateClaimConflict();
 }
 
-async function updateLikeCandidateProgress(delivery, status, failureCode = null, db = prisma) {
+async function updateLikeCandidateProgress(delivery, status, failureCode = null, db = prisma, claim = null) {
   if (!delivery || delivery.moduleKey !== "likes") return;
   const contentId = delivery.targetId || clean(object(delivery.payload).postId, 160);
   if (!contentId) return;
-  await db.automationContentCandidate.updateMany({
-    where: likeProjectionWhere(delivery),
+  const changed = await db.automationContentCandidate.updateMany({
+    where: claim ? { AND: [
+      likeProjectionWhere(delivery, { claimOwnerId: claim.candidate.latestDeliveryId }),
+      likeSnapshotWhere(claim.candidate),
+    ] } : likeProjectionWhere(delivery),
     data: { state: status, latestDeliveryId: delivery.id, latestActionType: delivery.actionType, latestStatus: status, latestError: failureCode },
   });
+  if (claim && changed.count !== 1) throw new CandidateClaimConflict();
 }
 
-async function updateFollowAutomationCandidateProgress(delivery, status, failureCode = null, db = prisma, claimOwnership = false) {
+async function updateFollowAutomationCandidateProgress(delivery, status, failureCode = null, db = prisma) {
   if (!delivery || delivery.moduleKey !== FOLLOW_AUTOMATION_MODULE_KEY) return;
   const fanId = delivery.targetId || delivery.fanId;
   if (!fanId) return;
@@ -533,7 +541,7 @@ async function updateFollowAutomationCandidateProgress(delivery, status, failure
   });
 }
 
-async function updateSfsCandidateProgress(delivery, status, failureCode = null, db = prisma, claimOwnership = false) {
+async function updateSfsCandidateProgress(delivery, status, failureCode = null, db = prisma) {
   if (!delivery || delivery.moduleKey !== SFS_MODULE_KEY) return;
   const candidateId = clean(object(delivery.payload).candidateId, 160);
   if (!candidateId) return;
@@ -552,11 +560,11 @@ async function updateSfsCandidateProgress(delivery, status, failureCode = null, 
   });
 }
 
-async function updateModuleCandidateProgress(delivery, status, failureCode = null, db = prisma, claimOwnership = false) {
-  await updateCandidateProgress(delivery, status, failureCode, db);
-  await updateLikeCandidateProgress(delivery, status, failureCode, db);
-  await updateFollowAutomationCandidateProgress(delivery, status, failureCode, db, claimOwnership);
-  await updateSfsCandidateProgress(delivery, status, failureCode, db, claimOwnership);
+async function updateModuleCandidateProgress(delivery, status, failureCode = null, db = prisma, claim = null) {
+  await updateCandidateProgress(delivery, status, failureCode, db, claim);
+  await updateLikeCandidateProgress(delivery, status, failureCode, db, claim);
+  await updateFollowAutomationCandidateProgress(delivery, status, failureCode, db);
+  await updateSfsCandidateProgress(delivery, status, failureCode, db);
 }
 
 const directoryClaimFields = { id: true, status: true, currentRunId: true, publishedGeneration: true };
@@ -570,7 +578,7 @@ async function observeFollowBackClaim(delivery) {
   const candidate = await prisma.followBackCandidate.findFirst({
     where: { ...where, fanId: delivery.targetId || delivery.fanId },
   });
-  return { directory, candidate };
+  return { directory, ...await observeCandidateClaim(prisma, delivery, candidate) };
 }
 
 function sameClaimFields(before, current, fields) {
@@ -587,11 +595,36 @@ async function lockFollowBackObservation(tx, delivery, observed) {
     agencyId, creatorId,
   );
   if (!sameClaimFields(observed.directory, directory, directoryClaimFields)) return false;
+  if (!await lockPreviousOwner(tx, delivery, observed)) return false;
   const [candidate] = await tx.$queryRawUnsafe(
     'SELECT "id","generation","snapshotRunId","latestDeliveryId","state","blocked","ignored" FROM "FollowBackCandidate" WHERE "agencyId"=$1 AND "creatorId"=$2 AND "fanId"=$3 FOR UPDATE',
     agencyId, creatorId, delivery.targetId || delivery.fanId,
   );
   return sameClaimFields(observed.candidate, candidate, followBackClaimFields);
+}
+
+async function lockLikeObservation(tx, delivery, observed) {
+  const { agencyId, creatorId } = delivery;
+  if (observed.snapshotRunId !== undefined) {
+    const [directory] = await tx.$queryRawUnsafe(
+      'SELECT "status","currentRunId" FROM "SubscriberDirectoryState" WHERE "agencyId"=$1 AND "creatorId"=$2 FOR SHARE',
+      agencyId, creatorId,
+    );
+    const currentRunId = directory?.status === "READY" ? directory.currentRunId : null;
+    if (currentRunId !== observed.snapshotRunId) return false;
+  }
+  if (!await lockPreviousOwner(tx, delivery, observed)) return false;
+  const [current] = await tx.$queryRawUnsafe(
+    `SELECT "id","generation","snapshotRunId","latestDeliveryId","state","latestStatus","ownerFanId","decisionRevision",
+            "manualDecision","latestError","skipReason","isFavorite","canToggleFavorite","canViewMedia","cooldownUntil"
+       FROM "AutomationContentCandidate"
+      WHERE "agencyId"=$1 AND "creatorId"=$2 AND "contentType"='post' AND "contentId"=$3 FOR UPDATE`,
+    agencyId, creatorId, delivery.targetId || clean(object(delivery.payload).postId, 160),
+  );
+  const before = observed.candidate;
+  if (!current || !before) return !current && !before;
+  return Object.keys(current).every(key => key === "cooldownUntil"
+    ? current[key]?.getTime() === before[key]?.getTime() : current[key] === before[key]);
 }
 
 async function followBackCompletedToday(db, delivery, now) {
@@ -605,8 +638,7 @@ async function followBackCompletedToday(db, delivery, now) {
 
 async function deferOrSkipFollowBackClaim(delivery, control, now, observed) {
   const { directory, candidate } = observed;
-  const owner = candidate && candidate.generation === delivery.generation
-    && (candidate.latestDeliveryId == null || candidate.latestDeliveryId === delivery.id);
+  const owner = observed.permitted;
   let code = null;
   let status = "SKIPPED";
   if (!candidate) code = "invalid_target";
@@ -633,10 +665,9 @@ async function deferOrSkipFollowBackClaim(delivery, control, now, observed) {
 
     const changed = await tx.automationDelivery.updateMany({
       where: {
-        id: delivery.id, agencyId, creatorId, originKind: "AUTOMATION", moduleKey: "follow_back", actionType: "FOLLOW_BACK",
+        id: delivery.id, ...claimIdentityWhere(delivery),
         status: delivery.status, generation: delivery.generation, leaseRevision: delivery.leaseRevision,
         writeCommitRevision: delivery.writeCommitRevision, claimUntil: null, notBefore: delivery.notBefore,
-        ...deliveryOutcomeSnapshotWhere(delivery),
       },
       data: {
         status, failureCode: code, leaseRevision: { increment: 1 },
@@ -697,8 +728,12 @@ async function applyLikeValidationTransition(delivery, validation, now = new Dat
   const status = terminal ? (validation.status || "SKIPPED") : "RETRY_SCHEDULED";
   return runDbTransaction(prisma, async (tx) => {
     if (executionAccess?.userId) await lockDeliveryExecutionAccess({ db: tx, delivery, userId: executionAccess.userId });
+    const observed = validation.claimObservation;
+    if (observed && !await lockLikeObservation(tx, delivery, observed)) return false;
     const changed = await tx.automationDelivery.updateMany({
-      where: { id: delivery.id, status: { in: PRECOMMIT_EXECUTABLE_STATUSES }, leaseRevision: delivery.leaseRevision },
+      where: { id: delivery.id, status: { in: PRECOMMIT_EXECUTABLE_STATUSES }, leaseRevision: delivery.leaseRevision,
+        ...(observed ? { ...claimIdentityWhere(delivery), generation: delivery.generation,
+          writeCommitRevision: delivery.writeCommitRevision, status: delivery.status } : {}) },
       data: {
         status,
         failureCode: validation.code || "like_validation_failed",
@@ -715,6 +750,7 @@ async function applyLikeValidationTransition(delivery, validation, now = new Dat
       },
     });
     if (!changed.count) return false;
+    if (observed && !observed.permitted) return true;
     const latest = await tx.automationDelivery.findUnique({ where: { id: delivery.id } });
     if (terminal) await finalizeLikeTerminal({ delivery: latest, status, failureCode: validation.code || "like_validation_failed", result: latest?.result || {}, db: tx });
     else await tx.automationContentCandidate.updateMany({
@@ -827,6 +863,7 @@ async function claimActionDelivery({ userId, deviceId, leaseMs, actionTypes = ["
     const reconciliationClaim = deliveryRequiresReconciliation(candidate);
     let control = null;
     let followBackObservation = null;
+    let likeObservation = null;
     if (!reconciliationClaim) {
       try {
         control = await assertDeliveryControl(candidate);
@@ -864,7 +901,8 @@ async function claimActionDelivery({ userId, deviceId, leaseMs, actionTypes = ["
         }
       }
       if (candidate.moduleKey === "likes") {
-        const validation = await validateLikeDelivery({ delivery: candidate, control, now });
+        const validation = await validateLikeDelivery({ delivery: candidate, control, now, forClaim: true });
+        likeObservation = validation.claimObservation;
         if (validation.ok === false) {
           if (validation.refreshRequired === true) await scheduleValidationFanRefresh(candidate, validation, "claim");
           await applyLikeValidationTransition(candidate, validation, now);
@@ -908,7 +946,11 @@ async function claimActionDelivery({ userId, deviceId, leaseMs, actionTypes = ["
             if (liveValidation.ok === false) return null;
           }
         }
+        // Reconciliation reads an existing effect. It may never adopt a different owner.
+        const observation = followBackObservation || likeObservation;
+        if (!reconciliationClaim && ["follow_back", "likes"].includes(candidate.moduleKey) && !observation?.permitted) return null;
         if (followBackObservation && !await lockFollowBackObservation(tx, candidate, followBackObservation)) return null;
+        if (likeObservation && !await lockLikeObservation(tx, candidate, likeObservation)) return null;
         await assertExecutionAccessFence({ db: tx, userId, agencyId: candidate.agencyId, memberId: member.id, accessEpoch: Number(member.accessEpoch || 1), creatorId: candidate.creatorId, lock: true });
         if (!reconciliationClaim) await assertBillingWriteAdmission({ db: tx, agencyId: candidate.agencyId, creatorId: candidate.creatorId });
         // Legacy Audit13 rows may still be RETRY_SCHEDULED while carrying the
@@ -930,6 +972,7 @@ async function claimActionDelivery({ userId, deviceId, leaseMs, actionTypes = ["
         const updated = await tx.automationDelivery.updateMany({
           where: {
             id: candidate.id, status: candidate.status, notBefore: { lte: now }, claimUntil: null,
+            ...(observation ? claimIdentityWhere(candidate) : {}),
             leaseRevision: candidate.leaseRevision, generation: candidate.generation,
             writeCommitRevision: candidate.writeCommitRevision,
           },
@@ -943,7 +986,8 @@ async function claimActionDelivery({ userId, deviceId, leaseMs, actionTypes = ["
         });
         if (!updated.count) return null;
         const current = await tx.automationDelivery.findUnique({ where: { id: candidate.id } });
-        if (current) await updateModuleCandidateProgress(current, reconciliationClaim ? "RECONCILE_REQUIRED" : "CLAIMED", null, tx, true);
+        if (!current) throw new CandidateClaimConflict();
+        await updateModuleCandidateProgress(current, reconciliationClaim ? "RECONCILE_REQUIRED" : "CLAIMED", null, tx, observation);
         return current;
       }, { timeout: 30_000 });
       if (!claimed) continue;
@@ -962,7 +1006,8 @@ async function claimActionDelivery({ userId, deviceId, leaseMs, actionTypes = ["
         },
       };
     } catch (error) {
-      if (isBillingAdmissionError(error)) continue;
+      // A zero-row projection must roll back both the lease and its attempt.
+      if (error instanceof CandidateClaimConflict || isBillingAdmissionError(error)) continue;
       if (error?.code === "P2002" || String(error?.message || "").includes("creator_write_lease_unique")) continue;
       throw error;
     }

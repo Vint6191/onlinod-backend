@@ -603,13 +603,21 @@ async function ensureAutomaticLikes({ agencyId, creatorId, source = "automatic",
   return resolveAutomaticLikesResult({ discovery, planning });
 }
 
-async function validateLikeDelivery({ delivery, control, now = new Date(), db = prisma }) {
+async function validateLikeDelivery({ delivery, control, now = new Date(), db = prisma, forClaim = false }) {
   if (!delivery || delivery.moduleKey !== LIKES_MODULE_KEY || delivery.actionType !== LIKE_POST_ACTION_TYPE) return { ok: true };
   const candidate = await db.automationContentCandidate.findFirst({
     where: { agencyId: delivery.agencyId, creatorId: delivery.creatorId, contentType: "post", contentId: delivery.targetId || clean(object(delivery.payload).postId, 160) },
   });
+  const observation = forClaim
+    ? await require("./automation-candidate-claim").observeCandidateClaim(db, delivery, candidate)
+    : null;
+  const result = await validateLikeCandidate({ delivery, candidate, observation, control, now, db });
+  return observation ? { ...result, claimObservation: observation } : result;
+}
+
+async function validateLikeCandidate({ delivery, candidate, observation, control, now, db }) {
   if (!candidate) return { ok: false, terminal: true, status: "SKIPPED", code: "invalid_target" };
-  if ((candidate.latestDeliveryId && candidate.latestDeliveryId !== delivery.id) ||
+  if ((observation ? !observation.permitted : candidate.latestDeliveryId && candidate.latestDeliveryId !== delivery.id) ||
     (delivery.payload?.candidateId && delivery.payload.candidateId !== candidate.id) ||
     (candidate.generation ?? 1) !== (delivery.generation ?? 1)) {
     return { ok: false, terminal: true, status: "SKIPPED", code: "stale_candidate" };
@@ -619,6 +627,7 @@ async function validateLikeDelivery({ delivery, control, now = new Date(), db = 
     return { ok: false, terminal: true, status: "CANCELED", code: decision.toLowerCase() };
   }
   const snapshot = await currentSnapshot({ agencyId: delivery.agencyId, creatorId: delivery.creatorId, db });
+  if (observation) observation.snapshotRunId = snapshot?.currentRunId ?? null;
   if (!snapshot?.currentRunId || candidate.snapshotRunId !== snapshot.currentRunId || candidate.state === "STALE") return { ok: false, terminal: true, status: "SKIPPED", code: "stale_candidate" };
   if (candidate.isFavorite === true || ["LIKED", "ALREADY_LIKED"].includes(candidate.state)) return { ok: false, terminal: true, status: "COMPLETED", code: "already_liked" };
   if (candidate.canToggleFavorite === false) return { ok: false, terminal: true, status: "SKIPPED", code: "cannot_like" };

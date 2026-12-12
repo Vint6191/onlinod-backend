@@ -32,7 +32,7 @@ function likeSnapshotWhere(row) {
 
 // Only an explicit retry may resume a manually canceled delivery. A manual
 // block or ignore requires restore even if a retry came from queue history.
-function likeProjectionWhere(delivery, { manualRetry = false } = {}) {
+function likeProjectionWhere(delivery, { manualRetry = false, claimOwnerId } = {}) {
   const candidateId = delivery.payload?.candidateId;
   return {
     agencyId: delivery.agencyId, creatorId: delivery.creatorId,
@@ -40,7 +40,9 @@ function likeProjectionWhere(delivery, { manualRetry = false } = {}) {
     ...(candidateId ? { id: String(candidateId) } : {}),
     generation: delivery.generation ?? 1,
     AND: [
-      { OR: [{ latestDeliveryId: null }, { latestDeliveryId: delivery.id }] },
+      claimOwnerId === undefined
+        ? { OR: [{ latestDeliveryId: null }, { latestDeliveryId: delivery.id }] }
+        : { latestDeliveryId: claimOwnerId },
       manualRetry ? { OR: [{ manualDecision: null }, { manualDecision: "CANCELED" }] } : { manualDecision: null },
       { state: { notIn: manualRetry ? ["BLOCKED", "IGNORED"] : ["BLOCKED", "IGNORED", "CANCELED"] } },
       { OR: [
