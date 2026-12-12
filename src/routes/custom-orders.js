@@ -590,6 +590,7 @@ router.post("/telegram-inbound/:eventId/resolve", async (req, res) => {
       agencyId: req.auth.agencyId,
       member: req.auth.membership || req.member,
       eventId: req.params.eventId,
+      expectedDecisionRevision: req.body?.expectedDecisionRevision,
       resolution: req.body?.resolution,
       reason: req.body?.reason,
       customOrderId: req.body?.customOrderId,

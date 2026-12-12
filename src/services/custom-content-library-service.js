@@ -188,7 +188,23 @@ function assertCustomSubmissionOwnership(rows, submissionId) {
   }
 }
 
-async function syncRows(db, { agencyId, creatorId, submissionId, mediaIds, folderId, order, allowCreate, now, mediaHints = new Map() }) {
+async function syncRows(db, input) {
+  // A slow finalizer may have observed an old price before the newer source
+  // revision was published *and consumed*. Hold the price row while projecting.
+  // Asset CAS alone would otherwise re-read the asset and write the old price.
+  if (!input.order || typeof db.$queryRawUnsafe !== "function") return writeRows(db, input);
+  return require("./db-transaction-service").runDbTransaction(db, async tx => {
+    const [order] = await tx.$queryRawUnsafe(
+      'SELECT "priceCents" FROM "CustomOrder" WHERE "agencyId"=$1 AND "creatorId"=$2 AND "id"=$3 FOR SHARE',
+      input.agencyId, input.creatorId, input.order.id);
+    if (!order || order.priceCents !== input.order.priceCents) {
+      throw fail("CUSTOM_CONTENT_LIBRARY_PROJECTION_RACE", "Order price changed during Customs projection", 409);
+    }
+    return writeRows(tx, input);
+  }, { timeout: 35000 });
+}
+
+async function writeRows(db, { agencyId, creatorId, submissionId, mediaIds, folderId, order, allowCreate, now, mediaHints = new Map() }) {
   let rows = await db.creatorMediaAsset.findMany({
     where: { agencyId, creatorId, mediaId: { in: mediaIds } },
     take: mediaIds.length,

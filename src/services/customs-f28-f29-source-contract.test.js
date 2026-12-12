@@ -43,7 +43,26 @@ test("F29 review-required lifecycle is routed through explicit queue and managem
   assert.match(inbound,/targetAllowedByThreadContext/);
   assert.match(inbound,/proofState:\s*context\.type/, "F29 operational proof must expose the current typed thread resolution, not resurrect generic creator PROVEN state");
   assert.match(inbound,/take:\s*20/,"candidate lookup must be bounded per creator rather than globally starving scoped creators");
-  assert.match(inbound,/PROJECTION_RETRYABLE_STATES\s*=\s*\["PENDING",\s*"FAILED_RETRYABLE"\]/);
+  const { automaticProjectionAllowed, decisionGuard } = require("./telegram-inbound-decision");
+  const policy=read("services/telegram-inbound-decision.js");
+  assert.match(policy,/\["PENDING",\s*"FAILED_RETRYABLE"\]\.includes\(row\.projectionState/);
+  assert.match(inbound,/if \(!automaticProjectionAllowed\(row\)\) return superseded\(row\)/);
+  assert.match(inbound,/function projectionWhere\([^)]*\) \{[^}]*projectionState:\s*row\.projectionState[^}]*\.\.\.decisionGuard\(row\)/);
+  assert.match(inbound,/where:\s*projectionWhere\(row, submissionId\)/);
+  for (const projectionState of ["PENDING","FAILED_RETRYABLE"]) {
+    const row={projectionState, decisionRevision:7, manualDecision:null, submissionId:null};
+    assert.equal(automaticProjectionAllowed(row),true);
+    assert.equal(automaticProjectionAllowed({...row,manualDecision:"RETRY_AFTER_REPAIR"}),true);
+    assert.equal(automaticProjectionAllowed({...row,manualDecision:"SKIP"}),false);
+    assert.equal(automaticProjectionAllowed({...row,manualDecision:"ASSIGN_TO_CONTENT_ORDER"}),false);
+    assert.equal(automaticProjectionAllowed({...row,projectionReason:"MANUAL_SKIP:legacy"}),false);
+    assert.equal(automaticProjectionAllowed({...row,submissionId:"already-linked"}),false);
+    assert.deepEqual(decisionGuard(row),{decisionRevision:{equals:7},manualDecision:{equals:null}});
+  }
+  for (const projectionState of ["REVIEW_REQUIRED","SKIPPED","APPLIED","UNKNOWN"]) {
+    assert.equal(automaticProjectionAllowed({projectionState}),false);
+    assert.equal(automaticProjectionAllowed({projectionState,manualDecision:"RETRY_AFTER_REPAIR"}),false);
+  }
 });
 
 test("stale Audit16 reminder-lease source shape is retired in favor of current delivery authority",()=>{

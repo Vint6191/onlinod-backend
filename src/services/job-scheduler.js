@@ -1728,8 +1728,8 @@ async function runTelegramInboundProjectionSweep({ now = new Date(), db = prisma
   for (const item of claim?.items || []) {
     try {
       if (String(item.objectType) === "TelegramInboundEvent") {
-        const result = await projectTelegramInboundEvent({ eventId: String(item.objectId), now, db });
-        if (String(result?.state) === "FAILED_RETRYABLE") {
+        const result = await projectTelegramInboundEvent({ eventId: String(item.objectId), domainWorkClaim: item, now, db });
+        if (!result?.superseded && String(result?.state) === "FAILED_RETRYABLE") {
           const error = new Error(result?.reason || "TELEGRAM_INBOUND_PROJECTION_FAILED"); error.code = result?.reason || "TELEGRAM_INBOUND_PROJECTION_FAILED";
           const failed = await failDomainWorkClaim({ db, item, ownerToken: claim.ownerToken, error, fallbackNow: new Date() });
           if (failed?.lost) report.lostOwnership += 1; else report.failed += 1;

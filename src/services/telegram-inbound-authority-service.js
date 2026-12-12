@@ -3,6 +3,7 @@ const { classifyCommitConflict } = require("./db-commit-kernel");
 const { runDbTransaction } = require("./db-transaction-service");
 
 
+const { decisionRevision, decisionGuard, manualSkip, automaticProjectionAllowed, appliedAutomatically } = require("./telegram-inbound-decision");
 const { audit } = require("./audit-service");
 const { assertTelegramInboundRuntimeLease } = require("./telegram-execution-runtime");
 const { allowedCreatorScope, canAccessCreator, requireCreatorAccess } = require("../middleware/automation-permissions");
@@ -141,15 +142,14 @@ async function loadReviewCandidateOrders({ agencyId, creatorIds, db }) {
   return byCreator;
 }
 async function convergeLinkedSubmissionState({ row, now = new Date(), db }) {
-  if (!row?.submissionId || String(row.projectionState || "") === "APPLIED") return row;
+  if (!row?.submissionId || row.projectionState === "APPLIED" || !appliedAutomatically(row)) return row;
   await db.telegramInboundEvent.updateMany({
-    where: { id: row.id, agencyId: row.agencyId, submissionId: row.submissionId, projectionState: { not: "APPLIED" } },
+    where: { id: row.id, agencyId: row.agencyId, submissionId: row.submissionId, projectionState: row.projectionState, ...decisionGuard(row) },
     data: { projectionState: "APPLIED", projectionReason: "SUBMISSION_ALREADY_LINKED", projectedAt: now },
   });
   return db.telegramInboundEvent.findFirst({ where: { id: row.id, agencyId: row.agencyId } }) || row;
 }
 
-const PROJECTION_RETRYABLE_STATES = ["PENDING", "FAILED_RETRYABLE"];
 const PROJECTION_REVIEW_CODES = new Set([
   "CUSTOM_SUBMISSION_SOURCE_ACCOUNT_CONFLICT",
   "CUSTOM_SUBMISSION_SOURCE_USER_CONFLICT",
@@ -158,20 +158,8 @@ const PROJECTION_REVIEW_CODES = new Set([
   "CUSTOM_SUBMISSION_ORDER_NOT_FOUND",
   "CUSTOM_SUBMISSION_REVISION_DISPATCH_UNCONFIRMED",
   "CUSTOM_SUBMISSION_REVISION_CAUSALITY_UNPROVEN",
+  "CUSTOM_SUBMISSION_THREAD_NOT_ACTIVE",
 ]);
-
-async function setProjectionState({ row, state, reason = null, projectedAt = null, db }) {
-  if (!row?.id) return row;
-  const attempts = Math.max(0, Number(row.projectionAttempts || 0)) + 1;
-  // Projection results are monotonic. Multiple backend workers may race the same durable
-  // provider observation, but a late retry/transient result must never downgrade a terminal
-  // APPLIED/SKIPPED/REVIEW_REQUIRED decision back into PENDING/FAILED_RETRYABLE.
-  await db.telegramInboundEvent.updateMany({
-    where: { id: row.id, agencyId: row.agencyId, projectionState: { in: PROJECTION_RETRYABLE_STATES } },
-    data: { projectionState: state, projectionReason: clean(reason, 500) || null, projectionAttempts: attempts, projectedAt },
-  });
-  return db.telegramInboundEvent.findFirst({ where: { id: row.id, agencyId: row.agencyId } }) || row;
-}
 
 function durableProjectionResult(row, { state, submission = null, reason = null } = {}) {
   const durableState = clean(row?.projectionState, 40) || state || "PENDING";
@@ -180,145 +168,122 @@ function durableProjectionResult(row, { state, submission = null, reason = null 
   return {
     ok: true,
     state: durableState,
-    submission: durableSubmissionId ? { id: durableSubmissionId } : (durableState === "APPLIED" ? submission : null),
+    submission: durableState === "APPLIED" ? (durableSubmissionId ? { id: durableSubmissionId } : submission) : null,
     reason: durableState === "APPLIED" ? null : (durableReason || reason || null),
   };
 }
 
-async function projectTelegramInboundEvent({ eventId: inputEventId, actorUserId = null, now = new Date(), db = null } = {}) {
-  const client = db || require("../prisma");
-  let row = await client.telegramInboundEvent.findFirst({ where: { id: clean(inputEventId, 180) } });
-  if (!row) return { ok: false, state: "MISSING", submission: null, reason: "EVENT_NOT_FOUND" };
-  if (row.submissionId) {
-    row = await convergeLinkedSubmissionState({ row, now, db: client });
-    return durableProjectionResult(row, { state: "APPLIED", submission: { id: String(row.submissionId) } });
-  }
+function projectionWhere(row, submissionId = null) {
+  return { id: row.id, agencyId: row.agencyId, projectionState: row.projectionState, submissionId, ...decisionGuard(row) };
+}
 
+async function projectTelegramInboundEvent({ eventId: inputEventId, actorUserId = null, expectedDecisionRevision, domainWorkClaim = null, now = new Date(), db = null } = {}) {
+  const client = db || require("../prisma");
+  const row = await client.telegramInboundEvent.findFirst({ where: { id: clean(inputEventId, 180) } });
+  if (!row) return { ok: false, state: "MISSING", submission: null, reason: "EVENT_NOT_FOUND" };
+  const superseded = (current) => ({ ...durableProjectionResult(current), superseded: true, decisionRevision: decisionRevision(current) });
+  if (expectedDecisionRevision !== undefined && expectedDecisionRevision !== decisionRevision(row)) return superseded(row);
+  if (domainWorkClaim) {
+    // Read the decision first. RETRY publishes a newer DomainWorkItem revision in
+    // the same commit. A claim acquired before that commit cannot borrow the new
+    // decision even if its first event read is delayed until after RETRY.
+    const claim = await client.domainWorkItem.findFirst({
+      where: { id: domainWorkClaim.id, agencyId: row.agencyId, objectId: row.id, state: "CLAIMED",
+        ownerToken: domainWorkClaim.ownerToken, claimFence: domainWorkClaim.claimFence,
+        activeGeneration: domainWorkClaim.activeGeneration,
+        claimedRevision: domainWorkClaim.claimedRevision, requestedRevision: domainWorkClaim.claimedRevision },
+      select: { id: true },
+    });
+    if (!claim) return superseded(row);
+  }
+  if (row.submissionId) {
+    return durableProjectionResult(await convergeLinkedSubmissionState({ row, now, db: client }));
+  }
+  if (!automaticProjectionAllowed(row)) return superseded(row);
+
+  const attempts = Number(row.projectionAttempts || 0) + 1;
+  const fresh = async (db) => await db.telegramInboundEvent.findFirst({ where: { id: row.id, agencyId: row.agencyId } }) || row;
+  async function finish(state, reason, extra = {}, db = client, submissionId = null) {
+    const changed = await db.telegramInboundEvent.updateMany({
+      where: projectionWhere(row, submissionId),
+      data: { ...extra, projectionState: state, projectionReason: clean(reason, 500) || null,
+        projectionAttempts: attempts, projectedAt: ["PENDING","FAILED_RETRYABLE"].includes(state) ? null : now },
+    });
+    if (changed.count !== 1 && db !== client) {
+      throw fail("TELEGRAM_INBOUND_PROJECTION_RACE", "Inbound decision changed before commit", 409);
+    }
+    const current = await fresh(db);
+    return changed.count === 1 ? durableProjectionResult(current) : superseded(current);
+  }
 
   try {
     const context = await resolveThreadContext({
-      agencyId: row.agencyId,
-      accountId: row.accountId,
-      senderTelegramUserId: row.senderTelegramUserId,
-      replyToMessageId: row.replyToMessageId,
-      eventSentAt: row.sentAt,
-      db: client,
+      agencyId: row.agencyId, accountId: row.accountId, senderTelegramUserId: row.senderTelegramUserId,
+      replyToMessageId: row.replyToMessageId, eventSentAt: row.sentAt, db: client,
     });
     const resolved = threadResolutionProjection(context);
-    const reviewReasonByType = {
-      AMBIGUOUS_ACTIVE_THREADS: "ACTIVE_THREAD_AMBIGUOUS",
-      DIRECT_REPLY_CONFLICT: "DIRECT_REPLY_IDENTITY_CONFLICT",
-      DIRECT_REPLY_RECIPIENT_CONFLICT: "DIRECT_REPLY_RECIPIENT_CONFLICT",
-      DIRECT_REPLY_UNRESOLVED: "DIRECT_REPLY_UNRESOLVED",
-      NO_ACTIVE_THREAD: "NO_ACTIVE_THREAD",
-    };
-
     if (!resolved.creatorId || !resolved.customOrderId) {
-      // If this durable observation already carried historical business pointers but
-      // current thread resolution can no longer find them, distinguish a hard-delete
-      // orphan from an ordinary late/missing provider proof before clearing the pointers.
-      // Prospective hard deletes purge provider ledgers; this is compatibility defense
-      // for old/manual data and keeps the original evidence visible to manager review.
+      // Preserve legacy orphan pointers for review instead of dropping evidence.
       if (row.creatorId || row.customOrderId) {
         const [creatorExists, orderExists] = await Promise.all([
           row.creatorId && client.creatorAccount?.findFirst
             ? client.creatorAccount.findFirst({ where: { id: String(row.creatorId), agencyId: row.agencyId }, select: { id: true } })
-            : Promise.resolve(row.creatorId ? null : { id: null }),
+            : null,
           row.customOrderId && client.customOrder?.findFirst
             ? client.customOrder.findFirst({ where: { id: String(row.customOrderId), agencyId: row.agencyId }, select: { id: true } })
-            : Promise.resolve(row.customOrderId ? null : { id: null }),
+            : null,
         ]);
-        const orphanBusinessContext = (row.creatorId && !creatorExists) || (row.customOrderId && !orderExists);
-        if (orphanBusinessContext) {
-          row = await setProjectionState({ row, state: "REVIEW_REQUIRED", reason: "LEGACY_ORPHAN_BUSINESS_CONTEXT", projectedAt: now, db: client });
-          return durableProjectionResult(row, { state: "REVIEW_REQUIRED", reason: "LEGACY_ORPHAN_BUSINESS_CONTEXT" });
+        if ((row.creatorId && !creatorExists) || (row.customOrderId && !orderExists)) {
+          return await finish("REVIEW_REQUIRED", "LEGACY_ORPHAN_BUSINESS_CONTEXT");
         }
       }
-      await client.telegramInboundEvent.updateMany({
-        where: { id: row.id, agencyId: row.agencyId, submissionId: null },
-        data: {
-          creatorId: null,
-          customOrderId: null,
-          threadResolutionType: resolved.threadResolutionType,
-          threadAnchorIntentId: null,
-        },
-      });
-      row = await client.telegramInboundEvent.findFirst({ where: { id: row.id, agencyId: row.agencyId } }) || row;
-      if (row.hasMedia !== true) {
-        row = await setProjectionState({ row, state: "SKIPPED", reason: "NO_MEDIA", projectedAt: now, db: client });
-        return durableProjectionResult(row, { state: "SKIPPED", reason: "NO_MEDIA" });
+      const pointers = { creatorId: null, customOrderId: null, threadResolutionType: resolved.threadResolutionType, threadAnchorIntentId: null };
+      if (row.hasMedia !== true) return await finish("SKIPPED", "NO_MEDIA", pointers);
+      // Missing proof can still arrive later through the receipt workset.
+      if (["NO_ACTIVE_THREAD", "DIRECT_REPLY_UNRESOLVED"].includes(resolved.threadResolutionType)) {
+        return await finish("PENDING", "CREATOR_UNRESOLVED", pointers);
       }
-      const reason = reviewReasonByType[resolved.threadResolutionType] || "THREAD_UNRESOLVED";
-      const repairable = ["NO_ACTIVE_THREAD", "DIRECT_REPLY_UNRESOLVED"].includes(String(resolved.threadResolutionType || ""));
-      if (repairable) {
-        // Absence of a thread is not a human adjudication yet: a later provider-confirmed TASK
-        // or late direct-reply receipt can establish the missing proof. Keep it durable and
-        // event-driven (the normal retry sweep deliberately does not hot-loop reasoned PENDING).
-        row = await setProjectionState({ row, state: "PENDING", reason: "CREATOR_UNRESOLVED", projectedAt: null, db: client });
-        return durableProjectionResult(row, { state: "PENDING", reason: "CREATOR_UNRESOLVED" });
-      }
-      row = await setProjectionState({ row, state: "REVIEW_REQUIRED", reason, projectedAt: now, db: client });
-      return durableProjectionResult(row, { state: "REVIEW_REQUIRED", reason });
+      const reason = {
+        AMBIGUOUS_ACTIVE_THREADS: "ACTIVE_THREAD_AMBIGUOUS",
+        DIRECT_REPLY_CONFLICT: "DIRECT_REPLY_IDENTITY_CONFLICT",
+        DIRECT_REPLY_RECIPIENT_CONFLICT: "DIRECT_REPLY_RECIPIENT_CONFLICT",
+      }[resolved.threadResolutionType] || "THREAD_UNRESOLVED";
+      return await finish("REVIEW_REQUIRED", reason, pointers);
     }
 
-    if (!row.submissionId && (
-      String(row.creatorId || "") !== resolved.creatorId
-      || String(row.customOrderId || "") !== resolved.customOrderId
-      || String(row.threadResolutionType || "") !== resolved.threadResolutionType
-      || String(row.threadAnchorIntentId || "") !== String(resolved.threadAnchorIntentId || "")
-    )) {
-      await client.telegramInboundEvent.updateMany({
-        where: { id: row.id, agencyId: row.agencyId, submissionId: null },
+    // Lock in lifecycle order and take the event CAS before mutating the
+    // order or album. A failed attach rolls back the whole business operation.
+    return await runDbTransaction(client, async (tx) => {
+      if (row.hasMedia === true) {
+        await lockAgencyPipelineLifecycle({ db: tx, agencyId: row.agencyId });
+        await lockCreatorPipelineLifecycle({ db: tx, agencyId: row.agencyId, creatorId: resolved.creatorId });
+      }
+      const reserved = await tx.telegramInboundEvent.updateMany({
+        where: projectionWhere(row),
         data: {
-          creatorId: resolved.creatorId,
-          customOrderId: resolved.customOrderId,
-          threadResolutionType: resolved.threadResolutionType,
+          creatorId: resolved.creatorId, customOrderId: resolved.customOrderId, threadResolutionType: resolved.threadResolutionType,
           threadAnchorIntentId: resolved.threadAnchorIntentId || null,
           resolutionAuthority: resolved.threadResolutionType === "DIRECT_REPLY" ? "PROVIDER_DIRECT_REPLY" : "PROVIDER_ACTIVE_THREAD",
         },
       });
-      row = await client.telegramInboundEvent.findFirst({ where: { id: row.id, agencyId: row.agencyId } }) || row;
-    }
-
-    await updateFreshProjection({
-      agencyId: row.agencyId,
-      creatorId: resolved.creatorId,
-      orderId: resolved.customOrderId,
-      messageId: Number(row.messageId),
-      observedAt: new Date(row.sentAt),
-      db: client,
+      if (reserved.count !== 1) return superseded(await fresh(tx));
+      await updateFreshProjection({ agencyId: row.agencyId, creatorId: resolved.creatorId, orderId: resolved.customOrderId,
+        messageId: Number(row.messageId), observedAt: new Date(row.sentAt), db: tx });
+      if (row.hasMedia !== true) return finish("SKIPPED", "NO_MEDIA", {}, tx);
+      const projected = await createCustomContentSubmissionFromInboundEvent({
+        eventId: row.id, expectedDecisionRevision: decisionRevision(row), actorUserId, now, db: tx,
+      });
+      const submissionId = projected.submission?.id;
+      if (!submissionId) return finish("SKIPPED", projected.reason || "NO_SUBMISSION_REQUIRED", {}, tx);
+      return finish("APPLIED", null, {}, tx, submissionId);
     });
-    if (row.hasMedia !== true) {
-      row = await setProjectionState({ row, state: "SKIPPED", reason: "NO_MEDIA", projectedAt: now, db: client });
-      return durableProjectionResult(row, { state: "SKIPPED", reason: "NO_MEDIA" });
-    }
-
-    let projected;
-    try {
-      projected = await createCustomContentSubmissionFromInboundEvent({ eventId: row.id, actorUserId, now, db: client });
-    } catch (error) {
-      const code = clean(error?.code || error?.message, 180) || "SUBMISSION_PROJECTION_FAILED";
-      if (code === "CUSTOM_SUBMISSION_ORDER_TYPE_INVALID") {
-        row = await setProjectionState({ row, state: "SKIPPED", reason: "NON_CONTENT_ORDER", projectedAt: now, db: client });
-        return durableProjectionResult(row, { state: "SKIPPED", reason: "NON_CONTENT_ORDER" });
-      }
-      if (PROJECTION_REVIEW_CODES.has(code) || code === "CUSTOM_SUBMISSION_THREAD_NOT_ACTIVE") {
-        row = await setProjectionState({ row, state: "REVIEW_REQUIRED", reason: code, projectedAt: now, db: client });
-        return durableProjectionResult(row, { state: "REVIEW_REQUIRED", reason: code });
-      }
-      row = await setProjectionState({ row, state: "FAILED_RETRYABLE", reason: code, projectedAt: null, db: client });
-      return durableProjectionResult(row, { state: "FAILED_RETRYABLE", reason: code });
-    }
-
-    const submissionId = projected?.submission?.id || null;
-    const state = submissionId ? "APPLIED" : "SKIPPED";
-    const reason = submissionId ? null : (projected?.reason || "NO_SUBMISSION_REQUIRED");
-    row = await setProjectionState({ row, state, reason, projectedAt: now, db: client });
-    return durableProjectionResult(row, { state, submission: projected?.submission || null, reason });
   } catch (error) {
     const code = clean(error?.code || error?.message, 180) || "INBOUND_PROJECTION_FAILED";
-    const durable = await setProjectionState({ row, state: "FAILED_RETRYABLE", reason: code, projectedAt: null, db: client }).catch(() => null);
-    return durable ? durableProjectionResult(durable, { state: "FAILED_RETRYABLE", reason: code }) : { ok: true, state: "FAILED_RETRYABLE", submission: null, reason: code };
+    // Only after the failed transaction rolled back. Use the original CAS,
+    // including on errors from stale work.
+    if (code === "CUSTOM_SUBMISSION_ORDER_TYPE_INVALID") return finish("SKIPPED", "NON_CONTENT_ORDER");
+    if (PROJECTION_REVIEW_CODES.has(code)) return finish("REVIEW_REQUIRED", code);
+    return finish("FAILED_RETRYABLE", code);
   }
 }
 
@@ -395,6 +360,7 @@ async function listTelegramInboundReviewQueue({ agencyId, member, limit = 50, cu
     }
     const threadCreatorId = context.thread?.creatorId || (auth.creatorIds.length === 1 ? auth.creatorIds[0] : null);
     return {
+      decisionRevision: decisionRevision(row), manualDecision: row.manualDecision || null,
       eventId: String(row.id), accountId: String(row.accountId), senderTelegramUserId: String(row.senderTelegramUserId),
       messageId: String(row.messageId), replyToMessageId: row.replyToMessageId == null ? null : String(row.replyToMessageId), groupedId: row.groupedId || null,
       hasMedia: row.hasMedia === true, text: row.text || null, sentAt: new Date(row.sentAt).toISOString(), observedAt: new Date(row.observedAt).toISOString(),
@@ -427,6 +393,7 @@ async function searchTelegramInboundReviewCandidates({ agencyId, member, eventId
   if (!row) throw fail("TELEGRAM_INBOUND_REVIEW_NOT_FOUND", "Telegram inbound review event was not found", 404);
   if (row.submissionId) {
     const creatorId = await requireLinkedCreatorAccess({ agencyId, member, row, db: client });
+    if (manualSkip(row)) throw fail("TELEGRAM_INBOUND_REVIEW_LINK_CONFLICT", "Inbound decision conflicts with its historical link", 409);
     return { ok: true, eventId, creatorId, items: [], state: "APPLIED" };
   }
   if (String(row.projectionState) !== "REVIEW_REQUIRED") throw fail("TELEGRAM_INBOUND_REVIEW_STATE_CONFLICT", "Telegram inbound event is no longer awaiting management review", 409);
@@ -502,19 +469,46 @@ async function authorizedLinkedReview({ agencyId, currentMember, row, now, db })
   await requireInboundReviewWrite({ agencyId, member: currentMember, db });
   await requireLinkedCreatorAccess({ agencyId, member: currentMember, row, db });
   const linked = await convergeLinkedSubmissionState({ row, now, db });
-  if (linked?.submissionId !== row.submissionId) {
+  if (manualSkip(linked) || linked?.submissionId !== row.submissionId || linked.projectionState !== "APPLIED") {
     throw fail("TELEGRAM_INBOUND_REVIEW_RACE", "Telegram inbound review changed concurrently; refresh the queue", 409);
   }
   return linked;
 }
 
-async function resolveTelegramInboundReview({ agencyId, member, eventId: inputEventId, resolution, reason, customOrderId = null, now = new Date(), db = null } = {}) {
+async function resolveTelegramInboundReview({ agencyId, member, eventId: inputEventId, resolution, reason, customOrderId = null, expectedDecisionRevision = 0, now = new Date(), db = null } = {}) {
   const client = db || require("../prisma");
   await requireInboundReviewWrite({ agencyId, member, db: client });
   const eventId = clean(inputEventId, 180);
   if (!eventId) throw fail("TELEGRAM_INBOUND_REVIEW_EVENT_REQUIRED", "eventId is required");
   const mode = reviewResolution(resolution);
   const justification = reviewReason(reason);
+  // Legacy senders without a revision may decide only an untouched event.
+  // A repeated read of an already committed link is authorized separately.
+  if (!Number.isSafeInteger(expectedDecisionRevision) || expectedDecisionRevision < 0) {
+    throw fail("TELEGRAM_INBOUND_REVIEW_REVISION_INVALID", "A non-negative decision revision is required");
+  }
+  function requireCurrentReview(current) {
+    if (decisionRevision(current) !== expectedDecisionRevision || manualSkip(current)) {
+      throw fail("TELEGRAM_INBOUND_REVIEW_RACE", "Telegram inbound decision changed; refresh the queue", 409);
+    }
+  }
+  function decisionFields(currentMember) {
+    return {
+      decisionRevision: expectedDecisionRevision + 1, manualDecision: mode, manualDecisionReason: justification,
+      manualDecisionByMemberId: currentMember.id, manualDecisionAt: now,
+    };
+  }
+  function linkedResult(current) {
+    const automatic = appliedAutomatically(current);
+    if (!automatic && (mode !== "ASSIGN_TO_CONTENT_ORDER" || current.manualDecision !== mode ||
+      current.customOrderId !== customOrderId || current.manualDecisionByMemberId !== member.id ||
+      current.manualDecisionReason !== justification || decisionRevision(current) !== expectedDecisionRevision + 1)) {
+      throw fail("TELEGRAM_INBOUND_REVIEW_RACE", "A different manual decision was already applied; refresh the queue", 409);
+    }
+    return { ok: true, idempotent: true, state: "APPLIED", eventId, submissionId: current.submissionId,
+      projectionReason: current.projectionReason || null, alreadyAppliedAutomatically: automatic,
+      manualDecision: current.manualDecision || null, decisionRevision: decisionRevision(current) };
+  }
   let row = await client.telegramInboundEvent.findFirst({ where: { id: eventId, agencyId } });
   if (!row) throw fail("TELEGRAM_INBOUND_REVIEW_NOT_FOUND", "Telegram inbound review event was not found", 404);
   const readLinked = (submissionId) => runInboundReviewTransaction(client, async (tx) => {
@@ -525,11 +519,13 @@ async function resolveTelegramInboundReview({ agencyId, member, eventId: inputEv
   });
   if (row.submissionId) {
     row = await readLinked(row.submissionId);
-    return { ok: true, idempotent: true, state: "APPLIED", eventId: row.id, submissionId: row.submissionId || null, projectionReason: row.projectionReason || null };
+    return linkedResult(row);
   }
   if (String(row.projectionState) !== "REVIEW_REQUIRED") throw fail("TELEGRAM_INBOUND_REVIEW_STATE_CONFLICT", "Telegram inbound event is no longer awaiting management review", 409);
   await authorizeTelegramInboundException({ agencyId, member, row, write: true, db: client });
+  requireCurrentReview(row);
 
+  const committed = { manualDecision: mode, decisionRevision: expectedDecisionRevision + 1, alreadyAppliedAutomatically: false };
   const commitHumanReviewState = async ({ data, action }) => {
     const previousReason = row.projectionReason || null;
     const commit = async (tx) => {
@@ -539,9 +535,9 @@ async function resolveTelegramInboundReview({ agencyId, member, eventId: inputEv
       if (freshStart.submissionId) return { linked: true, row: await authorizedLinkedReview({ agencyId, currentMember, row: freshStart, now, db: tx }) };
       if (String(freshStart.projectionState) !== "REVIEW_REQUIRED") throw fail("TELEGRAM_INBOUND_REVIEW_RACE", "Telegram inbound review changed concurrently; refresh the queue", 409);
       await authorizeTelegramInboundException({ agencyId, member: currentMember, row: freshStart, write: true, db: tx });
-      const revision = freshStart.updatedAt ? new Date(freshStart.updatedAt) : null;
-      const where = { id: freshStart.id, agencyId, projectionState: "REVIEW_REQUIRED", submissionId: null, ...(revision && Number.isFinite(revision.getTime()) ? { updatedAt: revision } : {}) };
-      const changed = await tx.telegramInboundEvent.updateMany({ where, data });
+      requireCurrentReview(freshStart);
+      const where = { id: freshStart.id, agencyId, projectionState: "REVIEW_REQUIRED", submissionId: null, ...decisionGuard(freshStart) };
+      const changed = await tx.telegramInboundEvent.updateMany({ where, data: { ...data, ...decisionFields(currentMember) } });
       if (Number(changed?.count || 0) !== 1) {
         const raced = await tx.telegramInboundEvent.findFirst({ where: { id: freshStart.id, agencyId } });
         if (raced?.submissionId) return { linked: true, row: await authorizedLinkedReview({ agencyId, currentMember, row: raced, now, db: tx }) };
@@ -550,11 +546,21 @@ async function resolveTelegramInboundReview({ agencyId, member, eventId: inputEv
       const fresh = await tx.telegramInboundEvent.findFirst({ where: { id: freshStart.id, agencyId } });
       await audit({
         agencyId, actorUserId: member.userId || null, action, targetType: "TelegramInboundEvent", targetId: eventId,
-        metadata: { creatorId: fresh?.creatorId || null, customOrderId: fresh?.customOrderId || null, previousReason, reason: justification }, db: tx, required: true,
+        metadata: { creatorId: fresh?.creatorId || null, customOrderId: fresh?.customOrderId || null, previousReason, reason: justification, decisionRevision: decisionRevision(fresh) }, db: tx, required: true,
       });
       return { linked: false, row: fresh };
     };
-    return runInboundReviewTransaction(client, commit);
+    try {
+      return await runInboundReviewTransaction(client, commit);
+    } catch (error) {
+      if (error.code !== "TELEGRAM_INBOUND_REVIEW_RACE") throw error;
+      // PostgreSQL may abort the losing serializable transaction instead of
+      // returning a zero-row CAS. Read the winner in a fresh transaction with
+      // current permissions, without retrying the operator's mutation.
+      const winner = await client.telegramInboundEvent.findFirst({ where: { id: eventId, agencyId }, select: { submissionId: true } });
+      if (!winner?.submissionId) throw error;
+      return { linked: true, row: await readLinked(winner.submissionId) };
+    }
   };
 
   if (mode === "SKIP") {
@@ -563,8 +569,8 @@ async function resolveTelegramInboundReview({ agencyId, member, eventId: inputEv
       action: "custom_order.telegram_inbound_review_skip",
     });
     row = changed.row;
-    if (changed.linked) return { ok: true, idempotent: true, state: "APPLIED", eventId, submissionId: row?.submissionId || null, projectionReason: row?.projectionReason || null };
-    return { ok: true, idempotent: false, state: "SKIPPED", eventId, submissionId: null, projectionReason: row?.projectionReason || null };
+    if (changed.linked) return linkedResult(row);
+    return { ok: true, ...committed, idempotent: false, state: "SKIPPED", eventId, submissionId: null, projectionReason: row?.projectionReason || null };
   }
 
   if (mode === "RETRY_AFTER_REPAIR") {
@@ -573,10 +579,15 @@ async function resolveTelegramInboundReview({ agencyId, member, eventId: inputEv
       action: "custom_order.telegram_inbound_review_retry",
     });
     row = changed.row;
-    if (changed.linked) return { ok: true, idempotent: true, state: "APPLIED", eventId, submissionId: row?.submissionId || null, projectionReason: row?.projectionReason || null };
-    const result = await projectTelegramInboundEvent({ eventId, actorUserId: member.userId || null, now, db: client });
+    if (changed.linked) return linkedResult(row);
+    // A transactional trigger already published this RETRY generation. The
+    // synchronous projection is only an accelerator and cannot adopt a newer command.
+    const result = await projectTelegramInboundEvent({ eventId, expectedDecisionRevision: committed.decisionRevision, actorUserId: member.userId || null, now, db: client });
+    if (result.superseded && result.decisionRevision !== committed.decisionRevision) {
+      throw fail("TELEGRAM_INBOUND_REVIEW_RACE", "A newer decision superseded this retry; refresh the queue", 409);
+    }
     if (result.submission?.id) await readLinked(result.submission.id);
-    return { ok: true, idempotent: false, state: result.state, eventId, submissionId: result.submission?.id || null, projectionReason: result.reason || null };
+    return { ok: true, ...committed, idempotent: false, state: result.state, eventId, submissionId: result.submission?.id || null, projectionReason: result.reason || null };
   }
 
   const targetId = clean(customOrderId, 180);
@@ -606,35 +617,35 @@ async function resolveTelegramInboundReview({ agencyId, member, eventId: inputEv
       throw fail("TELEGRAM_INBOUND_REVIEW_THREAD_CONFLICT", "Target CustomOrder is not a current candidate of this Telegram thread context", 409);
     }
 
-    const revision = fresh.updatedAt ? new Date(fresh.updatedAt) : null;
+    requireCurrentReview(fresh);
     const matchedThread = (context.threads || []).find((thread) => String(thread.customOrderId) === targetId) || null;
     const prepared = await tx.telegramInboundEvent.updateMany({
-      where: { id: eventId, agencyId, projectionState: "REVIEW_REQUIRED", submissionId: null, ...(revision && Number.isFinite(revision.getTime()) ? { updatedAt: revision } : {}) },
+      where: { id: eventId, agencyId, projectionState: "REVIEW_REQUIRED", submissionId: null, ...decisionGuard(fresh) },
       data: {
-        creatorId: String(target.creatorId), customOrderId: null,
+        ...decisionFields(currentMember), creatorId: String(target.creatorId), customOrderId: null,
         threadResolutionType: explicitUnprovenOverride ? "MANUAL_OVERRIDE" : String(context.type || "MANUAL_OVERRIDE"),
         threadAnchorIntentId: matchedThread?.anchorIntentId || null,
         resolutionAuthority: "MANUAL_REVIEW_OVERRIDE", projectionReason: "MANUAL_ASSIGN_PREPARED", projectedAt: null,
       },
     });
     if (Number(prepared?.count || 0) !== 1) throw fail("TELEGRAM_INBOUND_REVIEW_RACE", "Telegram inbound review changed while preparing assignment", 409);
-    const projected = await createCustomContentSubmissionFromInboundEvent({ eventId, actorUserId: member.userId || null, now, db: tx });
+    const projected = await createCustomContentSubmissionFromInboundEvent({ eventId, expectedDecisionRevision: committed.decisionRevision, manualAssignment: true, actorUserId: member.userId || null, now, db: tx });
     if (!projected?.submission?.id) throw fail("TELEGRAM_INBOUND_REVIEW_SUBMISSION_REQUIRED", "The inbound event could not be materialized into a Custom submission", 409);
     const assigned = await assignCustomContentSubmission({ agencyId, member: currentMember, submissionId: projected.submission.id, customOrderId: targetId, now, db: tx });
     const finalSubmissionId = assigned?.submission?.id || projected.submission.id;
     const completed = await tx.telegramInboundEvent.updateMany({
-      where: { id: eventId, agencyId, projectionState: "REVIEW_REQUIRED", submissionId: finalSubmissionId },
+      where: { id: eventId, agencyId, projectionState: "REVIEW_REQUIRED", submissionId: finalSubmissionId, ...decisionGuard(committed) },
       data: { creatorId: String(target.creatorId), customOrderId: targetId, projectionState: "APPLIED", projectionReason: `MANUAL_ASSIGN:${justification}`.slice(0, 500), projectedAt: now, resolutionAuthority: "MANUAL_REVIEW_OVERRIDE" },
     });
     if (Number(completed?.count || 0) !== 1) throw fail("TELEGRAM_INBOUND_REVIEW_RACE", "Telegram inbound review changed while finalizing assignment", 409);
     await audit({
       agencyId, actorUserId: member.userId || null, action: "custom_order.telegram_inbound_review_assign", targetType: "TelegramInboundEvent", targetId: eventId,
-      metadata: { creatorId: String(target.creatorId), customOrderId: targetId, submissionId: finalSubmissionId, previousReason: fresh.projectionReason || null, reason: justification, threadResolutionType: context.type, manualOverride: explicitUnprovenOverride }, db: tx, required: true,
+      metadata: { decisionRevision: committed.decisionRevision, creatorId: String(target.creatorId), customOrderId: targetId, submissionId: finalSubmissionId, previousReason: fresh.projectionReason || null, reason: justification, threadResolutionType: context.type, manualOverride: explicitUnprovenOverride }, db: tx, required: true,
     });
     return { submissionId: finalSubmissionId };
   };
   const assigned = await runInboundReviewTransaction(client, assign);
-  return { ok: true, idempotent: false, state: "APPLIED", eventId, submissionId: assigned.submissionId, projectionReason: `MANUAL_ASSIGN:${justification}`.slice(0, 500) };
+  return { ok: true, ...committed, idempotent: false, state: "APPLIED", eventId, submissionId: assigned.submissionId, projectionReason: `MANUAL_ASSIGN:${justification}`.slice(0, 500) };
 }
 
 async function retryPendingInboundProjections({ agencyId, accountId = null, actorUserId = null, now = new Date(), limit = 50, db = null } = {}) {
@@ -642,10 +653,10 @@ async function retryPendingInboundProjections({ agencyId, accountId = null, acto
   const take = Math.max(1, Math.min(500, Math.floor(Number(limit) || 50)));
   const scope = { ...(agencyId ? { agencyId } : {}), ...(accountId ? { accountId: clean(accountId, 180) } : {}) };
 
-  // submissionId is a stronger durable fact than any stale projection enum. Converge these rows
-  // backend-side even if no manager opens the queue and no ordinary retryable projector runs.
+  // Never rewrite a historical contradiction with a manual SKIP. Exclude it
+  // before LIMIT so it cannot starve unrelated work.
   const linkedRows = await client.telegramInboundEvent.findMany({
-    where: { ...scope, submissionId: { not: null }, projectionState: { not: "APPLIED" } },
+    where: { ...scope, submissionId: { not: null }, projectionState: { in: ["PENDING", "FAILED_RETRYABLE", "REVIEW_REQUIRED"] } },
     orderBy: [{ observedAt: "asc" }, { id: "asc" }], take,
   });
   let applied = 0; let skipped = 0; let pending = 0; let reviewRequired = 0;
@@ -673,7 +684,7 @@ async function retryPendingInboundProjections({ agencyId, accountId = null, acto
     orderBy: [{ updatedAt: "asc" }, { observedAt: "asc" }, { id: "asc" }], take: remaining,
   }) : [];
   for (const row of rows) {
-    const result = await projectTelegramInboundEvent({ eventId: row.id, actorUserId, now, db: client });
+    const result = await projectTelegramInboundEvent({ eventId: row.id, expectedDecisionRevision: decisionRevision(row), actorUserId, now, db: client });
     if (result.state === "APPLIED") applied += 1;
     else if (result.state === "SKIPPED") skipped += 1;
     else if (result.state === "REVIEW_REQUIRED") reviewRequired += 1;
@@ -712,7 +723,8 @@ async function reconcilePendingInboundForConfirmedDelivery({ agencyId, accountId
   const creatorIds = new Set();
   for (const row of rows) {
     scanned += 1;
-    const result = await projectTelegramInboundEvent({ eventId: row.id, actorUserId, now, db: client });
+    const result = await projectTelegramInboundEvent({ eventId: row.id, expectedDecisionRevision: decisionRevision(row), actorUserId, now, db: client });
+    if (result.superseded) continue;
     const fresh = await client.telegramInboundEvent.findFirst({ where: { id: row.id, agencyId } });
     if (fresh?.creatorId) creatorIds.add(String(fresh.creatorId));
     if (result?.submission) submissions += 1;
@@ -823,7 +835,7 @@ async function ingestTelegramInboundEvent({ agencyId, member, accountId, deviceI
   };
   setImmediate(() => {
     if (["PENDING", "FAILED_RETRYABLE"].includes(String(row.projectionState || "PENDING"))) {
-      void projectTelegramInboundEvent({ eventId: row.id, actorUserId: member?.userId || null, now, db: client }).catch(() => undefined);
+      void projectTelegramInboundEvent({ eventId: row.id, expectedDecisionRevision: decisionRevision(row), actorUserId: member?.userId || null, now, db: client }).catch(() => undefined);
     }
     void audit({ agencyId, actorUserId: member?.userId || null, action: "custom_order.telegram_inbound_ingest", targetType: "TelegramInboundEvent", targetId: row.id, metadata: { accountId: normalizedAccountId, creatorId: row.creatorId || null, customOrderId: row.customOrderId || null, messageId: inboundMessageId, replyToMessageId: replyId, hasMedia: row.hasMedia === true, submissionId: row.submissionId || null, projectionState: row.projectionState || "PENDING", projectionReason: row.projectionReason || null }, db: client }).catch(() => undefined);
   });

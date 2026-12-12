@@ -269,6 +269,11 @@ function serializeOrder(row, now = new Date()) {
     ...paymentSnapshot(row.priceCents, row.paidAmountCents),
     telegramTaskMessageId: row.telegramTaskMessageId == null ? null : String(row.telegramTaskMessageId),
     telegramSendPause: row.telegramSendPause || null,
+    ...(row.mediaProjectionState ? {
+      mediaProjectionState: row.mediaProjectionState,
+      mediaProjectionRevision: row.mediaProjectionRevision,
+      mediaProjectionBlockedCode: row.mediaProjectionBlockedCode,
+    } : {}),
     ...(row.telegramInstruction ? { telegramInstruction: row.telegramInstruction } : {}),
     telegramReferenceMessageIds: Array.isArray(row.telegramReferenceMessageIds) ? row.telegramReferenceMessageIds.map(String) : [],
     telegramLastModelMessageId: row.telegramLastModelMessageId == null ? null : String(row.telegramLastModelMessageId),
@@ -323,6 +328,7 @@ async function listCustomOrders({ agencyId, member, creatorId = null, dialogId =
   const overdueCount = Number(contentOverdueCount || 0) + Number(oldCallOverdueCount || 0) + recentCallOverdueCount;
   const dueSoonCount = Number(contentDueSoonCount || 0) + Number(upcomingCallCount || 0) + callDueNowCount;
   await attachInstructionSummaries({ rows: items, agencyId, member, db: client, now });
+  await require("./custom-content-delivery-service").attachMediaProjectionSummaries({ rows: items, agencyId, db: client });
   const pendingContent = items.filter((row) => row.type === "CONTENT" && row.status === "PENDING" && !row.fanDeliveredAt);
   if (pendingContent.length) {
     const blocks = await require("./vault-list-resolution-service").listCurrentCustomVaultCreationBlocks({ db: client, agencyId, creatorIds: [...new Set(pendingContent.map((row) => row.creatorId))] });
@@ -462,6 +468,7 @@ async function loadOwnedOrder({ agencyId, member, orderId, db = null }) {
 async function getCustomOrder({ agencyId, member, orderId, now = new Date(), db = null } = {}) {
   const row = await loadOwnedOrder({ agencyId, member, orderId, db });
   await attachInstructionSummaries({ rows: [row], agencyId, member, db: db || require("../prisma"), now });
+  await require("./custom-content-delivery-service").attachMediaProjectionSummaries({ rows: [row], agencyId, db: db || require("../prisma") });
   return { ok: true, order: serializeOrder(row, now) };
 }
 

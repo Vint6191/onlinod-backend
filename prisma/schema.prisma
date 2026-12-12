@@ -937,6 +937,11 @@ model TelegramInboundEvent {
   threadResolutionType String?
   threadAnchorIntentId String?
   resolutionAuthority  String?
+  decisionRevision     Int       @default(0)
+  manualDecision       String?
+  manualDecisionReason String?
+  manualDecisionByMemberId String?
+  manualDecisionAt     DateTime?
   createdAt            DateTime  @default(now())
   updatedAt            DateTime  @updatedAt
 

@@ -116,6 +116,69 @@ function isReady(row, assets) {
   }) === "APPROVED_DELIVERY_READY";
 }
 
+// This is a display projection of authorized orders, never an admission grant.
+// READY still requires the full proof used by getCustomReadyDelivery. An old
+// response with the same order.updatedAt can arrive after the worker has run.
+async function attachMediaProjectionSummaries({ db, agencyId, rows }) {
+  const orders = new Map(rows.filter(row => row.type === "CONTENT" && row.status === "PENDING" && !row.fanDeliveredAt)
+    .map(row => [row.id, row]));
+  if (!orders.size || !db.customContentSubmission?.findMany) return;
+  const approved = await db.customContentSubmission.findMany({
+    where: { agencyId, customOrderId: { in: [...orders.keys()] }, pipelineDisposition: "ACTIVE",
+      reviewStatus: "APPROVED", reviewedAt: { not: null } },
+    select: {
+      id: true, creatorId: true, customOrderId: true, pipelineDisposition: true, reviewStatus: true,
+      reviewedAt: true, pipelineBlockedCode: true, ofMediaIds: true, telegramMessageIds: true,
+      executionVaultFolderId: true, executionProfileRevision: true, executionPinnedAt: true,
+      vaultSettlementFolderId: true, vaultSettlementProfileRevision: true, vaultSettlementMediaFingerprint: true,
+      vaultSettlementConfirmedAt: true, vaultSettlementConfirmedByDeviceId: true,
+    },
+  });
+  const selected = approved.filter(row => row.reviewStatus === "APPROVED" && row.reviewedAt
+    && orders.has(row.customOrderId) && row.creatorId === orders.get(row.customOrderId).creatorId);
+  if (!selected.length) return;
+  const [work, attempts] = await Promise.all([
+    db.domainWorkItem.findMany({
+      where: { agencyId, workClass: "CUSTOM_SOURCE_PIPELINE", objectType: "CustomContentSubmission",
+        objectId: { in: selected.map(row => row.id) } },
+      select: { objectId: true, requestedRevision: true, state: true, isOutstanding: true },
+    }),
+    db.automationDelivery.findMany({
+      where: { agencyId, actionType: "CUSTOM_MANUAL_SEND", targetId: { in: selected.map(row => row.customOrderId) },
+        OR: [{ status: { in: ["COMMITTING", "RECONCILE_REQUIRED"] } },
+          { status: "FAILED", failureCode: "outcome_unresolved_do_not_retry" }] },
+      select: { creatorId: true, targetId: true, status: true },
+    }),
+  ]);
+  const bySubmission = new Map(work.map(item => [item.objectId, item]));
+  const sending = new Map();
+  for (const attempt of attempts) {
+    if (orders.get(attempt.targetId)?.creatorId !== attempt.creatorId) continue;
+    if (attempt.status !== "COMMITTING") sending.set(attempt.targetId, "RECONCILE_REQUIRED");
+    else if (!sending.has(attempt.targetId)) sending.set(attempt.targetId, "CUSTOM_DELIVERY_COMMIT_IN_FLIGHT");
+  }
+  const assets = await loadAssets(db, agencyId, selected);
+  for (const row of selected) {
+    const order = orders.get(row.customOrderId);
+    const item = bySubmission.get(row.id);
+    const ready = isReady({ ...row, customOrder: order }, assets);
+    const block = sending.get(order.id) || (!ready && projectionBlock(row, item)) || null;
+    order.mediaProjectionState = block ? "BLOCKED" : ready ? "READY" : "UPDATING";
+    order.mediaProjectionBlockedCode = block;
+    // Requested revision is durable and monotone per submission. The low bit
+    // distinguishes successful projection even when the order did not change.
+    order.mediaProjectionRevision = String(BigInt(item?.requestedRevision ?? 0) * 2n + (ready ? 1n : 0n));
+  }
+}
+
+function projectionBlock(row, item) {
+  if (row.pipelineBlockedCode) return row.pipelineBlockedCode;
+  if (item?.state === "RECONCILE_REQUIRED") return "RECONCILE_REQUIRED";
+  if (item?.state === "BLOCKED") return "CUSTOM_SOURCE_BLOCKED";
+  if (!item?.isOutstanding) return "CUSTOM_PROJECTION_REPAIR_REQUIRED";
+  return null;
+}
+
 function serializeDelivery(row, assets, nowInput = new Date()) {
   const order = row.customOrder;
   const creator = order.creator || row.creator || null;
@@ -253,7 +316,14 @@ async function getCustomReadyDelivery({ agencyId, member, customOrderId, db = nu
   });
   if (!row) throw fail("CUSTOM_DELIVERY_NOT_READY", "Approved custom delivery was not found", 404);
   const assets = await loadAssets(client, agencyId, [row]);
-  if (!isReady(row, assets)) throw fail("CUSTOM_DELIVERY_NOT_READY", "Custom content is not ready for chatter delivery", 409);
+  if (!isReady(row, assets)) {
+    const item = await client.domainWorkItem?.findFirst?.({
+      where: { agencyId, workClass: "CUSTOM_SOURCE_PIPELINE", objectType: "CustomContentSubmission", objectId: row.id },
+      select: { state: true, isOutstanding: true },
+    });
+    if (!projectionBlock(row, item)) throw fail("CUSTOM_DELIVERY_UPDATING", "Custom media projection is updating", 409);
+    throw fail("CUSTOM_DELIVERY_NOT_READY", "Custom content is not ready for chatter delivery", 409);
+  }
   const serverNow = new Date();
   return { ok: true, item: serializeDelivery(row, assets, serverNow), serverNow: serverNow.toISOString() };
 }
@@ -383,6 +453,9 @@ async function preflightCustomManualSend({ agencyId, member, creatorId, dialogId
   try {
     current = await getCustomReadyDelivery({ agencyId, member, customOrderId, db: client });
   } catch (error) {
+    if (error?.code === "CUSTOM_DELIVERY_UPDATING") {
+      return { ok: true, matched: true, allow: false, code: error.code, error: error.message, customOrderId };
+    }
     if (error?.code === "CUSTOM_DELIVERY_NOT_READY") {
       return { ok: true, matched: true, allow: false, code: "CUSTOM_DELIVERY_NOT_READY", error: "Custom is no longer ready for manual delivery", customOrderId };
     }
@@ -400,6 +473,7 @@ async function preflightCustomManualSend({ agencyId, member, creatorId, dialogId
 }
 
 module.exports = {
+  attachMediaProjectionSummaries,
   listCustomReadyDeliveries,
   getCustomReadyDelivery,
   preflightCustomManualSend,

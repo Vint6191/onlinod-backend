@@ -5,6 +5,7 @@ const { runDbTransaction } = require("./db-transaction-service");
 
 
 const crypto = require("node:crypto");
+const { decisionRevision, decisionGuard, manualSkip, automaticProjectionAllowed } = require("./telegram-inbound-decision");
 const { audit } = require("./audit-service");
 const { allowedCreatorScope, requireCreatorAccess } = require("../middleware/automation-permissions");
 const { syncFinalizedSubmissionAssignment } = require("./custom-content-library-service");
@@ -509,27 +510,66 @@ async function hasRelayExecutionForSubmission({ agencyId, creatorId, submissionI
   return Boolean(row?.id);
 }
 
-async function createCustomContentSubmissionFromInboundEvent({ eventId, actorUserId = null, now = new Date(), db = null, _sourceLockHeld = false } = {}) {
+async function createCustomContentSubmissionFromInboundEvent({ eventId, actorUserId = null, now = new Date(), db = null, expectedDecisionRevision, manualAssignment = false } = {}) {
   const client = db || require("../prisma");
   const normalizedEventId = identifier(eventId, "telegramInboundEventId", { max: 180 });
   const event = await client.telegramInboundEvent.findFirst({ where: { id: normalizedEventId } });
   if (!event) throw fail("CUSTOM_SUBMISSION_INBOUND_EVENT_NOT_FOUND", "Telegram inbound event was not found", 404);
+  const generation = expectedDecisionRevision ?? decisionRevision(event);
+  const stale = () => fail("TELEGRAM_INBOUND_PROJECTION_RACE", "The inbound event no longer permits this projection", 409);
+  if (generation !== decisionRevision(event) || manualSkip(event)) throw stale();
   if (event.submissionId) {
     const existing = await client.customContentSubmission.findFirst({ where: { id: event.submissionId, agencyId: event.agencyId } });
     return { ok: true, deduped: true, submission: serializeSubmission(existing), sourceEventId: event.id };
   }
   if (!event.creatorId || event.hasMedia !== true) return { ok: true, deduped: true, submission: null, sourceEventId: event.id, reason: event.creatorId ? "NO_MEDIA" : "CREATOR_UNRESOLVED" };
 
+  const root = typeof client.$transaction === "function";
+  const preparedAssignment = !root && manualAssignment && event.manualDecision === "ASSIGN_TO_CONTENT_ORDER"
+    && event.projectionState === "REVIEW_REQUIRED" && event.projectionReason === "MANUAL_ASSIGN_PREPARED";
+  if (!preparedAssignment && !automaticProjectionAllowed(event)) throw stale();
+
+  // The projector and manual ASSIGN already hold the event row. Direct
+  // materialization takes the same guarded lock. If an album insert loses the
+  // unique-key race, retry only in a fresh root with the ORIGINAL generation.
+  try {
+    return await runSubmissionTransaction(client, async (tx) => {
+      if (root) {
+        await lockAgencyPipelineLifecycle({ db: tx, agencyId: event.agencyId });
+        await lockCreatorPipelineLifecycle({ db: tx, agencyId: event.agencyId, creatorId: event.creatorId });
+        const locked = await tx.telegramInboundEvent.updateMany({
+          where: { id: event.id, agencyId: event.agencyId, submissionId: null, projectionState: event.projectionState ?? "PENDING",
+            creatorId: event.creatorId, customOrderId: event.customOrderId, ...decisionGuard(event) },
+          data: { projectionState: event.projectionState ?? "PENDING" },
+        });
+        if (locked.count !== 1) throw stale();
+      }
+      return materializeInboundEvent({ event, actorUserId, now, tx });
+    });
+  } catch (error) {
+    if (!root || error.code !== "P2002" || expectedDecisionRevision !== undefined) throw error;
+    return createCustomContentSubmissionFromInboundEvent({ eventId: event.id, expectedDecisionRevision: generation, actorUserId, now, db: client });
+  }
+}
+
+async function materializeInboundEvent({ event, actorUserId, now, tx, lockedSource = null }) {
+  const link = async (submissionId) => {
+    const changed = await tx.telegramInboundEvent.updateMany({
+      where: { id: event.id, agencyId: event.agencyId, submissionId: null, projectionState: event.projectionState ?? "PENDING", ...decisionGuard(event) },
+      data: { submissionId },
+    });
+    if (changed.count !== 1) throw fail("TELEGRAM_INBOUND_PROJECTION_RACE", "The inbound event changed while linking a submission", 409);
+  };
   const groupedId = String(event.groupedId || "").trim();
   let sourceKey = groupedId
     ? `telegram:${event.agencyId}:${event.accountId}:${event.senderTelegramUserId}:group:${groupedId}`
     : `telegram:${event.agencyId}:${event.accountId}:${event.senderTelegramUserId}:message:${event.messageId}`;
   let forceUnassigned = false;
-  let existing = await client.customContentSubmission.findFirst({ where: { telegramSourceKey: sourceKey } });
-  if (existing && !_sourceLockHeld && typeof client.$transaction === "function" && typeof client.$queryRawUnsafe === "function") {
+  let existing = await tx.customContentSubmission.findFirst({ where: { telegramSourceKey: sourceKey } });
+  if (existing && lockedSource !== existing.id && typeof tx.$queryRawUnsafe === "function") {
     return withSubmissionSourceLock({
-      db: client, agencyId: event.agencyId, submissionId: existing.id,
-      work: (tx) => createCustomContentSubmissionFromInboundEvent({ eventId: event.id, actorUserId, now, db: tx, _sourceLockHeld: true }),
+      db: tx, agencyId: event.agencyId, submissionId: existing.id,
+      work: (locked) => materializeInboundEvent({ event, actorUserId, now, tx: locked, lockedSource: existing.id }),
     });
   }
   if (existing && existing.telegramSourceAccountId && String(existing.telegramSourceAccountId) !== String(event.accountId)) {
@@ -540,7 +580,7 @@ async function createCustomContentSubmissionFromInboundEvent({ eventId, actorUse
   }
   if (existing && !sameMessageIds(existing.telegramMessageIds, [event.messageId])) {
     const existingOrder = existing.customOrderId
-      ? await client.customOrder.findFirst({
+      ? await tx.customOrder.findFirst({
           where: { id: existing.customOrderId, agencyId: event.agencyId, creatorId: existing.creatorId },
           select: { id: true, type: true, status: true, fanDeliveredAt: true },
         })
@@ -551,14 +591,14 @@ async function createCustomContentSubmissionFromInboundEvent({ eventId, actorUse
       // SALVAGE can converge independently and ARCHIVED/ABANDONED history stays immutable.
       sourceKey = `telegram:${event.agencyId}:${event.accountId}:${event.senderTelegramUserId}:message:${event.messageId}`;
       forceUnassigned = true;
-      existing = await client.customContentSubmission.findFirst({ where: { telegramSourceKey: sourceKey } });
+      existing = await tx.customContentSubmission.findFirst({ where: { telegramSourceKey: sourceKey } });
     }
   }
   if (existing && !sameMessageIds(existing.telegramMessageIds, [event.messageId])) {
     const projected = ofMediaIds(existing.ofMediaIds);
     const creatorConflict = String(existing.creatorId || "") !== String(event.creatorId || "");
     const orderConflict = Boolean(existing.customOrderId && event.customOrderId && String(existing.customOrderId) !== String(event.customOrderId));
-    const relaySourceFrozen = projected.length > 0 || await hasRelayExecutionForSubmission({ agencyId: event.agencyId, creatorId: existing.creatorId, submissionId: existing.id, db: client });
+    const relaySourceFrozen = projected.length > 0 || await hasRelayExecutionForSubmission({ agencyId: event.agencyId, creatorId: existing.creatorId, submissionId: existing.id, db: tx });
     if (relaySourceFrozen || creatorConflict || orderConflict) {
       // A very late album member may never reorder a submission whose OF relay already began.
       // Likewise, provider grouping cannot override contradictory proven creator/order provenance.
@@ -567,90 +607,71 @@ async function createCustomContentSubmissionFromInboundEvent({ eventId, actorUse
       // annexing media proven for order B into submission A.
       sourceKey = `telegram:${event.agencyId}:${event.accountId}:${event.senderTelegramUserId}:message:${event.messageId}`;
       forceUnassigned = orderConflict || relaySourceFrozen;
-      existing = await client.customContentSubmission.findFirst({ where: { telegramSourceKey: sourceKey } });
+      existing = await tx.customContentSubmission.findFirst({ where: { telegramSourceKey: sourceKey } });
     }
   }
 
   if (existing) {
     const eventIds = Array.from(new Set([...(Array.isArray(existing.telegramInboundEventIds) ? existing.telegramInboundEventIds.map(String) : []), String(event.id)]));
-    const sourceEvents = await client.telegramInboundEvent.findMany({ where: { id: { in: eventIds } }, orderBy: [{ sentAt: "asc" }, { messageId: "asc" }] });
+    const sourceEvents = await tx.telegramInboundEvent.findMany({ where: { id: { in: eventIds } }, orderBy: [{ sentAt: "asc" }, { messageId: "asc" }] });
     const messageIds = sourceEvents.map((item) => Number(item.messageId));
     const sortedEventIds = sourceEvents.map((item) => String(item.id));
     if (ofMediaIds(existing.ofMediaIds).length > 0 && !sameMessageIds(existing.telegramMessageIds, messageIds)) {
       throw fail("CUSTOM_SUBMISSION_SOURCE_FROZEN", "Telegram album changed after OnlyFans relay projection started", 409);
     }
-    const changed = await client.customContentSubmission.updateMany({ where: { id: existing.id, agencyId: event.agencyId, updatedAt: existing.updatedAt }, data: { telegramMessageIds: messageIds, telegramInboundEventIds: sortedEventIds, telegramSourceAccountId: existing.telegramSourceAccountId || String(event.accountId), telegramSourceUserId: existing.telegramSourceUserId || String(event.senderTelegramUserId), sourceAuthority: existing.sourceAuthority || event.resolutionAuthority || (String(event.threadResolutionType || "") === "DIRECT_REPLY" ? "PROVIDER_DIRECT_REPLY" : "PROVIDER_ACTIVE_THREAD"), sourceThreadIntentId: existing.sourceThreadIntentId || event.threadAnchorIntentId || null, sourceResolutionEventId: existing.sourceResolutionEventId || String(event.id), receivedAt: sourceEvents[0]?.sentAt || existing.receivedAt } });
-    if (Number(changed?.count || 0) !== 1) return createCustomContentSubmissionFromInboundEvent({ eventId: event.id, actorUserId, now, db: client, _sourceLockHeld });
-    await client.telegramInboundEvent.updateMany({ where: { id: event.id, submissionId: null }, data: { submissionId: existing.id } });
-    const updated = await client.customContentSubmission.findFirst({ where: { id: existing.id, agencyId: event.agencyId } });
-    await reprojectModelObligationScheduleIfAvailable({ agencyId: event.agencyId, orderId: updated?.customOrderId, now, db: client });
+    const changed = await tx.customContentSubmission.updateMany({ where: { id: existing.id, agencyId: event.agencyId, updatedAt: existing.updatedAt }, data: { telegramMessageIds: messageIds, telegramInboundEventIds: sortedEventIds, telegramSourceAccountId: existing.telegramSourceAccountId || String(event.accountId), telegramSourceUserId: existing.telegramSourceUserId || String(event.senderTelegramUserId), sourceAuthority: existing.sourceAuthority || event.resolutionAuthority || (String(event.threadResolutionType || "") === "DIRECT_REPLY" ? "PROVIDER_DIRECT_REPLY" : "PROVIDER_ACTIVE_THREAD"), sourceThreadIntentId: existing.sourceThreadIntentId || event.threadAnchorIntentId || null, sourceResolutionEventId: existing.sourceResolutionEventId || String(event.id), receivedAt: sourceEvents[0]?.sentAt || existing.receivedAt } });
+    if (Number(changed?.count || 0) !== 1) throw fail("TELEGRAM_INBOUND_PROJECTION_RACE", "The Telegram album changed during attachment", 409);
+    await link(existing.id);
+    const updated = await tx.customContentSubmission.findFirst({ where: { id: existing.id, agencyId: event.agencyId } });
+    await reprojectModelObligationScheduleIfAvailable({ agencyId: event.agencyId, orderId: updated?.customOrderId, now, db: tx });
     return { ok: true, deduped: false, submission: serializeSubmission(updated), sourceEventId: event.id };
   }
 
   let customOrderId = forceUnassigned ? null : (event.customOrderId || null);
   if (customOrderId) {
     try {
-      await validateContentOrder({ agencyId: event.agencyId, creatorId: event.creatorId, customOrderId, db: client });
-      await validateSubmissionLifecycleTarget({ agencyId: event.agencyId, creatorId: event.creatorId, customOrderId, revisionSourceIntentId: event.threadAnchorIntentId || null, revisionSentAt: event.sentAt || now, db: client });
+      await validateContentOrder({ agencyId: event.agencyId, creatorId: event.creatorId, customOrderId, db: tx });
+      await validateSubmissionLifecycleTarget({ agencyId: event.agencyId, creatorId: event.creatorId, customOrderId, revisionSourceIntentId: event.threadAnchorIntentId || null, revisionSentAt: event.sentAt || now, db: tx });
     } catch (error) {
       if (!["CUSTOM_SUBMISSION_ORDER_BUSY", "CUSTOM_SUBMISSION_ORDER_ALREADY_APPROVED", "CUSTOM_SUBMISSION_ORDER_CLOSED"].includes(String(error?.code || ""))) throw error;
       customOrderId = null;
     }
   }
   const submissionId = `cs_${crypto.createHash("sha256").update(`${event.agencyId}\n${sourceKey}`).digest("hex")}`;
-  let row;
-  try {
-    row = await runSubmissionTransaction(client, async (tx) => {
-      await lockAgencyPipelineLifecycle({ db: tx, agencyId: event.agencyId });
-      await lockCreatorPipelineLifecycle({ db: tx, agencyId: event.agencyId, creatorId: event.creatorId });
-      if (customOrderId && String(event.resolutionAuthority || "") === "PROVIDER_ACTIVE_THREAD") {
-        const currentThread = await resolveTelegramCustomThread({
-          agencyId: event.agencyId, accountId: event.accountId, senderTelegramUserId: event.senderTelegramUserId, replyToMessageId: null, eventSentAt: event.sentAt, db: tx,
-        });
-        if (currentThread.type !== "UNIQUE_ACTIVE_THREAD" || !targetAllowedByThreadContext(currentThread, { id: customOrderId })) {
-          throw fail("CUSTOM_SUBMISSION_THREAD_NOT_ACTIVE", "The non-Reply Telegram thread is no longer uniquely active for this CustomOrder", 409);
-        }
-      }
-      if (customOrderId) {
-        await bindContentOrderForSubmission({ agencyId: event.agencyId, creatorId: event.creatorId, customOrderId, now, db: tx });
-        await validateSubmissionLifecycleTarget({ agencyId: event.agencyId, creatorId: event.creatorId, customOrderId, revisionSourceIntentId: event.threadAnchorIntentId || null, revisionSentAt: event.sentAt || now, db: tx });
-        await fenceCustomModelObligationTransition({ agencyId: event.agencyId, orderId: customOrderId, now, db: tx });
-        await supersedePrecommitInitialReferences({ agencyId: event.agencyId, orderId: customOrderId, now, reason: "PROVIDER_RESPONSE_ACCEPTED", db: tx });
-      }
-      return tx.customContentSubmission.create({ data: {
-        id: submissionId,
-        agencyId: event.agencyId,
-        creatorId: event.creatorId,
-        customOrderId,
-        telegramMessageIds: [Number(event.messageId)],
-        telegramInboundEventIds: [String(event.id)],
-        telegramSourceKey: sourceKey,
-        telegramSourceAccountId: String(event.accountId),
-        telegramSourceUserId: String(event.senderTelegramUserId),
-        sourceAuthority: event.resolutionAuthority || (String(event.threadResolutionType || "") === "DIRECT_REPLY" ? "PROVIDER_DIRECT_REPLY" : "PROVIDER_ACTIVE_THREAD"),
-        sourceThreadIntentId: event.threadAnchorIntentId || null,
-        sourceResolutionEventId: String(event.id),
-        ofMediaIds: [],
-        comment: commentText(event.text),
-        receivedAt: event.sentAt || now,
-      } });
+  if (customOrderId && String(event.resolutionAuthority || "") === "PROVIDER_ACTIVE_THREAD") {
+    const currentThread = await resolveTelegramCustomThread({
+      agencyId: event.agencyId, accountId: event.accountId, senderTelegramUserId: event.senderTelegramUserId, replyToMessageId: null, eventSentAt: event.sentAt, db: tx,
     });
-  } catch (error) {
-    if (String(error?.code || "") !== "P2002") throw error;
-    const raced = await client.customContentSubmission.findFirst({ where: { telegramSourceKey: sourceKey } });
-    if (!raced) throw error;
-    // A concurrent member of the same Telegram album may have won the sourceKey create.
-    // Re-enter the canonical merge while this event is still unassigned so its message/event
-    // identity is annexed with freshness ordering instead of being silently marked consumed.
-    return createCustomContentSubmissionFromInboundEvent({ eventId: event.id, actorUserId, now, db: client, _sourceLockHeld });
+    if (currentThread.type !== "UNIQUE_ACTIVE_THREAD" || !targetAllowedByThreadContext(currentThread, { id: customOrderId })) {
+      throw fail("CUSTOM_SUBMISSION_THREAD_NOT_ACTIVE", "The non-Reply Telegram thread is no longer uniquely active for this CustomOrder", 409);
+    }
   }
-  const assigned = await client.telegramInboundEvent.updateMany({ where: { id: event.id, submissionId: null }, data: { submissionId: row.id } });
-  if (Number(assigned?.count || 0) !== 1) {
-    const freshEvent = await client.telegramInboundEvent.findFirst({ where: { id: event.id } });
-    if (freshEvent?.submissionId && freshEvent.submissionId !== row.id) throw fail("CUSTOM_SUBMISSION_INBOUND_EVENT_REUSED", "Telegram inbound event already belongs to another submission", 409);
+  if (customOrderId) {
+    await bindContentOrderForSubmission({ agencyId: event.agencyId, creatorId: event.creatorId, customOrderId, now, db: tx });
+    await validateSubmissionLifecycleTarget({ agencyId: event.agencyId, creatorId: event.creatorId, customOrderId, revisionSourceIntentId: event.threadAnchorIntentId || null, revisionSentAt: event.sentAt || now, db: tx });
+    await fenceCustomModelObligationTransition({ agencyId: event.agencyId, orderId: customOrderId, now, db: tx });
+    await supersedePrecommitInitialReferences({ agencyId: event.agencyId, orderId: customOrderId, now, reason: "PROVIDER_RESPONSE_ACCEPTED", db: tx });
   }
-  await audit({ agencyId: event.agencyId, actorUserId, action: "custom_content_submission.create_from_telegram_inbound", targetType: "CustomContentSubmission", targetId: row.id, metadata: { creatorId: row.creatorId, customOrderId: row.customOrderId || null, telegramInboundEventId: event.id, telegramMessageId: Number(event.messageId), sourceKey }, db: client });
-  await reprojectModelObligationScheduleIfAvailable({ agencyId: event.agencyId, orderId: row.customOrderId, now, db: client });
+  const row = await tx.customContentSubmission.create({ data: {
+    id: submissionId,
+    agencyId: event.agencyId,
+    creatorId: event.creatorId,
+    customOrderId,
+    telegramMessageIds: [Number(event.messageId)],
+    telegramInboundEventIds: [String(event.id)],
+    telegramSourceKey: sourceKey,
+    telegramSourceAccountId: String(event.accountId),
+    telegramSourceUserId: String(event.senderTelegramUserId),
+    sourceAuthority: event.resolutionAuthority || (String(event.threadResolutionType || "") === "DIRECT_REPLY" ? "PROVIDER_DIRECT_REPLY" : "PROVIDER_ACTIVE_THREAD"),
+    sourceThreadIntentId: event.threadAnchorIntentId || null,
+    sourceResolutionEventId: String(event.id),
+    ofMediaIds: [],
+    comment: commentText(event.text),
+    receivedAt: event.sentAt || now,
+  } });
+  await link(row.id);
+  await audit({ agencyId: event.agencyId, actorUserId, action: "custom_content_submission.create_from_telegram_inbound", targetType: "CustomContentSubmission", targetId: row.id, metadata: { creatorId: row.creatorId, customOrderId: row.customOrderId || null, telegramInboundEventId: event.id, telegramMessageId: Number(event.messageId), sourceKey }, db: tx });
+  await reprojectModelObligationScheduleIfAvailable({ agencyId: event.agencyId, orderId: row.customOrderId, now, db: tx });
   return { ok: true, deduped: false, submission: serializeSubmission(row), sourceEventId: event.id };
 }
 
@@ -1817,6 +1838,15 @@ async function exactSourcePipelineWork({ agencyId, member, validAccountIds, item
   if (finalized) {
     await ackDomainWorkClaim({ db, item, ownerToken, fallbackNow: now });
     return { item: null, blocked: null };
+  }
+
+  if (activeLive && row.customOrderId && hasCurrentVaultSettlement(row)) {
+    // A price-only invalidation must never produce a new move or relay request.
+    // The final price write and source receipt share the same revision fence.
+    const repaired = await require("./custom-price-projection-service").repairCustomPriceProjection({
+      db, agencyId, submissionId, item, ownerToken, now,
+    });
+    if (repaired.handled) return { item: null, blocked: null };
   }
 
   try {
