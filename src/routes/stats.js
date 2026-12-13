@@ -235,7 +235,9 @@ router.get("/creators/:creatorId/overview-v2", requireCampaignReadVersion, async
     } catch {
       return res.status(400).json({ ok: false, code: "INVALID_OVERVIEW_RANGE", error: `Invalid overview range: ${String(req.query.range || "")}` });
     }
-    const overview = await readStatsSnapshot(req, ctx, ({ db }) => readCreatorOverview({ db, creatorId: ctx.creator.id, rangeKey }));
+    const overview = await readStatsSnapshot(req, ctx, ({ db }) =>
+      require("../services/operational-command-service").withOperationView(db, ctx.creator.agencyId, ctx.creator.id, "analytics_refresh",
+        () => readCreatorOverview({ db, creatorId: ctx.creator.id, rangeKey })));
     require("../services/recovery-runtime-observer").observeRecoveryRuntime({
       db: prisma, agencyId: ctx.creator.agencyId, creatorId: ctx.creator.id,
       traceId: req.traceId, startupTraceId: req.startupTraceId, trigger: "overview-v2",
@@ -334,7 +336,9 @@ router.get("/creators/:creatorId/notification-scan", async (req, res) => {
     const outcome = String(req.query.outcome || "ALL").trim().toUpperCase();
     const limit = Math.max(1, Math.min(200, Number.parseInt(String(req.query.limit || "100"), 10) || 100));
     const offset = Math.max(0, Math.min(1_000_000, Number.parseInt(String(req.query.offset || "0"), 10) || 0));
-    const result = await readStatsSnapshot(req, ctx, ({ db, creator }) => readManualNotificationScan({ db, creator, outcome, limit, offset }));
+    const result = await readStatsSnapshot(req, ctx, ({ db, creator }) =>
+      require("../services/operational-command-service").withOperationView(db, ctx.creator.agencyId, ctx.creator.id, "notification",
+        () => readManualNotificationScan({ db, creator, outcome, limit, offset })));
     return res.json(result);
   } catch (error) {
     const message = error?.message || "Failed";
@@ -391,7 +395,9 @@ router.get("/creators/:creatorId/financial-transaction-scan", async (req, res) =
     if (!requireEarningsPermission(res, ctx.member)) return;
     const limit = Math.max(1, Math.min(200, Number.parseInt(String(req.query.limit || "100"), 10) || 100));
     const offset = Math.max(0, Math.min(1_000_000, Number.parseInt(String(req.query.offset || "0"), 10) || 0));
-    return res.json(await readStatsSnapshot(req, ctx, ({ db, creator }) => readManualFinancialTransactionScan({ db, creator, limit, offset, cursor: req.query.cursor || null })));
+    return res.json(await readStatsSnapshot(req, ctx, ({ db, creator }) =>
+      require("../services/operational-command-service").withOperationView(db, ctx.creator.agencyId, ctx.creator.id, "financial",
+        () => readManualFinancialTransactionScan({ db, creator, limit, offset, cursor: req.query.cursor || null }))));
   } catch (error) {
     console.error("[stats/financial-transaction-scan] failed:", error);
     return res.status(Number(error?.status) || 500).json({ ok: false, code: error?.code || "FINANCIAL_TRANSACTION_SCAN_READ_FAILED", error: error?.message || "Failed" });
@@ -439,7 +445,9 @@ router.get("/creators/:creatorId/campaign-scan", requireCampaignReadVersion, asy
     if (!requireEarningsPermission(res, ctx.member)) return;
     const limit = Math.max(1, Math.min(200, Number.parseInt(String(req.query.limit || "100"), 10) || 100));
     const offset = Math.max(0, Math.min(1_000_000, Number.parseInt(String(req.query.offset || "0"), 10) || 0));
-    return res.json(await readStatsSnapshot(req, ctx, ({ db, creator }) => readManualCampaignScan({ db, creator, limit, offset, cursor: req.query.cursor || null })));
+    return res.json(await readStatsSnapshot(req, ctx, ({ db, creator }) =>
+      require("../services/operational-command-service").withOperationView(db, ctx.creator.agencyId, ctx.creator.id, "campaign",
+        () => readManualCampaignScan({ db, creator, limit, offset, cursor: req.query.cursor || null }))));
   } catch (error) {
     console.error("[stats/campaign-scan] failed:", error);
     return res.status(Number(error?.status) || 500).json({ ok: false, code: error?.code || "CAMPAIGN_SCAN_READ_FAILED", error: error?.message || "Failed" });

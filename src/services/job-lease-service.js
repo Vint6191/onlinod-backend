@@ -619,7 +619,17 @@ async function sweepExpiredLeases(now = null, { agencyId = null, limit = 25 } = 
   });
   let changed = 0;
   for (const candidate of rows) {
-    if (await expireObservedLease(prisma, candidate)) changed += 1;
+    try {
+      if (await expireObservedLease(prisma, candidate)) changed += 1;
+    } catch (error) {
+      if (candidate.jobKey !== "vault_unsorted_scan") throw error;
+      // The entire failed root is rolled back. Keep this row eligible for
+      // maintenance, without aborting a claim for an unrelated collector.
+      require("./runtime-diagnostic-log").emitRuntimeDiagnostic("vault expiry deferred", candidate.id, {
+        agencyId: candidate.agencyId, creatorId: candidate.creatorId, jobId: candidate.id,
+        errorCode: "VAULT_EXPIRY_ROLLED_BACK",
+      });
+    }
   }
   return changed;
 }
@@ -629,8 +639,31 @@ async function sweepExpiredLeases(now = null, { agencyId = null, limit = 25 } = 
 const EXPIRY_JOB_BUDGET = Object.freeze({ maxWait: 1500, timeout: 5000, deadlineMs: 7000,
   lockTimeoutMs: 1000, statementTimeoutMs: 3000, maxAttempts: 1 });
 
+const vaultOwner = require("./vault-catalog-authority");
+
+// Caller holds the catalog lock followed by the job lock. Ambiguous legacy
+// groups stay intact for an explicit operator cancellation. A superseded
+// job must never project failure or erase the current owner's staging.
+async function retireForeignVaultJob(db, job, now) {
+  const identity = await vaultOwner.catalogIdentity(db, job);
+  const ambiguous = identity.status === "AMBIGUOUS";
+  if (ambiguous && job.status !== "CLAIMED") return false;
+  const result = await db.jobInstance.updateMany({
+    where: { id: job.id, agencyId: job.agencyId, creatorId: job.creatorId, jobKey: job.jobKey,
+      status: job.status, leaseRevision: job.leaseRevision },
+    data: {
+      ...(ambiguous ? { status: "SCHEDULED", nextRunAt: now, lastError: "VAULT_CATALOG_OWNER_CONFLICT" }
+        : { status: "CANCELLED", completedAt: now, lastError: "VAULT_CATALOG_SUPERSEDED" }),
+      claimedAt: null, claimedByDeviceId: null, leaseTokenHash: null, workId: null, leaseUntil: null,
+      leaseRevision: { increment: 1 },
+    },
+  });
+  return result.count === 1;
+}
+
 async function expireObservedLease(db, candidate, { background = false } = {}) {
   return runRootCommit(db, async ({ tx }) => {
+    if (candidate.jobKey === "vault_unsorted_scan") await vaultOwner.lockCatalog(tx, candidate);
     await require("./sfs-mutation-authority-service").lockSfsJobMutation(tx,candidate);
     const locked = typeof tx.$queryRawUnsafe === "function"
       ? (await tx.$queryRawUnsafe('SELECT * FROM "JobInstance" WHERE "id"=$1 FOR UPDATE SKIP LOCKED', candidate.id))?.[0]
@@ -639,6 +672,8 @@ async function expireObservedLease(db, candidate, { background = false } = {}) {
     if (!locked || locked.status !== "CLAIMED" || locked.leaseRevision !== candidate.leaseRevision
         || (locked.leaseUntil && new Date(locked.leaseUntil) > currentNow)) return false;
     const job = locked;
+    if (job.jobKey === "vault_unsorted_scan" && !await vaultOwner.ownsCatalog(tx, job))
+      return retireForeignVaultJob(tx, job, currentNow);
     if (job.jobKey === "fetch_campaigns") await enterCampaignBoundedExecution({ db: tx });
     const completionAccepted = leaseDriverContinuation(job.continuation).driverPhase === "complete";
     // Accepted work no longer consumes provider execution attempts. Its next
@@ -659,7 +694,7 @@ async function expireObservedLease(db, candidate, { background = false } = {}) {
     }
     if (!completionAccepted) await recordJobFailure({ db: tx, job, error: "lease expired", terminal, retryAfterAt: retryAt });
     return true;
-  }, { profile: "JOB_COMPLETION", ...(background ? EXPIRY_JOB_BUDGET : {}),
+  }, { profile: "JOB_COMPLETION", ...(background || candidate.jobKey === "vault_unsorted_scan" ? EXPIRY_JOB_BUDGET : {}),
     authority: { kind: "JOB_LEASE_EXPIRY", agencyId: candidate.agencyId, creatorId: candidate.creatorId } });
 }
 
@@ -671,6 +706,8 @@ async function claimJob({ userId, deviceId, leaseMs, jobKeys, excludedCreatorIds
   const creatorIds = await scopedCreatorIds({ device, member, now });
   if (!creatorIds.length) return { job: null, reason: "no-creators-visible" };
   let allowedJobKeys = filterClaimableDesktopJobKeys(jobKeys);
+  if (capabilities?.vaultTraversalAuthorityV1 !== true)
+    allowedJobKeys = allowedJobKeys.filter(key => key !== "vault_unsorted_scan");
   // Campaign causal-v1 is an explicit wire capability. A Desktop that does not
   // advertise it must never receive fetch_campaigns from a bridge-capable Backend.
   // Unknown claim fields are stripped by old Backends, so new Desktop -> old Backend
@@ -803,6 +840,9 @@ async function claimJob({ userId, deviceId, leaseMs, jobKeys, excludedCreatorIds
           ...(String(candidate.jobKey || "") === "fetch_campaigns" ? { campaignResumablePaginationVersion: 1, campaignFreshnessCoverageVersion: 1, campaignOrderIndependentTraversalVersion: 1, campaignSegmentedFairTraversalVersion: 1, campaignFrontierSchedulingVersion: 1, campaignDirectoryReuseVersion: 1 } : {}),
         },
       } : {}),
+      ...(candidate.jobKey === "vault_unsorted_scan" ? {
+        params: { ...object(candidate.params), vaultTraversalAuthorityVersion: 1 },
+      } : {}),
       ...(reuseContinuation ? { continuation: reuseContinuation } : {}),
     };
     const claimWork = async (db) => {
@@ -826,6 +866,7 @@ async function claimJob({ userId, deviceId, leaseMs, jobKeys, excludedCreatorIds
         const admission = await fanDataRefreshClaimAvailable(db, candidate.creatorId, candidate);
         if (!admission.available) return { __fanDataRefreshCapacityBlocked: true, ...admission };
       }
+      if (candidate.jobKey === "vault_unsorted_scan") await vaultOwner.lockCatalog(db, candidate);
       if (typeof db.$queryRawUnsafe === "function") {
         const locked = (await db.$queryRawUnsafe('SELECT * FROM "JobInstance" WHERE "id"=$1 FOR UPDATE', candidate.id))?.[0];
         // Admission and claim data were derived from the observed candidate.
@@ -838,6 +879,20 @@ async function claimJob({ userId, deviceId, leaseMs, jobKeys, excludedCreatorIds
       // Recheck paid access and telemetry and construct a full lease only now.
       const billing = await assertJobBillingAccess({ db, job: candidate, recoveryCapable: capabilities?.billingRecoveryLeaseV1 === true, financialRecoveryCapable: capabilities?.billingFinancialRecoveryV1 === true });
       const claimNow = billing.now;
+      if (candidate.jobKey === "vault_unsorted_scan" && !await vaultOwner.ownsCatalog(db, candidate)) {
+        await retireForeignVaultJob(db, candidate, claimNow);
+        return { __vaultOwnerConflict: true };
+      }
+      if (candidate.jobKey === "vault_unsorted_scan" && candidate.params?.mode === "full"
+          && !candidate.params.catalogGeneration && candidate.continuation) {
+        // A pre-upgrade job has no stagedCount. Do not ask a device to
+        // continue a truncated full scan, especially a publication-only lease.
+        const pages = require("./vault-page-authority");
+        if (!(await pages.verifyStaging(db, candidate)).valid) {
+          await pages.failStaging(db, candidate, claimNow);
+          return { __vaultStagingIncomplete: true };
+        }
+      }
       if (INITIAL_ORDERED_JOB_KEYS.has(candidate.jobKey)) {
         const fresh = await loadInitialCollectionAdmission({ db, creatorIds: [candidate.creatorId], now: claimNow });
         initialAdmission.set(candidate.creatorId, fresh.get(candidate.creatorId));
@@ -949,6 +1004,14 @@ async function claimJob({ userId, deviceId, leaseMs, jobKeys, excludedCreatorIds
       }
       throw error;
     }
+    if (claimed?.__vaultStagingIncomplete) {
+      scan.wait("vault-catalog-staging-incomplete");
+      continue;
+    }
+    if (claimed?.__vaultOwnerConflict) {
+      scan.wait("vault-catalog-owner-conflict");
+      continue;
+    }
     if (claimed?.__automationPaused) {
       scan.wait("automation-paused");
       pausedAutomationJobs.push({ creatorId: candidate.creatorId, jobKey: candidate.jobKey });
@@ -1016,6 +1079,7 @@ async function requireLease({ jobId, userId, deviceId, leaseToken, leaseRevision
         ? CAMPAIGN_DIRECTORY_DISCOVERY_CLAIM_LOCK_KEY : null;
     if (key) await lockDbAdvisoryXact({ db, key, mode: "shared" });
   }
+  if (lock && job.jobKey === "vault_unsorted_scan") await vaultOwner.lockCatalog(db, job);
   // Authority/member lock precedes the JobInstance lock. Reading time before
   // either wait would allow an already-expired lease to pass the mutation CAS.
   if (lock && typeof db.$queryRawUnsafe === "function") {
@@ -1035,6 +1099,8 @@ async function requireLease({ jobId, userId, deviceId, leaseToken, leaseRevision
   if (!tokenMatches(leaseToken, job.leaseTokenHash)) throw new JobLeaseError("JOB_LEASE_STALE", "Job lease token is stale");
   if (!Number.isInteger(leaseRevision) || job.leaseRevision !== leaseRevision) throw new JobLeaseError("JOB_LEASE_REVISION_STALE", "Job lease revision is stale");
   if (!allowExpired && (!job.leaseUntil || job.leaseUntil.getTime() <= now.getTime())) throw new JobLeaseError("JOB_LEASE_EXPIRED", "Job lease expired");
+  if (lock && job.jobKey === "vault_unsorted_scan" && !await vaultOwner.ownsCatalog(db, job))
+    throw new JobLeaseError("JOB_LEASE_STALE", "Vault catalog owner changed");
   // Normalize in memory before any lease/result service consumes this job. This
   // protects side effects from legacy execute->execute nesting even before the
   // next durable checkpoint rewrites the database row in canonical form.
@@ -1208,7 +1274,7 @@ async function issueFanObservationToken({ jobId, userId, deviceId, leaseToken, l
   });
 }
 
-async function renewLease({ jobId, userId, deviceId, leaseToken, leaseRevision, leaseMs, workId, progress, continuation }) {
+async function renewLease({ jobId, userId, deviceId, leaseToken, leaseRevision, leaseMs, workId, progress, continuation, vaultTraversalAuthorityV1 }) {
   const outcome = await leaseCommit({ jobId, userId, deviceId, leaseToken, leaseRevision }, async (tx, { job, now }) => {
   if (job.jobKey === "fetch_campaigns") await enterCampaignBoundedExecution({ db: tx });
   const completionAccepted = leaseDriverContinuation(job.continuation).driverPhase === "complete";
@@ -1238,6 +1304,37 @@ async function renewLease({ jobId, userId, deviceId, leaseToken, leaseRevision, 
     leaseUntil: new Date(now.getTime() + leaseDuration(leaseMs)),
   };
   if (workId !== undefined) data.workId = clean(workId, 200) || job.workId;
+  // A keepalive has no page evidence. Even a delayed legacy heartbeat
+  // carrying an obsolete position can only extend this lease.
+  if (job.jobKey === "vault_unsorted_scan") {
+    progress = undefined;
+    continuation = undefined;
+    if (job.params?.vaultTraversalAuthorityVersion !== 1) {
+      // A pre-upgrade lease can outlive the deployment. An old worker would
+      // otherwise renew forever without being able to submit a fenced page.
+      if (vaultTraversalAuthorityV1 !== true) {
+        const released = await tx.jobInstance.updateMany({
+          where: { id: job.id, status: "CLAIMED", claimedByDeviceId: deviceId, leaseTokenHash: tokenHash, leaseRevision },
+          data: { status: "SCHEDULED", nextRunAt: now, claimedAt: null, claimedByDeviceId: null, leaseUntil: null,
+            leaseTokenHash: null, leaseRevision: { increment: 1 }, workId: null },
+        });
+        if (!released.count) throw new JobLeaseError("JOB_LEASE_STALE", "Vault lease already changed");
+        return { vaultUpgradeRequired: true };
+      }
+      data.params = { ...object(job.params), vaultTraversalAuthorityVersion: 1 };
+    }
+    const source = leaseDriverContinuation(job.continuation);
+    const cursor = source.driverPhase === "complete" ? source.result : source.jobContinuation;
+    if (job.params?.mode === "full" && cursor && cursor.stagedCount === undefined) {
+      const pages = require("./vault-page-authority");
+      const proof = await pages.verifyStaging(tx, job);
+      if (!proof.valid) return pages.failStaging(tx, job, now);
+      // Only the server may adopt an unambiguous legacy source position.
+      if (source.driverPhase === "execute") data.continuation = {
+        ...source, jobContinuation: { ...cursor, stagedCount: proof.count },
+      };
+    }
+  }
   const normalizedProgress = safeProgress(progress);
   if (normalizedProgress && !completionAccepted) data.progress = normalizedProgress;
   // Once accepted, the completion descriptor belongs to the server. A legacy
@@ -1268,12 +1365,18 @@ async function renewLease({ jobId, userId, deviceId, leaseToken, leaseRevision, 
       });
     }
     const updated = await tx.jobInstance.findUnique({ where: { id: job.id } });
-    return { superseded: false, updated };
+    return { superseded: false, updated, now };
   }, { nowait: true, extending: true });
 
+  if (outcome.vaultUpgradeRequired) throw new JobLeaseError("JOB_LEASE_STALE", "Vault worker upgrade required");
+  if (outcome.vaultStagingFailure) require("./vault-page-authority").assertPublishedState(outcome);
   if (outcome.superseded) throw new JobLeaseError("JOB_SUPERSEDED", "Notification full scan was superseded by existing history", 409);
   const updated = outcome.updated;
   return {
+    ...(updated.jobKey === "vault_unsorted_scan" ? {
+      vaultTraversalAuthorityVersion: 1,
+      retryAfterMs: require("./vault-page-authority").remaining(updated.continuation, outcome.now),
+    } : {}),
     id: updated.id,
     status: updated.status,
     leaseUntil: updated.leaseUntil,
@@ -1299,6 +1402,38 @@ async function progressJob({ jobId, userId, deviceId, leaseToken, leaseRevision,
     if (leaseDriverContinuation(job.continuation).driverPhase === "complete") {
       return { id: job.id, status: job.status, leaseUntil: job.leaseUntil, leaseRevision: job.leaseRevision,
         progress: job.progress, continuation: job.continuation, sideEffect: { staleProgress: true, completionAccepted: true } };
+    }
+
+    if (job.jobKey === "vault_unsorted_scan") {
+      if (expectedContinuation === undefined)
+        throw new JobLeaseError("VAULT_CHECKPOINT_REQUIRED", "Vault progress requires the source position", 409);
+      const delay = require("./vault-page-authority").remaining(job.continuation, now);
+      if (delay || !isDeepStrictEqual(leaseDriverContinuation(job.continuation), leaseDriverContinuation(expectedContinuation))) {
+        return { id: job.id, status: job.status, leaseUntil: job.leaseUntil, leaseRevision: job.leaseRevision,
+          progress: job.progress, continuation: job.continuation, sideEffect: { staleProgress: true, runAfterMs: delay } };
+      }
+      if (chunkResult == null) throw new JobLeaseError("VAULT_SOURCE_PAGE_REQUIRED", "Missing Vault source page", 409);
+      // requireLease holds both the owner and the job row until commit. If
+      // the fenced write fails, the page and every projection roll back too.
+      const effect = await applyJobChunk({ db: tx, job: { ...job, vaultPageNow: now }, deviceId, userId, chunkResult });
+      const checkpoint = effect.completeAfterCommit
+        ? { driverPhase: "complete", result: effect.completionResult, progress: effect.progress }
+        : { driverPhase: "execute", jobContinuation: effect.jobContinuationOverride };
+      let saved;
+      try {
+        saved = await tx.jobInstance.update({
+          where: { id: job.id, status: "CLAIMED", claimedByDeviceId: deviceId,
+            leaseTokenHash: tokenHash, leaseRevision, leaseUntil: { gt: now } },
+          data: { leaseUntil: nextLeaseUntil, workId: clean(workId, 200) || job.workId,
+            progress: effect.progress, continuation: checkpoint, lastProgressAt: now },
+        });
+      } catch (error) {
+        if (error?.code === "P2025") throw new JobLeaseError("JOB_LEASE_STALE", "Vault lease changed before checkpoint", 409);
+        throw error;
+      }
+      return { id: saved.id, status: saved.status, leaseUntil: saved.leaseUntil, leaseRevision: saved.leaseRevision,
+        progress: saved.progress, continuation: saved.continuation,
+        sideEffect: { kind: effect.kind, runAfterMs: effect.runAfterMs ?? 0 } };
     }
 
     if (job.jobKey === "catchup_notifications_scan" && notificationProgressIsStale(job, chunkResult, expectedContinuation)) {
@@ -1815,6 +1950,16 @@ async function completeJob({ jobId, userId, deviceId, leaseToken, leaseRevision,
 
   if (job.jobKey === "vault_unsorted_scan") {
     const completed = await phaseCommit(async (tx) => {
+      const descriptor = leaseDriverContinuation(job.continuation);
+      if (descriptor.driverPhase !== "complete" || !descriptor.result)
+        throw new JobLeaseError("VAULT_COMPLETION_REQUIRED", "Vault must reach the final committed page first", 409);
+      if (job.params?.mode === "full") {
+        const pages = require("./vault-page-authority");
+        const proof = await pages.verifyStaging(tx, job, descriptor.result);
+        if (!proof.valid) return pages.failStaging(tx, job, now);
+        job = { ...job, vaultStageProof: proof };
+      }
+      completionData.progress = job.progress;
       const updated = await tx.jobInstance.updateMany({ where: fenceWhere, data: completionData });
       if (!updated.count) throw new JobLeaseError("JOB_LEASE_STALE", "Job lease changed before completion");
       const sideEffect = await applyJobResult({ db: tx, job, deviceId, userId, result: result || {} });
@@ -1824,6 +1969,7 @@ async function completeJob({ jobId, userId, deviceId, leaseToken, leaseRevision,
     // not automatically start a creator-wide dialog discovery anymore. A dialog
     // recovery plan is scheduled only by the long-offline coverage detector or
     // by an explicit operator action.
+    require("./vault-page-authority").assertPublishedState(completed);
     return completed;
   }
 
@@ -1864,7 +2010,8 @@ async function failJob({ jobId, userId, deviceId, leaseToken, leaseRevision, wor
     return { staleFailure: true, completionRequired: true, id: job.id, status: job.status,
       continuation: job.continuation, progress: job.progress };
   }
-  if (expectedContinuation !== undefined && !isDeepStrictEqual(leaseDriverContinuation(job.continuation), leaseDriverContinuation(expectedContinuation))) {
+  if ((job.jobKey === "vault_unsorted_scan" && job.params?.vaultTraversalAuthorityVersion === 1 && expectedContinuation === undefined)
+      || (expectedContinuation !== undefined && !isDeepStrictEqual(leaseDriverContinuation(job.continuation), leaseDriverContinuation(expectedContinuation)))) {
     return { staleFailure: true, id: job.id, status: job.status, continuation: job.continuation };
   }
   const errorText = clean(error, 2000) || "unknown error";

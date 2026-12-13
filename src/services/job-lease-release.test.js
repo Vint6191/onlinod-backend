@@ -438,6 +438,28 @@ test("live progress preserves dialog diagnostics without rewriting continuation"
 });
 
 
+function vaultOwnershipFixture(job) {
+  let locked = false;
+  return {
+    async $executeRawUnsafe(sql, key) {
+      if (sql === "SET CONSTRAINTS ALL IMMEDIATE") return 1;
+      assert.match(sql, /pg_advisory_xact_lock/);
+      assert.deepEqual(JSON.parse(key), ["vault-catalog-v1", job.agencyId, job.creatorId]);
+      locked = true;
+      return 1;
+    },
+    async $queryRawUnsafe(sql, agencyId, creatorId) {
+      if (sql.includes('FROM "VaultCatalogOwner"')) {
+        assert.equal(locked, true);
+        assert.deepEqual([agencyId, creatorId], [job.agencyId, job.creatorId]);
+        return [{ generation: "legacy:" + job.id, jobId: job.id, decisionRevision: "1", status: "ACTIVE" }];
+      }
+      if (sql.includes("clock_timestamp")) return [{authorityNow:new Date()}];
+      throw new Error("Unexpected Vault fixture query: " + sql);
+    },
+  };
+}
+
 test("progress checkpoint uses bounded transaction options and reuses update result", async () => {
   const token = "lease-token";
   const now = new Date();
@@ -451,6 +473,7 @@ test("progress checkpoint uses bounded transaction options and reuses update res
   let findUniqueCalls = 0;
   let updateCalls = 0;
   const db = {
+    ...vaultOwnershipFixture(job),
     workerDevice: { findUnique: async () => ({ id: "device-1", userId: "user-1", agencyId: "agency-1" }) },
     agencyMember: { findFirst: async () => ({ id: "member-1" }) },
     jobInstance: {
@@ -473,7 +496,7 @@ test("progress checkpoint uses bounded transaction options and reuses update res
   };
   const { progressJob } = loadService({
     db,
-    applyJobChunk: async () => ({ jobContinuationOverride: { offset: 80 } }),
+    applyJobChunk: async () => ({ jobContinuationOverride: { offset: 80 }, progress: { current: 80 } }),
   });
   const result = await progressJob({
     jobId: job.id,
@@ -485,6 +508,7 @@ test("progress checkpoint uses bounded transaction options and reuses update res
     workId: "work-next",
     progress: { current: 80 },
     continuation: { driverPhase: "execute", jobContinuation: { offset: 80 } },
+    expectedContinuation: job.continuation,
     chunkResult: { kind: "vault_unsorted_media_page" },
   });
   assert.equal(transactionOptions.isolationLevel, "ReadCommitted");
@@ -568,6 +592,7 @@ test("vault completion keeps publication fenced with a longer bounded transactio
   let transactionOptions = null;
   let appliedInsideTransaction = false;
   const db = {
+    ...vaultOwnershipFixture(job),
     workerDevice: { findUnique: async () => ({ id: "device-1", userId: "user-1", agencyId: "agency-1" }) },
     agencyMember: { findFirst: async () => ({ id: "member-1" }) },
     jobInstance: {
@@ -626,6 +651,8 @@ test("daily catalog completion does not auto-start dialog discovery", async () =
   };
   let dailyCalls = 0;
   const db = {
+    ...vaultOwnershipFixture(job),
+    mediaLibraryScanItem: { count: async ({where}) => { assert.equal(where.jobId, job.id); return 2_017; } },
     workerDevice: { findUnique: async () => ({ id: "device-1", userId: "user-1", agencyId: "agency-1" }) },
     agencyMember: { findFirst: async () => ({ id: "member-1" }) },
     jobInstance: {
@@ -634,7 +661,7 @@ test("daily catalog completion does not auto-start dialog discovery", async () =
     },
     $transaction: async (callback) => callback(db),
   };
-  const acceptedResult = { mode: "full", scanned: 2_017 };
+  const acceptedResult = { mode: "full", scanned: 2_017, stagedCount: 2_017 };
   job.continuation.result = acceptedResult;
   const { completeJob } = loadService({
     db,

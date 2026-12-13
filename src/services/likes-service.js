@@ -912,7 +912,7 @@ async function listLikes({ agencyId, creatorId, search = "", state = null, offse
       moduleQueue("TOTAL"),
     ]),
     sessionWriteWorkerCount({ agencyId, creatorId, now, db }),
-    db.jobInstance.findFirst({ where: { agencyId, creatorId, jobKey: LIKES_DISCOVERY_JOB_KEY }, orderBy: { createdAt: "desc" }, select: { id: true, status: true, progress: true, lastError: true, createdAt: true, completedAt: true } }),
+    require("./automation-screen-revision").discoveryJob(db, agencyId, creatorId, "likes_discover"),
   ]);
   return {
     ok: true, creatorId, control, settings,
@@ -922,6 +922,7 @@ async function listLikes({ agencyId, creatorId, search = "", state = null, offse
       candidates: metrics[0], eligible: readyCount, queued: metrics[1], claimed: metrics[2], running: metrics[3],
       queueTotal: metrics[8], likedToday: metrics[4], likedThisMonth: metrics[5], failed: metrics[6], skipped: metrics[7],
     },
+    discoveryRevision: require("./automation-screen-revision").discoveryScreen(creatorId, "likes_discover", lastJob).revision,
     items: await require("./automation-status-service").presentCandidateDeliveries(db,agencyId,creatorId,"likes",publicItems), count, offset, nextOffset: offset + publicItems.length, hasMore: offset + publicItems.length < count,
   };
 }

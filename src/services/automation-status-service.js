@@ -74,14 +74,21 @@ function queueStateWhere(status, now) {
 // Keep the candidate decision (e.g. BLOCKED) separate from its delivery.
 async function presentCandidateDeliveries(db, agencyId, creatorId, moduleKey, items) {
   const ids = [...new Set(items.map(item=>item.latestDeliveryId).filter(Boolean))];
-  if (!ids.length) return items.map(item=>({...item,latestDeliveryPresentation:null}));
+  const { candidateScreen } = require("./automation-screen-revision");
+  const present = (item, owner, now) => ({
+    ...item,
+    expectedRevision: candidateScreen(creatorId, moduleKey, item, owner).revision,
+    latestDeliveryPresentation: owner ? deliveryPresentation(owner,now) : null,
+  });
+  if (!ids.length) return items.map(item=>present(item, null));
   const rows = await db.automationDelivery.findMany({
     where:{agencyId,creatorId,moduleKey,originKind:"AUTOMATION",id:{in:ids}},
     select:{id:true,actionType:true,status:true,notBefore:true,claimUntil:true,failureCode:true,
+      leaseRevision:true,generation:true,writeCommitRevision:true,
       failureCategory:true,writeCommitAt:true,updatedAt:true,payload:true,result:true},
   });
   const now = await serverTime(db);
-  const byId = new Map(rows.map(row=>[row.id,deliveryPresentation(row,now)]));
-  return items.map(item=>({...item, latestDeliveryPresentation:byId.get(item.latestDeliveryId) || null}));
+  const byId = new Map(rows.map(row=>[row.id,row]));
+  return items.map(item=>present(item, byId.get(item.latestDeliveryId), now));
 }
 module.exports = {serverTime,deliveryPresentation,queueStateWhere,presentCandidateDeliveries};

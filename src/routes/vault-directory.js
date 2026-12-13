@@ -124,7 +124,11 @@ router.post("/:creatorId/unsorted/cancel", vaultManagementRequired, async (req, 
 });
 
 router.get("/:creatorId/never-used", async (req, res) => {
-  try { return res.json(await getNeverUsedPipelineState({ agencyId: req.auth.agencyId, creatorId: req.params.creatorId })); }
+  try {
+    const scope = { agencyId: req.auth.agencyId, creatorId: req.params.creatorId };
+    return res.json(await require("../services/operational-command-service").withOperationView(
+      require("../prisma"), scope.agencyId, scope.creatorId, ["vault", "dialog"], () => getNeverUsedPipelineState(scope)));
+  }
   catch (error) { return sendError(res, error, "VAULT_NEVER_USED_PIPELINE_FAILED"); }
 });
 

@@ -24,6 +24,7 @@ const { emitRuntimeDiagnostic, diagnosticError } = require("../services/runtime-
 const router = express.Router();
 
 const JOB_SERVER_CAPABILITIES = Object.freeze({
+  vaultTraversalAuthorityV1: true,
   creatorEventDrivenSyncV2: true,
   campaignCausalObservationV1: true,
   campaignServerFanRefreshV1: true,
@@ -92,7 +93,7 @@ function leaseError(res, error) {
     observeLeaseRejection(res, error);
     return res.status(error.status).json({ ok: false, code: error.code, error: error.message, retryable: false });
   }
-  if (error instanceof JobLeaseError || error instanceof CampaignTraversalError || error instanceof FinancialReceiptError || (error?.status===409 && String(error?.code || "").startsWith("NOTIFICATION_FRONTIER_"))) {
+  if (error instanceof JobLeaseError || error instanceof CampaignTraversalError || error instanceof FinancialReceiptError || (error?.status===409 && /^(NOTIFICATION_FRONTIER_|VAULT_)/.test(String(error?.code || "")))) {
     observeLeaseRejection(res, error);
     if (error.retryAfterMs) res.set("Retry-After", String(Math.max(1, Math.ceil(error.retryAfterMs / 1000))));
     return res.status(error.status || 409).json({
@@ -130,6 +131,7 @@ const claimSchema = z.object({
   // per-dialog jobs that belong to the batch pipeline.
   dialogDiscoveryOnly: z.boolean().optional(),
   capabilities: z.object({
+    vaultTraversalAuthorityV1: z.boolean().optional().default(false),
     dialogTargetedReconciliationV1: z.boolean().optional().default(false),
     legacyStorageRetirementV1: z.boolean().optional().default(false),
     campaignCausalObservationV1: z.boolean().optional().default(false),
@@ -152,6 +154,7 @@ const claimSchema = z.object({
 });
 
 const leaseMutationSchema = z.object({
+  vaultTraversalAuthorityV1: z.boolean().optional(),
   deviceId: deviceSchema,
   leaseToken: tokenSchema,
   leaseRevision: leaseRevisionSchema,
@@ -253,6 +256,7 @@ router.post("/:id/lease/renew", async (req, res, next) => {
   try {
     const input = leaseMutationSchema.parse(req.body);
     const lease = await renewLease({
+      vaultTraversalAuthorityV1: input.vaultTraversalAuthorityV1,
       jobId: req.params.id,
       userId: actorUserId(req),
       deviceId: input.deviceId,

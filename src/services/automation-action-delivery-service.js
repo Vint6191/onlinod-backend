@@ -2054,7 +2054,11 @@ async function listActionDeliveries({ db = prisma, finishedAt = null, agencyId, 
     db.automationDelivery.count({ where }),
   ]);
   await projectBumpPotentialEffects(db, items);
-  for (const item of items) item.presentation = deliveryPresentation(item,now);
+  const { deliveryScreen } = require("./automation-screen-revision");
+  for (const item of items) {
+    item.expectedRevision = deliveryScreen(item.creatorId, item).revision;
+    item.presentation = deliveryPresentation(item,now);
+  }
   return { ok: true, items, count, offset: skip, nextOffset: skip + items.length, hasMore: skip + items.length < count };
 }
 

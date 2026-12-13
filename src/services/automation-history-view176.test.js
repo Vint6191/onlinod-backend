@@ -32,7 +32,7 @@ function fixture() {
   }};
   const module={exports:{}};
   vm.runInNewContext(fs.readFileSync(require.resolve('./automation-action-delivery-service'),'utf8'),{
-    module,exports:module.exports,console,require:name=>name==='../prisma'?prisma:name==='node:crypto'||name==='./bump-potential-effect-service'||name==='./automation-result-filters'||name==='./automation-search'||name==='./automation-status-service'||name==='./automation-delivery-statuses'?require(name):{},
+    module,exports:module.exports,console,require:name=>name==='../prisma'?prisma:name==='node:crypto'||name==='./bump-potential-effect-service'||name==='./automation-result-filters'||name==='./automation-search'||name==='./automation-screen-revision'||name==='./automation-status-service'||name==='./automation-delivery-statuses'?require(name):{},
   });
   return {read:input=>module.exports.listActionDeliveries({agencyId:'agency',creatorIds:['a'],...input}),calls};
 }
@@ -41,6 +41,8 @@ test('history applies terminal statuses and authorized scope before paging/count
   const {read,calls}=fixture();
   const first=await read({view:'history',limit:2});
   assert.deepEqual(first.items.map(row=>row.status),['CANCELED','SKIPPED']);
+  for (const item of first.items) assert.match(item.expectedRevision, /^[a-f0-9]{64}$/);
+  assert.notEqual(first.items[0].expectedRevision, first.items[1].expectedRevision);
   assert.equal(first.count,4);assert.equal(first.hasMore,true);assert.equal(first.nextOffset,2);
   const second=await read({view:'history',offset:first.nextOffset,limit:2});
   assert.deepEqual(second.items.map(row=>row.status),['FAILED','COMPLETED']);assert.equal(second.hasMore,false);

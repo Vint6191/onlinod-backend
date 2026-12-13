@@ -72,8 +72,27 @@ function dbFixture({
     return rows;
   }
 
+  // These fixtures predate VaultCatalogOwner. Read their original job
+  // and snapshot data only after locking this exact transaction and scope.
+  const { currentCommitContext } = require("./db-commit-kernel");
+  const catalogLocks = new WeakSet();
   return commitDatabaseFixture({
+    async $executeRawUnsafe(sql, ...params) {
+      if (sql === "SET CONSTRAINTS ALL IMMEDIATE") { assert.deepEqual(params, []); return 0; }
+      assert.equal(sql, "SELECT pg_advisory_xact_lock(hashtext($1))");
+      assert.deepEqual(params, [JSON.stringify(["vault-catalog-v1", "agency-1", "creator-1"])]);
+      const context = currentCommitContext();
+      assert.ok(context?.tx);
+      catalogLocks.add(context.tx);
+      return 1;
+    },
     async $queryRawUnsafe(sql, ...params) {
+      if (sql.includes('FROM "VaultCatalogOwner"')) {
+        assert.match(sql, /WHERE "agencyId"=\$1 AND "creatorId"=\$2/);
+        assert.deepEqual(params, ["agency-1", "creator-1"]);
+        assert.ok(catalogLocks.has(currentCommitContext()?.tx));
+        return [];
+      }
       if (sql.includes('FROM "DialogScanState"')) {
         const [agency,creator,selection,generation,startedAt] = params;
         assert.equal(agency,"agency-1"); assert.equal(creator,"creator-1");
@@ -171,6 +190,7 @@ function dbFixture({
       async findMany(args) {
         if (args.where?.id?.in) return [{ id: "disc-job", params: { childMode: "initial" } }];
         if (args.where?.jobKey === "dialog_intelligence_scan") return dialogActiveJobs;
+        if (args.where?.jobKey === "vault_unsorted_scan") return unsortedActiveJob ? [unsortedActiveJob] : [];
         return [];
       },
       async findFirst(args) {

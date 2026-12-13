@@ -810,7 +810,7 @@ async function listSfs({ agencyId, creatorId, search = "", state = null, offset 
   const [items, count, ready, discovery, metricsRows] = await Promise.all([
     db.sfsTargetCandidate.findMany({ where, orderBy: [{ updatedAt: "desc" }, { discoveredAt: "desc" }], skip, take }),
     db.sfsTargetCandidate.count({ where }), sessionWriteWorkerCount({ agencyId, creatorId, db }),
-    db.jobInstance.findFirst({ where: { agencyId, creatorId, jobKey: { in: [SFS_DISCOVERY_JOB_KEY, SFS_TARGET_SCAN_JOB_KEY] } }, orderBy: { updatedAt: "desc" }, select: { id: true, jobKey: true, status: true, progress: true, lastError: true, createdAt: true, completedAt: true } }),
+    require("./automation-screen-revision").discoveryJob(db, agencyId, creatorId, "sfs_discover"),
     Promise.all([
       db.sfsTargetCandidate.count({ where: { agencyId, creatorId } }),
       db.sfsTargetCandidate.count({ where: { agencyId, creatorId, usedForever: true } }),
@@ -848,6 +848,7 @@ async function listSfs({ agencyId, creatorId, search = "", state = null, offset 
   return {
     ok: true, creatorId, control, settings, quotas, worker: { ready: ready > 0, readyDevices: ready }, discovery,
     metrics: { candidates, used, recoveryRequired, queued, running, commentsToday, likesToday, targetsToday, targetsMonth, failed, queueTotal },
+    discoveryRevision: require("./automation-screen-revision").discoveryScreen(creatorId, "sfs_discover", discovery).revision,
     items: await require("./automation-status-service").presentCandidateDeliveries(db,agencyId,creatorId,"sfs",decisionRows),
     count, offset: skip, nextOffset: skip + items.length, hasMore: skip + items.length < count,
   };

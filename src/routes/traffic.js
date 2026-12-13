@@ -15,10 +15,16 @@ function input(req) {
     rangeKey: req.query.range || "all", limit: Number(req.query.limit || 100), offset: Number(req.query.offset || 0), after: req.query.after || "",
     onlyPaying: ["true", "1"].includes(String(req.query.onlyPaying || req.query.paying || "").toLowerCase()) };
 }
-function read(fn) { return async (req,res) => {
-  try { await requireProductCreator(req, req.params.creatorId); return res.json(await fn(input(req))); }
+function read(fn, family) { return async (req,res) => {
+  try {
+    await requireProductCreator(req, req.params.creatorId);
+    const load = () => fn(input(req));
+    const result = family ? await require("../services/operational-command-service").withOperationView(
+      require("../prisma"), req.auth.agencyId, req.params.creatorId, family, load) : await load();
+    return res.json(result);
+  }
   catch (error) { return res.status(error.status || 500).json({ ok: false, code: error.code || "TRAFFIC_READ_FAILED", error: error.message }); }
 }; }
-router.get("/creators/:creatorId/overview", read(getTrafficOverview));
+router.get("/creators/:creatorId/overview", read(getTrafficOverview, "traffic_refresh"));
 router.get("/creators/:creatorId/sources/:sourceId/members", read(getTrafficSourceMembers));
 module.exports = router;

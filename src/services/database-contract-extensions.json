@@ -1,5 +1,5 @@
 {
-  "version": "nod_current_v55_job_admission_fairness",
+  "version": "nod_current_v56_vault_catalog_owner",
   "migrations": [
     {
       "migration": "20261014000000_notification_source_ledger",
@@ -248,6 +248,10 @@
     {
       "migration": "20261213150000_job_admission_fairness",
       "checksum": "cafb7935e4bb17f8601fedfd1624cdcc2ca5d695a381b45b196b34a57d414deb"
+    },
+    {
+      "migration": "20261213170000_vault_catalog_owner",
+      "checksum": "f89e6c60530bd0f8ecbb2059f38fba052bc76c741eb2770fe59521f8261aad10"
     }
   ],
   "extension": {
@@ -510,6 +514,10 @@
       },
       {
         "name": "JobClaimScanCursor",
+        "persistence": "p"
+      },
+      {
+        "name": "VaultCatalogOwner",
         "persistence": "p"
       }
     ],
@@ -6041,6 +6049,62 @@
         "udt_name": "jsonb",
         "is_nullable": "NO",
         "column_default": null
+      },
+      {
+        "table": "VaultCatalogOwner",
+        "name": "agencyId",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "VaultCatalogOwner",
+        "name": "creatorId",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "VaultCatalogOwner",
+        "name": "generation",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "VaultCatalogOwner",
+        "name": "jobId",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "VaultCatalogOwner",
+        "name": "decisionRevision",
+        "data_type": "bigint",
+        "udt_name": "int8",
+        "is_nullable": "NO",
+        "column_default": "1"
+      },
+      {
+        "table": "VaultCatalogOwner",
+        "name": "status",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "VaultCatalogOwner",
+        "name": "decidedAt",
+        "data_type": "timestamp without time zone",
+        "udt_name": "timestamp",
+        "is_nullable": "NO",
+        "column_default": "(clock_timestamp() AT TIME ZONE 'UTC'::text)"
       }
     ],
     "enums": [],
@@ -8578,6 +8642,38 @@
         "deferrable": false,
         "deferred": false,
         "definition": "PRIMARY KEY (\"agencyId\", \"deviceId\", mode)"
+      },
+      {
+        "table": "VaultCatalogOwner",
+        "name": "VaultCatalogOwner_agencyId_fkey",
+        "type": "f",
+        "deferrable": false,
+        "deferred": false,
+        "definition": "FOREIGN KEY (\"agencyId\") REFERENCES \"Agency\"(id) ON DELETE CASCADE"
+      },
+      {
+        "table": "VaultCatalogOwner",
+        "name": "VaultCatalogOwner_creatorId_fkey",
+        "type": "f",
+        "deferrable": false,
+        "deferred": false,
+        "definition": "FOREIGN KEY (\"creatorId\") REFERENCES \"CreatorAccount\"(id) ON DELETE CASCADE"
+      },
+      {
+        "table": "VaultCatalogOwner",
+        "name": "VaultCatalogOwner_pkey",
+        "type": "p",
+        "deferrable": false,
+        "deferred": false,
+        "definition": "PRIMARY KEY (\"agencyId\", \"creatorId\")"
+      },
+      {
+        "table": "VaultCatalogOwner",
+        "name": "VaultCatalogOwner_status_check",
+        "type": "c",
+        "deferrable": false,
+        "deferred": false,
+        "definition": "CHECK ((status = ANY (ARRAY['ACTIVE'::text, 'PAUSED'::text, 'CANCELLED'::text, 'COMPLETED'::text, 'FAILED'::text])))"
       }
     ],
     "indexes": [
@@ -10423,6 +10519,15 @@
         "unique": true,
         "keys": "1 2 3",
         "options": "0 0 0",
+        "expressions": null,
+        "predicate": null
+      },
+      {
+        "table": "VaultCatalogOwner",
+        "name": "VaultCatalogOwner_pkey",
+        "unique": true,
+        "keys": "1 2",
+        "options": "0 0",
         "expressions": null,
         "predicate": null
       }

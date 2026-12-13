@@ -1,6 +1,7 @@
 "use strict";
 
 const prisma = require("../prisma");
+const { readOwner } = require("./vault-catalog-authority");
 
 const DAILY_VAULT_INTELLIGENCE_INTERVAL_MS = 24 * 60 * 60 * 1000;
 const DAILY_VAULT_INTELLIGENCE_SOURCE = "daily_vault_intelligence";
@@ -34,7 +35,7 @@ function historyControl(run) {
 }
 
 async function loadDailyVaultIntelligenceState({ agencyId, creatorId, db = prisma }) {
-  const [snapshot, latestDiscovery, latestCompletedDiscovery, activeDialogRun, activeCatalogJob] = await Promise.all([
+  const [snapshot, latestDiscovery, latestCompletedDiscovery, activeDialogRun, activeCatalogJob, owner] = await Promise.all([
     db.vaultUnsortedSnapshot.findUnique({
       where: { agencyId_creatorId: { agencyId, creatorId } },
       select: { payload: true, capturedAt: true, updatedAt: true },
@@ -62,6 +63,7 @@ async function loadDailyVaultIntelligenceState({ agencyId, creatorId, db = prism
       orderBy: { createdAt: "desc" },
       select: { id: true, status: true, createdAt: true, updatedAt: true },
     }),
+    typeof db.$queryRawUnsafe === "function" ? readOwner(db, { agencyId, creatorId }) : null,
   ]);
 
   const payload = object(snapshot?.payload);
@@ -86,10 +88,32 @@ async function loadDailyVaultIntelligenceState({ agencyId, creatorId, db = prism
     discoveryCompletedAt,
     historyControl: historyControl(latestDiscovery),
     catalogControl: {
-      state: clean(scan.status, 40).toUpperCase(),
-      at: scan.completedAt || snapshot?.updatedAt || null,
+      state: owner?.status || clean(scan.status, 40).toUpperCase(),
+      at: owner?.decidedAt || scan.completedAt || snapshot?.updatedAt || null,
+      decisionRevision: owner?.decisionRevision || "0",
     },
   };
+}
+
+// Optimistic daily reads are only a proposal. Validate the same decision
+// again under the catalog lock before inserting a job, even if a whole
+// cancellation window has elapsed while the caller was suspended.
+function catalogAdmission(state, now, intervalMs) {
+  if (!state.catalogCompletedAt || !state.discoveryCompletedAt) return "baseline_missing";
+  if (!isDue(state.catalogCompletedAt, now, intervalMs)) return "fresh";
+  if (state.catalogControl.state === "PAUSED") return "catalog_paused";
+  if (state.catalogControl.state === "CANCELLED" && !isDue(state.catalogControl.at, now, intervalMs))
+    return "catalog_cancelled_recently";
+  if (state.activeDialogRun) return "waiting_for_dialogs";
+  if (state.activeCatalogJob) return "already_in_flight";
+  return null;
+}
+
+async function revalidateDailyCatalog({ agencyId, creatorId, db, now, observation }) {
+  if (!observation) return "catalog_decision_changed";
+  const current = await loadDailyVaultIntelligenceState({ agencyId, creatorId, db });
+  return catalogAdmission(current, now, observation.intervalMs) ||
+    (current.catalogControl.decisionRevision !== observation.decisionRevision ? "catalog_decision_changed" : null);
 }
 
 async function ensureDailyVaultIntelligenceCycle({
@@ -143,21 +167,11 @@ async function ensureDailyVaultIntelligenceCycle({
   };
 
   if (catalogDue) {
-    const catalogCancelledRecently = state.catalogControl.state === "CANCELLED"
-      && !isDue(state.catalogControl.at, now, intervalMs);
-    if (state.catalogControl.state === "PAUSED") {
-      result.catalog = { created: false, reason: "catalog_paused" };
-    } else if (catalogCancelledRecently) {
-      result.catalog = { created: false, reason: "catalog_cancelled_recently" };
-    } else if (state.activeDialogRun) {
-      result.catalog = {
-        created: false,
-        reason: "waiting_for_dialogs",
-        runId: state.activeDialogRun.id,
-        status: state.activeDialogRun.status,
-      };
-    } else if (state.activeCatalogJob) {
-      result.catalog = { created: false, reason: "already_in_flight", jobId: state.activeCatalogJob.id };
+    const reason = catalogAdmission(state, now, intervalMs);
+    if (reason) {
+      result.catalog = { created: false, reason,
+        ...(reason === "waiting_for_dialogs" ? { runId: state.activeDialogRun.id, status: state.activeDialogRun.status } : {}),
+        ...(reason === "already_in_flight" ? { jobId: state.activeCatalogJob.id } : {}) };
     } else {
       const startCatalog = scheduleCatalog || require("./vault-unsorted-service").scheduleVaultUnsortedScan;
       result.catalog = await startCatalog({
@@ -169,6 +183,8 @@ async function ensureDailyVaultIntelligenceCycle({
         mode: "full",
         source: DAILY_VAULT_INTELLIGENCE_SOURCE,
         priority: 45,
+        db,
+        dailyObservation: { decisionRevision: state.catalogControl.decisionRevision, intervalMs },
       });
       if (result.catalog?.created === true) result.created += 1;
     }
@@ -227,5 +243,6 @@ module.exports = {
   DAILY_VAULT_INTELLIGENCE_SOURCE,
   loadDailyVaultIntelligenceState,
   ensureDailyVaultIntelligenceCycle,
+  revalidateDailyCatalog,
   isDue,
 };

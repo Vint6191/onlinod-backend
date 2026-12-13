@@ -105,6 +105,7 @@ const schemas = {
         .enum(["online", "hidden_online", "paid_subscriber", "free_subscriber", "subscription_event", "manual"])
         .optional(),
       fanIds: ids.optional(),
+      expectedHidden: z.array(z.object({ fanId: id, revision: z.string().regex(/^[a-f0-9]{64}$/) }).strict()).max(500).optional(),
       limit: z.number().int().min(1).max(500).optional(),
       manual: z.boolean().optional(),
     }),

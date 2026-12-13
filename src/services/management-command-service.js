@@ -192,7 +192,7 @@ async function executeManagementCommand({ db, agencyId, userId, actorMember, dev
   // acquired by concurrent job inserts. FOR UPDATE here inverted Home's
   // collector -> job-FK order against the command's creator -> collector order.
   const collectorPlanningControl = !cancel && c.action === "operation.control"
-    && ["financial", "analytics_refresh", "notification"].includes(c.payload.family);
+    && ["financial", "analytics_refresh", "notification", "vault"].includes(c.payload.family);
   // Subscriber START is the same database-only owner called by a compound
   // analytics refresh. It can meet a refreshed generation after waiting on
   // that shared fence and must re-evaluate its original revision in a new
@@ -301,7 +301,9 @@ async function executeManagementCommand({ db, agencyId, userId, actorMember, dev
       } catch (error) {
         // A definitive business refusal is meaningful only after checking the
         // receipt for this principal and command. Never infer it from HTTP alone.
-        if (c.action === "operation.control" && ["automation_delivery", "automation_candidate", "automation_plan"].includes(c.payload.family)
+        if (c.action === "operation.control" && (error?.code === "OPERATION_VERSION_CONFLICT" ||
+            (c.payload.family === "vault" && ["VAULT_CATALOG_STAGING_INCOMPLETE", "VAULT_CATALOG_PAUSED", "VAULT_CATALOG_OWNER_CONFLICT", "VAULT_UNSORTED_JOB_NOT_ACTIVE"].includes(error?.code)) ||
+            ["automation_delivery", "automation_candidate", "automation_plan"].includes(c.payload.family))
             && [400, 404, 409, 422].includes(error?.status) && error.code &&
             !["MANAGEMENT_COMMAND_CONFLICT", "OPERATION_RESULTS_UNAVAILABLE"].includes(error.code)) {
           error.finalAutomationCommandId = c.commandId;

@@ -1268,7 +1268,7 @@ async function ackDomainWorkClaim({ db = null, item, ownerToken = null, terminal
            "ownerToken"=NULL,"leaseUntil"=$2,"nextAttemptAt"=NULL,"errorClass"=NULL,"lastError"=NULL,
            "consecutiveFailures"=0,"failureRevision"=0,"lastFailureAt"=NULL,
            "terminalCause"=CASE WHEN "requestedRevision">$1 THEN NULL ELSE $7::text END,
-           "progressCursor"=CASE WHEN "requestedRevision">$1 THEN NULL ELSE "progressCursor" END,
+           "progressCursor"=CASE WHEN "requestedRevision">$1 AND "workClass"<>'CREATOR_RECURRING_PLANNING' THEN NULL ELSE "progressCursor" END,
            "updatedAt"=CURRENT_TIMESTAMP
          WHERE "id"=$3 AND "state"='CLAIMED' AND "ownerToken"=$4 AND "claimFence"=$5
            AND "claimedRevision"=$1 AND "activeGeneration"=$6 AND "leaseUntil">$2
@@ -1285,7 +1285,7 @@ async function ackDomainWorkClaim({ db = null, item, ownerToken = null, terminal
     const hasNewer = asBigInt(current.requestedRevision) > asBigInt(item.claimedRevision);
     const changed = await tx.domainWorkItem.updateMany({
       where: claimWhere(item, ownerToken, authorityNow, generation),
-      data: { completedRevision: asBigInt(item.claimedRevision), state: hasNewer ? STATE.READY : STATE.DONE, isOutstanding: hasNewer, availableAt: hasNewer ? authorityNow : current.availableAt, ownerToken: null, leaseUntil: authorityNow, nextAttemptAt: null, errorClass: null, lastError: null, consecutiveFailures: 0, failureRevision: 0n, lastFailureAt: null, terminalCause: hasNewer ? null : clean(terminalCause, 120), progressCursor: hasNewer ? null : current.progressCursor ?? null },
+      data: { completedRevision: asBigInt(item.claimedRevision), state: hasNewer ? STATE.READY : STATE.DONE, isOutstanding: hasNewer, availableAt: hasNewer ? authorityNow : current.availableAt, ownerToken: null, leaseUntil: authorityNow, nextAttemptAt: null, errorClass: null, lastError: null, consecutiveFailures: 0, failureRevision: 0n, lastFailureAt: null, terminalCause: hasNewer ? null : clean(terminalCause, 120), progressCursor: hasNewer && current.workClass !== WORK_CLASS.CREATOR_RECURRING_PLANNING ? null : current.progressCursor ?? null },
     });
     return Number(changed?.count || 0) === 1 ? { acknowledged: true, lost: false, state: hasNewer ? STATE.READY : STATE.DONE } : { acknowledged: false, lost: true };
   }, DOMAIN_WORK_COMMIT_OPTIONS);
@@ -1383,7 +1383,8 @@ async function failDomainWorkClaim({ db = null, item, ownerToken = null, error =
       where: { ...baseWhere, requestedRevision: { gt: asBigInt(item.claimedRevision) } },
       data: {
         state: STATE.READY, ownerToken: null, leaseUntil: authorityNow, availableAt: authorityNow, nextAttemptAt: null,
-        errorClass: null, lastError: null, progressCursor: null, terminalCause: null,
+        errorClass: null, lastError: null, terminalCause: null,
+        ...(stored.workClass === WORK_CLASS.CREATOR_RECURRING_PLANNING ? {} : { progressCursor: null }),
         consecutiveFailures: 0, failureRevision: 0n, lastFailureAt: null,
       },
     });
@@ -1439,7 +1440,11 @@ async function yieldDomainWorkClaim({ db = null, item, ownerToken = null, progre
     const reopenedData = {
       state: STATE.READY, ownerToken: null, leaseUntil: authorityNow, availableAt: authorityNow, nextAttemptAt: null,
       errorClass: null, lastError: null,
-      progressCursor: preserveProgressOnNewerRevision === true && progressCursor !== undefined ? progressCursor : null,
+      // Recurring planning owns a last *completed* pass watermark across
+      // revisions. Without a completed pass leave its locked DB value intact.
+      ...(preserveProgressOnNewerRevision === true && progressCursor !== undefined
+        ? { progressCursor }
+        : ownership.item.workClass === WORK_CLASS.CREATOR_RECURRING_PLANNING ? {} : { progressCursor: null }),
     };
     const reopened = await tx.domainWorkItem?.updateMany?.({
       where: { ...baseWhere, requestedRevision: { gt: asBigInt(item.claimedRevision) } },

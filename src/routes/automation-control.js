@@ -638,6 +638,8 @@ router.post("/likes/:creatorId/candidates/:candidateId/action", seniorRequired, 
 });
 
 const deliveryQuerySchema = z.object({
+  includeRetryPage: z.enum(["true", "false"]).optional(),
+  retryCursor: z.string().regex(/^[a-f0-9]{64}$/).optional(),
   period: z.enum(["today", "week", "month", "last7", "last30"]).optional(),
   view: z.enum(["queue", "history"]).optional(),
   creatorId: z.string().max(160).optional(),
@@ -714,22 +716,20 @@ router.get("/deliveries", (req, res, next) =>
       member: req.auth.membership || req.member,
       requestedCreatorId: query.creatorId || null,
     });
-    if (query.period) {
-      return res.json(await getAutomationHistoryPage({ ...query, agencyId: req.auth.agencyId, creatorIds: scope.creatorIds }));
-    }
-    return res.json(await listActionDeliveries({
-      agencyId: req.auth.agencyId,
-      creatorId: query.creatorId || null,
-      creatorIds: scope.creatorIds,
-      moduleKey: query.moduleKey || null,
-      actionType: query.actionType || null,
-      status: query.status || null,
-      view: query.view,
-      deviceId: query.deviceId || null,
-      fan: query.fan || null,
-      offset: query.offset || 0,
-      limit: query.limit || 100,
-    }));
+    const read = db => {
+      const input = { ...query, db, agencyId: req.auth.agencyId, creatorIds: scope.creatorIds };
+      return query.period ? getAutomationHistoryPage(input) : listActionDeliveries(input);
+    };
+    if (!query.creatorId || query.includeRetryPage !== "true") return res.json(await read(prisma));
+    // The rows and the all-dates safe-retry button must be based on one
+    // snapshot. The history service joins this same transaction.
+    const { readRetryPage } = require("../services/automation-screen-revision");
+    return res.json(await require("../services/db-transaction-service").runDbTransaction(prisma, async tx => {
+      const page = await read(tx);
+      page.retryPage = await readRetryPage(tx, req.auth.agencyId, query.creatorId,
+        query.moduleKey || null, query.retryCursor, req.auth.userId);
+      return page;
+    }, { isolationLevel:"RepeatableRead", maxWait:5000, timeout:15000 }));
   } catch (error) {
     if (error instanceof z.ZodError) return validationError(res, error);
     return serviceError(res, error, "AUTOMATION_DELIVERIES_FAILED");

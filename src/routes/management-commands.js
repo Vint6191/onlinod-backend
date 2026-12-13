@@ -38,6 +38,7 @@ function handler(cancel) {
         ...(error?.code?.startsWith?.("AUTOMATION_SETTING_") || error?.code === "AUTOMATION_BUMP_CONTENT_INVALID"
           ? { field: error.field, range: error.range }
           : {}),
+        ...(error.code === "OPERATION_VERSION_CONFLICT" && error.currentState ? { currentState: error.currentState } : {}),
         ...(error.finalAutomationCommandId ? { commandId: error.finalAutomationCommandId, final: true } : {}),
         code: error?.issues ? "VALIDATION_ERROR" : error?.code || "MANAGEMENT_COMMAND_FAILED",
         error: error?.issues

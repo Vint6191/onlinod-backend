@@ -1909,19 +1909,20 @@ async function cleanupSubscriberScanHistory({ db = prisma, agencyId = null, crea
   return work(db);
 }
 
+function readSubscriberJobs(db, agencyId, creatorId) {
+  const orderBy = [{ createdAt: "desc" }, { id: "desc" }];
+  return Promise.all([
+    db.subscriberScanRun.findFirst({where:{agencyId,creatorId,status:{in:ACTIVE_RUN_STATUSES}},orderBy}),
+    db.subscriberScanRun.findFirst({where:{agencyId,creatorId},orderBy}),
+    db.jobInstance.findFirst({where:{agencyId,creatorId,jobKey:SUBSCRIBER_DIRECTORY_JOB_KEY},orderBy}),
+  ]);
+}
+
 async function getSubscriberDirectoryStatus({ agencyId, creatorId, db = prisma }) {
   return runDbTransaction(db, async tx => {
-    const [directory, activeRun, latestRun, job] = await Promise.all([
+    const [directory, [activeRun, latestRun, job]] = await Promise.all([
       readPublishedSubscriberDirectory({ db: tx, agencyId, creatorId }),
-      tx.subscriberScanRun.findFirst({
-        where: { agencyId, creatorId, status: { in: ACTIVE_RUN_STATUSES } },
-        orderBy: { createdAt: "desc" },
-      }),
-      tx.subscriberScanRun.findFirst({ where: { agencyId, creatorId }, orderBy: { createdAt: "desc" } }),
-      tx.jobInstance.findFirst({
-        where: { agencyId, creatorId, jobKey: SUBSCRIBER_DIRECTORY_JOB_KEY },
-        orderBy: { createdAt: "desc" },
-      }),
+      readSubscriberJobs(tx, agencyId, creatorId),
     ]);
     const { state, published, fresh } = directory;
     const run = activeRun || latestRun;
@@ -1929,6 +1930,7 @@ async function getSubscriberDirectoryStatus({ agencyId, creatorId, db = prisma }
       ok: true,
       creatorId,
       state: state || null,
+      expectedRevision: require("./automation-screen-revision").subscriberScreen(creatorId, state, run, job).revision,
       run: runSummary(run),
       job: job
         ? {
@@ -2038,10 +2040,12 @@ async function listHiddenOnline({
       agencyId, creatorId, onlyFansUserIds: rawItems.map((item) => item.fanId).filter(Boolean),
     });
     const currentByFan = new Map(currentRows.map((row) => [String(row.onlyFansUserId), row]));
+    const { hiddenScreen, bumpsScreen } = require("./automation-screen-revision");
     const items = rawItems.map((item) => {
       const current = currentByFan.get(String(item.fanId || '')) || null;
       return {
         ...item,
+        expectedRevision: hiddenScreen(creatorId, state, item.fanId, item.status, item.statusUpdatedAt).revision,
         platformIdentity: current?.platformIdentity || null,
         relationship: current?.relationship || null,
         value: current?.value || null,
@@ -2067,6 +2071,7 @@ async function listHiddenOnline({
     return {
       ok: true,
       creatorId,
+      bumpsRevision: bumpsScreen(creatorId, state).revision,
       items,
       count,
       offset: skip,
@@ -2140,6 +2145,7 @@ async function setHiddenOnlineStatus({ agencyId, creatorId, fanId, status, db = 
 }
 
 module.exports = {
+  readSubscriberJobs, lockSubscriberPublicationCreator,
   SUBSCRIBER_DIRECTORY_JOB_KEY,
   scheduleSubscriberScan,
   ensureSubscriberScanDue,

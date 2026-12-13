@@ -967,18 +967,22 @@ router.get("/creators/:creatorId/diagnostics", async (req, res) => {
     const scope = { agencyId: req.auth.agencyId, creatorId: req.params.creatorId };
     const jobScope = { ...scope, jobKey: DIALOG_INTELLIGENCE_JOB_KEY };
     const jobSelect = { id: true, status: true, progress: true, continuation: true, claimedByDeviceId: true, leaseUntil: true, leaseRevision: true, attempts: true, lastError: true, lastProgressAt: true, createdAt: true };
-    const [states, recentRuns, recentJobs, activeRun, activeJob] = await runDbTransaction(prisma, tx => Promise.all([
-      tx.dialogScanState.findMany({ where: scope, orderBy: { updatedAt: "desc" }, take: 250 }),
-      tx.dialogScanRun.findMany({ where: scope, orderBy: { createdAt: "desc" }, take: 50 }),
-      tx.jobInstance.findMany({ where: jobScope, orderBy: { createdAt: "desc" }, take: 50, select: jobSelect }),
-      // A long-running or paused collection must not disappear from controls
-      // merely because fifty newer targeted jobs have already completed.
-      tx.dialogScanRun.findFirst({ where: { ...scope, status: { in: ["QUEUED", "RUNNING", "PAUSED"] } }, orderBy: { createdAt: "desc" } }),
-      tx.jobInstance.findFirst({ where: { ...jobScope, status: { in: ["SCHEDULED", "CLAIMED"] } }, orderBy: { createdAt: "desc" }, select: jobSelect }),
-    ]), { isolationLevel: "RepeatableRead", timeout: 15000 });
-    const includeActive = (active, recent) => active ? [active, ...recent.filter(row => row.id !== active.id)] : recent;
-    const runs = includeActive(activeRun, recentRuns), jobs = includeActive(activeJob, recentJobs);
-    return res.json({ ok: true, states, runs, jobs });
+    const result = await runDbTransaction(prisma, tx =>
+      require("../services/operational-command-service").withOperationView(tx, scope.agencyId, scope.creatorId, "dialog", async () => {
+        const [states, recentRuns, recentJobs, activeRun, activeJob] = await Promise.all([
+          tx.dialogScanState.findMany({ where: scope, orderBy: { updatedAt: "desc" }, take: 250 }),
+          tx.dialogScanRun.findMany({ where: scope, orderBy: { createdAt: "desc" }, take: 50 }),
+          tx.jobInstance.findMany({ where: jobScope, orderBy: { createdAt: "desc" }, take: 50, select: jobSelect }),
+          // A long-running or paused collection must not disappear from controls
+          // merely because fifty newer targeted jobs have already completed.
+          tx.dialogScanRun.findFirst({ where: { ...scope, status: { in: ["QUEUED", "RUNNING", "PAUSED"] } }, orderBy: { createdAt: "desc" } }),
+          tx.jobInstance.findFirst({ where: { ...jobScope, status: { in: ["SCHEDULED", "CLAIMED"] } }, orderBy: { createdAt: "desc" }, select: jobSelect }),
+        ]);
+        const includeActive = (active, recent) => active ? [active, ...recent.filter(row => row.id !== active.id)] : recent;
+        const runs = includeActive(activeRun, recentRuns), jobs = includeActive(activeJob, recentJobs);
+        return { ok: true, states, runs, jobs };
+      }), { isolationLevel: "RepeatableRead", timeout: 15000 });
+    return res.json(result);
   } catch (error) { return serviceError(res, error, "DIALOG_DIAGNOSTICS_FAILED"); }
 });
 

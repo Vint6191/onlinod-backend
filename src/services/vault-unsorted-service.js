@@ -1,12 +1,12 @@
 "use strict";
 const { mediaOffset, readMediaPage } = require("./media-read-page");
 const { runDbTransaction } = require("./db-transaction-service");
-
-
 const crypto = require("node:crypto");
+const authority = require("./vault-catalog-authority");
+const { dbAuthorityNow } = require("./db-time-authority-service");
 const prisma = require("../prisma");
 const { scheduleJobNow } = require("./job-scheduler");
-const { createPlannedJob, publishPlannedJobAvailable } = require("./job-planning-repository");
+const { reschedulePlannedJob } = require("./job-planning-repository");
 
 const VAULT_UNSORTED_JOB_KEY = "vault_unsorted_scan";
 const VAULT_UNSORTED_PAGE_SIZE = 40;
@@ -137,6 +137,16 @@ async function updateSnapshot(db, { agencyId, creatorId, userId = null, patch = 
   });
   const nextCounts = countOverride || await counts(db, agencyId, creatorId);
   const payload = snapshotPayload(current, patch);
+  if (typeof db.$queryRawUnsafe === "function" && ["COMPLETED", "FAILED"].includes(patch.scanStatus)) {
+    const key = { agencyId, creatorId };
+    const owner = await authority.readOwner(db, key);
+    if (owner && (owner.status !== "ACTIVE" || owner.jobId !== patch.jobId))
+      throw authority.conflict("A later catalog decision already owns the snapshot");
+    if (patch.jobId) {
+      const previous = owner || { decisionRevision: "0", generation: "legacy:" + patch.jobId, jobId: patch.jobId };
+      await authority.writeDecision(db, key, previous, { ...previous, status: patch.scanStatus });
+    }
+  }
   return db.vaultUnsortedSnapshot.upsert({
     where: { agencyId_creatorId: { agencyId, creatorId } },
     create: {
@@ -288,6 +298,8 @@ async function reconcileOrphanedSnapshot(db, { agencyId, creatorId, snapshot, ac
   if (!jobId || !findUnique) return snapshot;
 
   const job = await findUnique({ where: { id: jobId } });
+  if (job && ((job.creatorId && job.creatorId !== creatorId) || (job.agencyId && job.agencyId !== agencyId)
+      || (job.jobKey && job.jobKey !== VAULT_UNSORTED_JOB_KEY))) return snapshot;
   if (job && ACTIVE_JOB_STATUSES.includes(String(job.status || "").toUpperCase())) return snapshot;
 
   const result = object(job?.result);
@@ -317,7 +329,7 @@ async function reconcileOrphanedSnapshot(db, { agencyId, creatorId, snapshot, ac
     };
   } else if (String(job?.status || "").toUpperCase() === "CANCELLED") {
     patch = {
-      scanStatus: String(job?.lastError || "").toLowerCase().includes("paused") ? "PAUSED" : "CANCELLED",
+      scanStatus: "CANCELLED",
       jobId,
       completedAt,
       lastError: null,
@@ -330,21 +342,61 @@ async function reconcileOrphanedSnapshot(db, { agencyId, creatorId, snapshot, ac
       lastError: clean(job?.lastError, 2000) || "Messages catalog job is no longer active",
     };
   }
+  if (patch.scanStatus === "CANCELLED" && typeof db.$queryRawUnsafe === "function") {
+    const area = { agencyId, creatorId };
+    const owner = await authority.readOwner(db, area);
+    if (owner) {
+      if (owner.jobId !== jobId || owner.status !== "ACTIVE") return snapshot;
+      await authority.writeDecision(db, area, owner, { ...owner, status: "CANCELLED" });
+    }
+  }
   return updateSnapshot(db, { agencyId, creatorId, patch });
 }
 
-async function getVaultUnsortedState({ agencyId, creatorId, db = prisma }) {
-  const [loadedSnapshot, activeJob] = await Promise.all([
-    db.vaultUnsortedSnapshot.findUnique({ where: { agencyId_creatorId: { agencyId, creatorId } } }),
-    loadActiveJob(db, creatorId),
-  ]);
-  const snapshot = await reconcileOrphanedSnapshot(db, {
-    agencyId,
-    creatorId,
-    snapshot: loadedSnapshot,
-    activeJob,
+// Every transition (including orphan reconciliation from GET) joins the
+// caller's commit, or opens a short root when invoked by the scheduler.
+async function withCatalog(db, area, work) {
+  return runDbTransaction(db, async tx => {
+    await authority.lockCatalog(tx, area);
+    return work(tx);
   });
-  return { ok: true, creatorId, snapshot: publicSnapshot(snapshot), activeJob: publicJob(activeJob) };
+}
+
+async function readCatalog(db, { agencyId, creatorId }) {
+  const key = { agencyId, creatorId };
+  const loadedSnapshot = await db.vaultUnsortedSnapshot.findUnique({ where: { agencyId_creatorId: key } });
+  const identity = await authority.catalogIdentity(db, key);
+  const activeJob = identity.status === "ACTIVE" && identity.jobId ? await db.jobInstance.findFirst({
+    where: { ...key, id: identity.jobId, jobKey: VAULT_UNSORTED_JOB_KEY, status: { in: ACTIVE_JOB_STATUSES } },
+  }) : null;
+  const state = { ok: true, creatorId, activeJob: publicJob(activeJob) };
+  if (identity.status === "AMBIGUOUS") {
+    state.code = "VAULT_CATALOG_OWNER_CONFLICT";
+    state.error = "Conflicting catalog scans. Cancel the old scans before starting a new full scan.";
+    state.snapshot = publicSnapshot(loadedSnapshot);
+    if (state.snapshot) {
+      state.snapshot.scan.warning = state.error;
+      state.snapshot.scan.status = "PAUSED";
+    }
+  } else {
+    state.snapshot = publicSnapshot(await reconcileOrphanedSnapshot(db, { ...key, snapshot: loadedSnapshot, activeJob }));
+  }
+  const final = identity.status === "ACTIVE" && !activeJob ? await authority.catalogIdentity(db, key) : identity;
+  state.catalogStatus = final.status;
+  state.operationRevision = require("./operational-command-service").operationViewRevision("vault", creatorId, final);
+  return state;
+}
+
+async function getVaultUnsortedState({ agencyId, creatorId, db = prisma }) {
+  const area = { agencyId, creatorId };
+  if (typeof db.$queryRawUnsafe !== "function") {
+    // Portable repositories with no SQL access can only render a projection.
+    const snapshot = await db.vaultUnsortedSnapshot.findUnique({ where: { agencyId_creatorId: area } });
+    const activeJob = await loadActiveJob(db, creatorId);
+    return { ok: true, creatorId, activeJob: publicJob(activeJob),
+      snapshot: publicSnapshot(await reconcileOrphanedSnapshot(db, { ...area, snapshot, activeJob })) };
+  }
+  return withCatalog(db, area, tx => readCatalog(tx, area));
 }
 
 async function listVaultUnsortedMedia({ agencyId, creatorId, offset = 0, limit = 40, type = null, db = prisma }) {
@@ -380,145 +432,149 @@ async function listVaultUnsortedMedia({ agencyId, creatorId, offset = 0, limit =
   };
 }
 
-async function scheduleVaultUnsortedScan({ agencyId, creatorId, userId, mode = "incremental", source = "vault_ui", priority = 80, db = prisma }) {
-  const normalizedMode = normalizeMode(mode);
-  const active = await loadActiveJob(db, creatorId);
-  if (active) {
-    const snapshot = await db.vaultUnsortedSnapshot.findUnique({ where: { agencyId_creatorId: { agencyId, creatorId } } });
-    return { ok: true, created: false, reason: "already_in_flight", job: publicJob(active), snapshot: publicSnapshot(snapshot) };
-  }
-  const existingSnapshot = await db.vaultUnsortedSnapshot.findUnique({
-    where: { agencyId_creatorId: { agencyId, creatorId } },
+function rejected(code, error) { return { ok: false, created: false, code, error }; }
+async function ownerJob(db, area, owner) {
+  if (!owner.jobId) return null;
+  const job = await db.jobInstance.findFirst({ where: { ...area, id: owner.jobId, jobKey: VAULT_UNSORTED_JOB_KEY } });
+  if (job && !authority.sameGeneration(owner, job)) throw authority.conflict("The job belongs to another catalog generation");
+  return job;
+}
+
+async function scheduleVaultUnsortedScan({
+  agencyId, creatorId, userId, mode = "incremental", source = "vault_ui", priority = 80,
+  dailyObservation = null, db = prisma,
+}) {
+  const area = { agencyId, creatorId };
+  return withCatalog(db, area, async tx => {
+    const owner = await authority.catalogIdentity(tx, area);
+    const now = await dbAuthorityNow({ db: tx });
+    const daily = require("./vault-intelligence-daily-service");
+    if (dailyObservation || source === daily.DAILY_VAULT_INTELLIGENCE_SOURCE) {
+      const reason = await daily.revalidateDailyCatalog({ ...area, db: tx, now, observation: dailyObservation });
+      if (reason) return { ok: true, created: false, reason };
+    }
+    if (owner.status === "PAUSED")
+      return rejected("VAULT_CATALOG_PAUSED", "Resume or cancel the paused catalog first");
+    if (owner.status === "AMBIGUOUS")
+      return rejected("VAULT_CATALOG_OWNER_CONFLICT", "Cancel the conflicting scans before starting a new scan");
+    const existing = await tx.vaultUnsortedSnapshot.findUnique({ where: { agencyId_creatorId: area } });
+    if (owner.status === "ACTIVE") {
+      const job = await ownerJob(tx, area, owner);
+      if (job && ACTIVE_JOB_STATUSES.includes(job.status))
+        return { ok: true, created: false, reason: "already_in_flight", job: publicJob(job), snapshot: publicSnapshot(existing) };
+      return rejected("OPERATION_VERSION_CONFLICT", "The scan has finished. Refresh its state.");
+    }
+    const normalizedMode = normalizeMode(mode);
+    const generation = crypto.randomUUID();
+    const preferredMessagesFolderId = clean(snapshotPayload(existing).messagesFolderId, 240);
+    const scheduled = await scheduleJobNow({
+      db: tx, ...area, now, jobKey: VAULT_UNSORTED_JOB_KEY,
+      params: {
+        mode: normalizedMode, source: clean(source, 80) || "vault_ui",
+        catalogGeneration: generation, vaultTraversalAuthorityVersion: 1,
+        ...(preferredMessagesFolderId ? { preferredMessagesFolderId } : {}),
+        pageLimit: VAULT_UNSORTED_PAGE_SIZE, listsLimit: VAULT_UNSORTED_LISTS_PAGE_SIZE,
+        knownStreakLimit: VAULT_UNSORTED_KNOWN_STREAK, maxPages: VAULT_UNSORTED_MAX_PAGES,
+      },
+      priority: integer(priority, 80, 0, 200), dedupeParams: { planningEpoch: generation },
+    });
+    if (!scheduled.created || scheduled.job.params?.catalogGeneration !== generation)
+      throw authority.conflict("The catalog generation was not created");
+    const jobId = scheduled.job.id;
+    await authority.writeDecision(tx, area, owner, { status: "ACTIVE", generation, jobId });
+    const snapshot = await updateSnapshot(tx, { ...area, userId, patch: {
+      scanStatus: "QUEUED", mode: normalizedMode, jobId, pages: 0, scanned: 0,
+      expectedCount: 0, knownStreak: 0, startedAt: now.toISOString(), completedAt: null,
+      lastError: null, published: false, warning: null, publicationMode: "",
+    } });
+    return { ok: true, created: true, reason: scheduled.reason, job: publicJob(scheduled.job), snapshot: publicSnapshot(snapshot) };
   });
-  const preferredMessagesFolderId = clean(snapshotPayload(existingSnapshot).messagesFolderId, 240);
-  const scheduled = await scheduleJobNow({
-    db,
-    jobKey: VAULT_UNSORTED_JOB_KEY,
-    creatorId,
-    agencyId,
-    params: {
-      mode: normalizedMode,
-      source: clean(source, 80) || "vault_ui",
-      ...(preferredMessagesFolderId ? { preferredMessagesFolderId } : {}),
-      pageLimit: VAULT_UNSORTED_PAGE_SIZE,
-      listsLimit: VAULT_UNSORTED_LISTS_PAGE_SIZE,
-      knownStreakLimit: VAULT_UNSORTED_KNOWN_STREAK,
-      maxPages: VAULT_UNSORTED_MAX_PAGES,
-    },
-    priority: integer(priority, 80, 0, 200),
-    bucketMs: 30_000,
-  });
-  const snapshot = await updateSnapshot(db, {
-    agencyId,
-    creatorId,
-    userId,
-    patch: {
-      scanStatus: "QUEUED",
-      mode: normalizedMode,
-      jobId: scheduled.job.id,
-      pages: 0,
-      scanned: 0,
-      knownStreak: 0,
-      startedAt: new Date().toISOString(),
-      completedAt: null,
-      lastError: null,
-    },
-  });
-  return { ok: true, created: scheduled.created, reason: scheduled.reason, job: publicJob(scheduled.job), snapshot: publicSnapshot(snapshot) };
+}
+
+function withoutLease(now, reason) {
+  return {
+    status: "CANCELLED", completedAt: now, lastError: reason, claimedByDeviceId: null,
+    claimedAt: null, leaseUntil: null, leaseTokenHash: null, workId: null,
+    leaseMemberId: null, leaseAccessEpoch: null, leaseRevision: { increment: 1 },
+  };
 }
 
 async function pauseVaultUnsortedScan({ agencyId, creatorId, userId, db = prisma }) {
-  const job = await loadActiveJob(db, creatorId);
-  if (!job) return { ok: false, code: "VAULT_UNSORTED_JOB_NOT_ACTIVE", error: "Unsorted scan is not active" };
-  const now = new Date();
-  await runDbTransaction(db, async (tx) => {
-    await tx.jobInstance.updateMany({
-      where: { id: job.id, status: { in: ACTIVE_JOB_STATUSES } },
-      data: {
-        status: "CANCELLED",
-        completedAt: now,
-        lastError: "paused by user",
-        claimedByDeviceId: null,
-        leaseUntil: null,
-        leaseTokenHash: null,
-        leaseRevision: { increment: 1 },
-      },
+  const area = { agencyId, creatorId };
+  return withCatalog(db, area, async tx => {
+    const owner = await authority.catalogIdentity(tx, area);
+    const job = owner.status === "ACTIVE" && await ownerJob(tx, area, owner);
+    if (!job || !ACTIVE_JOB_STATUSES.includes(job.status))
+      return rejected("VAULT_UNSORTED_JOB_NOT_ACTIVE", "Unsorted scan is not active");
+    const now = await dbAuthorityNow({ db: tx });
+    const changed = await tx.jobInstance.updateMany({
+      where: { ...area, id: job.id, status: job.status, leaseRevision: job.leaseRevision },
+      data: withoutLease(now, "paused by user"),
     });
-    await updateSnapshot(tx, {
-      agencyId,
-      creatorId,
-      userId,
-      patch: { scanStatus: "PAUSED", jobId: job.id, completedAt: null, lastError: null },
-    });
+    if (changed.count !== 1) throw authority.conflict("The scan changed before pause");
+    await authority.writeDecision(tx, area, owner, { ...owner, status: "PAUSED" });
+    await updateSnapshot(tx, { ...area, userId,
+      patch: { scanStatus: "PAUSED", jobId: job.id, completedAt: null, lastError: null } });
+    return readCatalog(tx, area);
   });
-  return getVaultUnsortedState({ agencyId, creatorId, db });
 }
 
 async function resumeVaultUnsortedScan({ agencyId, creatorId, userId, db = prisma }) {
-  const active = await loadActiveJob(db, creatorId);
-  if (active) return { ok: true, created: false, reason: "already_in_flight", job: publicJob(active) };
-  const paused = await db.jobInstance.findFirst({
-    where: { creatorId, agencyId, jobKey: VAULT_UNSORTED_JOB_KEY, status: "CANCELLED", lastError: "paused by user" },
-    orderBy: { updatedAt: "desc" },
+  const area = { agencyId, creatorId };
+  return withCatalog(db, area, async tx => {
+    const owner = await authority.catalogIdentity(tx, area);
+    const paused = owner.status === "PAUSED" && await ownerJob(tx, area, owner);
+    if (!paused || paused.status !== "CANCELLED")
+      return rejected("OPERATION_VERSION_CONFLICT", "The displayed pause is no longer current");
+    if (paused.params?.mode === "full" && !(await pagesAuthority.verifyStaging(tx, paused)).valid)
+      return rejected("VAULT_CATALOG_STAGING_INCOMPLETE", "Saved scan data is incomplete. Cancel and start a new full scan.");
+    const now = await dbAuthorityNow({ db: tx });
+    const { job, rescheduled } = await reschedulePlannedJob({
+      db: tx, job: paused, scheduledAt: paused.scheduledAt, nextRunAt: now,
+      continuation: paused.continuation, progress: paused.progress,
+      lastProgressAt: paused.lastProgressAt, startedAt: paused.startedAt,
+      resetAttempts: false,
+    });
+    if (!rescheduled) throw authority.conflict("The scan changed before resume");
+    await authority.writeDecision(tx, area, owner, { ...owner, status: "ACTIVE" });
+    const snapshot = await updateSnapshot(tx, { ...area, userId,
+      patch: { scanStatus: "QUEUED", jobId: job.id, completedAt: null, lastError: null } });
+    return { ok: true, created: true, reason: "resumed", job: publicJob(job), snapshot: publicSnapshot(snapshot) };
   });
-  if (!paused) return { ok: false, code: "VAULT_UNSORTED_PAUSED_JOB_NOT_FOUND", error: "Paused Unsorted scan was not found" };
-  const now = new Date();
-  const result = await runDbTransaction(db, async (tx) => {
-    const job = await createPlannedJob({
-      db: tx,
-      publish: false,
-      jobKey: VAULT_UNSORTED_JOB_KEY,
-      scope: "creator",
-      creatorId,
-      agencyId,
-      idempotencyKey: `${VAULT_UNSORTED_JOB_KEY}:resume:${paused.id}:${Date.now()}`,
-      params: paused.params || {},
-      continuation: paused.continuation || null,
-      progress: paused.progress || null,
-      priority: paused.priority || 80,
-      scheduledAt: now,
-      nextRunAt: now,
-    });
-    await tx.mediaLibraryScanItem.updateMany({
-      where: { agencyId, creatorId, jobId: paused.id },
-      data: { jobId: job.id },
-    });
-    const snapshot = await updateSnapshot(tx, {
-      agencyId,
-      creatorId,
-      userId,
-      patch: { scanStatus: "QUEUED", jobId: job.id, completedAt: null, lastError: null },
-    });
-    return { job, snapshot };
-  });
-  publishPlannedJobAvailable(result.job);
-  return { ok: true, created: true, reason: "resumed", job: publicJob(result.job), snapshot: publicSnapshot(result.snapshot) };
 }
 
 async function cancelVaultUnsortedScan({ agencyId, creatorId, userId, db = prisma }) {
-  const job = await loadActiveJob(db, creatorId);
-  if (job) {
-    await db.jobInstance.updateMany({
-      where: { id: job.id, status: { in: ACTIVE_JOB_STATUSES } },
-      data: {
-        status: "CANCELLED",
-        completedAt: new Date(),
-        lastError: "cancelled by user",
-        claimedByDeviceId: null,
-        leaseUntil: null,
-        leaseTokenHash: null,
-        leaseRevision: { increment: 1 },
-      },
+  const area = { agencyId, creatorId };
+  return withCatalog(db, area, async tx => {
+    const owner = await authority.catalogIdentity(tx, area);
+    if (!["ACTIVE","PAUSED","AMBIGUOUS"].includes(owner.status))
+      return rejected("OPERATION_VERSION_CONFLICT", "No current scan to cancel");
+    const now = await dbAuthorityNow({ db: tx });
+    // A legacy conflict has no single owner. Explicit cancellation retires
+    // the conflicting active set from the validated control revision. Once
+    // a generation has an owner, cancellation targets only that generation.
+    const job = owner.status === "AMBIGUOUS" ? null : await ownerJob(tx, area, owner);
+    const ids = owner.status === "AMBIGUOUS" ? (await tx.jobInstance.findMany({
+      where: { ...area, jobKey: VAULT_UNSORTED_JOB_KEY, status: { in: ACTIVE_JOB_STATUSES } },
+      select: { id: true },
+    })).map(j => j.id) : job ? [job.id] : [];
+    // An old paused job may have been pruned. Explicit Cancel must still
+    // retire its decision. Do not guess which staging rows belonged to it.
+    if (!ids.length && owner.status === "ACTIVE") throw authority.conflict("The scan changed before cancellation");
+    const changed = await tx.jobInstance.updateMany({
+      where: { ...area, jobKey: VAULT_UNSORTED_JOB_KEY, id: { in: ids },
+        OR: [{ status: { in: ACTIVE_JOB_STATUSES } }, { status: "CANCELLED", id: owner.jobId || "" }] },
+      data: withoutLease(now, "cancelled by user"),
     });
-  }
-  await db.mediaLibraryScanItem.deleteMany({ where: { agencyId, creatorId } });
-  const snapshot = await updateSnapshot(db, {
-    agencyId,
-    creatorId,
-    userId,
-    patch: { scanStatus: "CANCELLED", jobId: job?.id || null, completedAt: new Date().toISOString(), lastError: null },
+    if (changed.count !== ids.length) throw authority.conflict("The scan changed before cancellation");
+    if (job)
+      await tx.mediaLibraryScanItem.deleteMany({ where: { ...area, jobId: owner.jobId } });
+    await authority.writeDecision(tx, area, owner, { ...owner, status: "CANCELLED", jobId: owner.jobId || "conflict:" + owner.generation });
+    const snapshot = await updateSnapshot(tx, { ...area, userId, patch: {
+      scanStatus: "CANCELLED", jobId: owner.jobId || "", completedAt: now.toISOString(), lastError: null,
+    } });
+    return { ok: true, creatorId, snapshot: publicSnapshot(snapshot), activeJob: null };
   });
-  return { ok: true, creatorId, snapshot: publicSnapshot(snapshot), activeJob: null };
 }
 
 function normalizeChunkItem(value) {
@@ -634,126 +690,76 @@ async function upsertMediaLibraryScanItems(db, { agencyId, creatorId, jobId, mod
   }
 }
 
+const pagesAuthority = require("./vault-page-authority");
+
 async function applyVaultUnsortedChunk({ db, job, userId, chunkResult }) {
   if (!job.creatorId || !job.agencyId) throw new Error("Vault Unsorted job is missing creator scope");
   const chunk = object(chunkResult);
-  const kind = clean(chunk.kind, 80);
-  if (kind === "vault_unsorted_begin") {
-    const continuation = object(chunk.continuation);
-    const mode = normalizeMode(continuation.mode || job.params?.mode);
-    // A full scan is generation-based: keep the last complete projection visible
-    // while the new job walks Messages, stamp every seen row with this job id,
-    // and prune stale rows only in the fenced completion transaction.
-    if (mode === "full") {
-      await db.mediaLibraryScanItem.deleteMany({
-        where: { agencyId: job.agencyId, creatorId: job.creatorId },
+  const cursor = pagesAuthority.cursorOf(job);
+  const mode = normalizeMode(job.params?.mode);
+  const area = { agencyId: job.agencyId, creatorId: job.creatorId };
+  const now = job.vaultPageNow || await dbAuthorityNow({ db, fallbackNow: new Date() });
+  pagesAuthority.validateSource(cursor, chunk);
+  if (cursor.phase === "lists") {
+    const transition = pagesAuthority.listTransition(job, cursor, chunk, mode);
+    if (transition.kind === "vault_unsorted_begin") {
+      const next = transition.jobContinuationOverride;
+      // A new owner starts with its own empty staging set. Beginning a scan
+      // never deletes work, even when another generation needs investigation.
+      await updateSnapshot(db, {
+        ...area, userId,
+        patch: {
+          scanStatus: "RUNNING", mode, jobId: job.id, messagesFolderId: next.messagesFolderId,
+          pages: 0, scanned: 0, knownStreak: 0, expectedCount: next.expectedCount,
+          published: false, startedAt: now.toISOString(), completedAt: null, lastError: null,
+        },
       });
     }
-    await updateSnapshot(db, {
-      agencyId: job.agencyId,
-      creatorId: job.creatorId,
-      userId,
-      patch: {
-        scanStatus: "RUNNING",
-        mode,
-        jobId: job.id,
-        messagesFolderId: continuation.messagesFolderId,
-        pages: 0,
-        scanned: 0,
-        knownStreak: 0,
-        expectedCount: integer(continuation.expectedCount),
-        published: false,
-        startedAt: new Date().toISOString(),
-        completedAt: null,
-        lastError: null,
-      },
-    });
-    return { jobContinuationOverride: continuation, kind };
-  }
-  if (kind === "vault_unsorted_lists_page") {
-    return { jobContinuationOverride: object(chunk.continuation), kind };
-  }
-  if (kind !== "vault_unsorted_media_page") {
-    throw new Error(`Unsupported Vault Unsorted chunk kind: ${kind || "missing"}`);
+    return transition;
   }
 
-  const continuation = object(chunk.continuation);
-  const mode = normalizeMode(continuation.mode || job.params?.mode);
-  const items = (Array.isArray(chunk.items) ? chunk.items : []).map(normalizeChunkItem).filter(Boolean).slice(0, VAULT_UNSORTED_PAGE_SIZE);
-  const ids = items.map((item) => item.mediaId);
-  // Full scans write to staging and never use known-streak detection. Avoid a
-  // pointless read from the published catalog on every full-scan page.
-  const existingRows = mode === "incremental" && ids.length
-    ? await db.creatorMediaAsset.findMany({
-        where: { agencyId: job.agencyId, creatorId: job.creatorId, catalogActive: true, mediaId: { in: ids } },
-        select: { mediaId: true },
-      })
-    : [];
-  const existing = new Set(existingRows.map((row) => String(row.mediaId)));
-  let knownStreak = integer(continuation.knownStreak, 0, 0, VAULT_UNSORTED_KNOWN_STREAK);
-  const now = new Date();
-  for (const item of items) {
-    const wasKnown = existing.has(item.mediaId);
-    knownStreak = mode === "incremental" && wasKnown ? knownStreak + 1 : 0;
-  }
-  await upsertMediaLibraryScanItems(db, {
-    agencyId: job.agencyId,
-    creatorId: job.creatorId,
-    jobId: job.id,
-    mode,
-    items,
-    now,
-  });
-  const pages = integer(continuation.pages, 0) + 1;
-  const scanned = integer(continuation.scanned, 0) + items.length;
-  const hasMore = chunk.hasMore === true;
-  const maxPages = integer(job.params?.maxPages, VAULT_UNSORTED_MAX_PAGES, 1, VAULT_UNSORTED_MAX_PAGES);
+  const pageLimit = integer(job.params?.pageLimit, VAULT_UNSORTED_PAGE_SIZE, 1, VAULT_UNSORTED_PAGE_SIZE);
+  if (!Array.isArray(chunk.items) || chunk.items.length > pageLimit)
+    pagesAuthority.invalid("Invalid Vault media page size");
+  const items = chunk.items.map(normalizeChunkItem);
+  if (items.some(item => !item)) pagesAuthority.invalid("Missing Vault media id");
+  const distinct = new Map(items.map(item => [item.mediaId, item]));
+  const ids = [...distinct.keys()];
   const knownLimit = integer(job.params?.knownStreakLimit, VAULT_UNSORTED_KNOWN_STREAK, 1, 500);
-  const stopForKnown = mode === "incremental" && knownStreak >= knownLimit;
-  const stopForMaxPages = pages >= maxPages;
-  const nextContinuation = {
-    ...continuation,
-    phase: "media",
-    offset: mediaOffset(chunk.nextOffset ?? (mediaOffset(continuation.offset) + items.length)),
-    pages,
-    scanned,
-    knownStreak,
-  };
+  const maxPages = integer(job.params?.maxPages, VAULT_UNSORTED_MAX_PAGES, 1, VAULT_UNSORTED_MAX_PAGES);
+  let knownStreak = integer(cursor.knownStreak, 0, 0, knownLimit);
+  let stagedCount;
+  if (mode === "full") {
+    if (!Number.isSafeInteger(cursor.stagedCount) || cursor.stagedCount < 0)
+      pagesAuthority.invalid("No proof of saved staging size", "VAULT_CHECKPOINT_INVALID");
+    // Only look up ids from this page, never count the whole staging set
+    // per page. A missing earlier row remains detectable at publication.
+    const previous = ids.length ? await db.mediaLibraryScanItem.findMany({
+      where: { ...area, jobId: job.id, mediaId: { in: ids } }, select: { mediaId: true },
+    }) : [];
+    stagedCount = cursor.stagedCount + ids.length - previous.length;
+  } else if (ids.length) {
+    const previous = await db.creatorMediaAsset.findMany({
+      where: { ...area, catalogActive: true, mediaId: { in: ids } },
+      select: { mediaId: true, lastSeenJobId: true },
+    });
+    const known = new Set(previous.filter(row => row.lastSeenJobId !== job.id).map(row => row.mediaId));
+    for (const item of items) knownStreak = known.delete(item.mediaId) ? knownStreak + 1 : 0;
+  }
+  const transition = pagesAuthority.mediaTransition({
+    cursor, chunk, mode, items, knownStreak, stagedCount, knownLimit, maxPages, pageLimit, now,
+  });
+  const { pages, scanned } = transition.completionResult || transition.jobContinuationOverride;
+  await upsertMediaLibraryScanItems(db, { ...area, jobId: job.id, mode, items: [...distinct.values()], now });
   await updateRunningSnapshotProgress(db, {
-    agencyId: job.agencyId,
-    creatorId: job.creatorId,
-    userId,
-    mode,
-    jobId: job.id,
-    messagesFolderId: continuation.messagesFolderId,
-    pages,
-    scanned,
-    knownStreak,
-    expectedCount: integer(continuation.expectedCount ?? chunk.expectedMediaCount),
+    ...area, userId, mode, jobId: job.id, messagesFolderId: cursor.messagesFolderId,
+    pages, scanned, knownStreak, expectedCount: integer(cursor.expectedCount),
   });
   if (mode === "incremental" && items.length) await require("./media-entity-change-service").publishMediaResult({
-    db,agencyId:job.agencyId,creatorId:job.creatorId,kind:"VAULT_CATALOG_PAGE",entityId:`vault-catalog:${job.creatorId}`,
-    state:{jobId:job.id,pages,items},
+    db, ...area, kind: "VAULT_CATALOG_PAGE", entityId: `vault-catalog:${job.creatorId}`,
+    state: { jobId: job.id, pages, items },
   });
-  const complete = !hasMore || stopForKnown || stopForMaxPages || items.length === 0;
-  if (complete) {
-    return {
-      completeAfterCommit: true,
-      completionResult: {
-        mode,
-        pages,
-        scanned,
-        knownStreak,
-        expectedMediaCount: integer(continuation.expectedCount ?? chunk.expectedMediaCount),
-        messagesFolderId: clean(continuation.messagesFolderId, 240),
-        stoppedReason: stopForKnown ? `known_streak_${knownLimit}` : stopForMaxPages ? "max_pages" : !hasMore ? "of_has_more_false" : "empty_page",
-        sourceIncomplete: chunk.sourceIncomplete === true,
-        incompleteReason: clean(chunk.incompleteReason, 2_000) || null,
-      },
-      kind,
-    };
-  }
-  return { jobContinuationOverride: nextContinuation, kind };
+  return transition;
 }
 
 async function publishFullGeneration(db, job) {
@@ -786,7 +792,7 @@ async function publishFullGeneration(db, job) {
         "lastSeenJobId" = EXCLUDED."lastSeenJobId",
         "updatedAt" = EXCLUDED."updatedAt"
     `, job.agencyId, job.creatorId, job.id);
-    await db.mediaLibraryScanItem.deleteMany({ where: { jobId: job.id } });
+    await db.mediaLibraryScanItem.deleteMany({ where: { agencyId: job.agencyId, creatorId: job.creatorId, jobId: job.id } });
     return;
   }
 
@@ -827,22 +833,25 @@ async function publishFullGeneration(db, job) {
       },
     });
   }
-  await db.mediaLibraryScanItem.deleteMany({ where: { jobId: job.id } });
+  await db.mediaLibraryScanItem.deleteMany({ where: { agencyId: job.agencyId, creatorId: job.creatorId, jobId: job.id } });
 }
 
 async function applyVaultUnsortedCompletion({ db = prisma, job, userId, result }) {
   if (!job.creatorId || !job.agencyId) throw new Error("Vault Unsorted job is missing creator scope");
   const payload = object(result);
-  const mode = normalizeMode(payload.mode || job.params?.mode);
+  const mode = normalizeMode(job.params?.mode);
   const expectedMediaCount = integer(payload.expectedMediaCount, 0, 0, 10_000_000);
   let seenByJob = 0;
   let exactPublication = false;
-  let warning = null;
+  let warning = payload.sourceIncomplete === true
+    ? clean(payload.incompleteReason, 2_000) || "Messages catalog incomplete; previous catalog rows preserved"
+    : null;
 
   if (mode === "full") {
-    seenByJob = await db.mediaLibraryScanItem.count({
-      where: { agencyId: job.agencyId, creatorId: job.creatorId, jobId: job.id },
-    });
+    const proof = job.vaultStageProof || await pagesAuthority.verifyStaging(db, job, payload);
+    seenByJob = proof.count;
+    if (!proof.valid)
+      pagesAuthority.invalid("Saved staging does not match the final checkpoint", "VAULT_CATALOG_STAGING_INCOMPLETE");
     exactPublication = expectedMediaCount > 0
       && seenByJob >= expectedMediaCount
       && payload.sourceIncomplete !== true;
@@ -877,12 +886,12 @@ async function applyVaultUnsortedCompletion({ db = prisma, job, userId, result }
       expectedCount: expectedMediaCount,
       published: true,
       publicationMode: mode === "full" ? (exactPublication ? "exact" : "merge") : "merge",
-      ...(mode === "full" && exactPublication ? { catalogVerified: true } : {}),
+      ...(mode === "full" || warning ? { catalogVerified: exactPublication } : {}),
       warning,
       completedAt,
       lastFullScanAt: mode === "full" && exactPublication ? completedAt : undefined,
       lastMergeScanAt: mode === "full" && !exactPublication ? completedAt : undefined,
-      lastIncrementalScanAt: mode === "incremental" ? completedAt : undefined,
+      lastIncrementalScanAt: mode === "incremental" && !warning ? completedAt : undefined,
       lastError: null,
     },
     countOverride: nextCounts,
@@ -900,17 +909,21 @@ async function applyVaultUnsortedCompletion({ db = prisma, job, userId, result }
     ...payload,
     published: true,
     publicationMode: mode === "full" ? (exactPublication ? "exact" : "merge") : "merge",
-    incomplete: mode === "full" && !exactPublication,
+    incomplete: mode === "full" ? !exactPublication : Boolean(warning),
     expectedMediaCount,
     seenByJob,
     warning,
   };
 }
 
-async function recordVaultUnsortedFailure({ job, error, terminal, db = prisma }) {
+async function recordVaultUnsortedFailure({ job, error, terminal, db, preserveStaging = false }) {
   if (!job.creatorId || !job.agencyId) return null;
-  if (terminal) await db.mediaLibraryScanItem.deleteMany({ where: { jobId: job.id } });
-  const snapshot = await updateSnapshot(prisma, {
+  // Join the same root as the job transition. No pool checkout, no commit
+  // outside the caller and no mutation of another generation's staging.
+  if (terminal && !preserveStaging) await db.mediaLibraryScanItem.deleteMany({
+    where: { agencyId: job.agencyId, creatorId: job.creatorId, jobId: job.id },
+  });
+  const snapshot = await updateSnapshot(db, {
     agencyId: job.agencyId,
     creatorId: job.creatorId,
     patch: {

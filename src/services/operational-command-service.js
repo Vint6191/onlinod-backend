@@ -1,6 +1,5 @@
 "use strict";
-const { safeRetryPage, retryConflict } = require("./automation-safe-retry");
-const { retryWindow, operationReference } = require("./automation-operation-results");
+const { operationReference } = require("./automation-operation-results");
 const { digest } = require("./team-command-contract");
 const { dbAuthorityNow } = require("./db-time-authority-service");
 const { canUsePermission } = require("./team-access-control");
@@ -24,7 +23,52 @@ async function candidate(db, agencyId, creatorId, p) {
     },
   });
 }
-async function observeOperation(db, agencyId, creatorId, p, userId) {
+function operationViewRevision(family, creatorId, identity) {
+  return digest([family, creatorId, 0, identity]);
+}
+function versionConflict(family, observed) {
+  // Return only public coordinates. The normal read route refreshes the full
+  // authorized view. Never reflect parameters, continuation, tokens or payloads.
+  const coordinates = row => Object.fromEntries(
+    ["id", "jobId", "runId", "currentRunId", "generation", "decisionRevision", "leaseRevision",
+      "status", "state", "latestRunId", "latestRunStatus", "jobStatus", "latestDeliveryId", "writeCommitRevision", "enabled"].filter(k =>
+        ["string", "boolean", "number"].includes(typeof row?.[k])).map(k => [k, row[k]]));
+  const rows = Array.isArray(observed.native) ? observed.native : [observed.native];
+  return Object.assign(fail("OPERATION_VERSION_CONFLICT", "Данные изменились. Проверьте обновлённое состояние и повторите действие."), {
+    currentState: { family, revision: observed.revision, rows: rows.filter(Boolean).map(coordinates) },
+  });
+}
+
+// Bind a response to the same control state on both sides of the read.
+// Under repeatable read these observations see the caller's single snapshot.
+async function withOperationView(db, agencyId, creatorId, family, read) {
+  const families = Array.isArray(family) ? family : [family];
+  const revisions = () => Promise.all(families.map(name =>
+    observeOperation(db, agencyId, creatorId, { family: name, input: {} })));
+  let before = await revisions();
+  for (let attempt = 0; ; attempt++) {
+    const data = await read();
+    const after = await revisions();
+    const changed = after.findIndex((item, i) => item.revision !== before[i].revision);
+    if (changed < 0) return { ...data, ...Object.fromEntries(families.map((name, i) => [
+      Array.isArray(family) ? name + "OperationRevision" : "operationRevision", before[i].revision,
+    ])) };
+    if (attempt) throw versionConflict(families[changed], after[changed]);
+    before = after;
+  }
+}
+async function observeOperation(db, agencyId, creatorId, p, userId, options = {}) {
+  if (p.family === "vault") {
+    const { lockCatalog, catalogIdentity } = require("./vault-catalog-authority");
+    if (options.lock) await lockCatalog(db, { agencyId, creatorId });
+    const native = await catalogIdentity(db, { agencyId, creatorId });
+    return { revision: operationViewRevision(p.family, creatorId, native), native };
+  }
+  if (["automation_candidate","automation_delivery","automation_plan","subscriber","hidden"].includes(p.family)) {
+    const screen = await require("./automation-screen-revision").observeAutomationScreen(
+      db, agencyId, creatorId, p, userId, options);
+    if (screen) return screen;
+  }
   const state = await db.operationalControlState.findUnique({ where: { id: stateId(agencyId, creatorId, p.family) } });
   let native = null, window = null;
   if (p.family === "dialog_module") {
@@ -32,6 +76,7 @@ async function observeOperation(db, agencyId, creatorId, p, userId) {
       where: { agencyId_moduleKey: { agencyId, moduleKey: "dialog_intelligence" } },
       select: { updatedAt: true, enabled: true },
     });
+    if (native) native = { ...native, updatedAt: native.updatedAt?.toISOString() };
   } else if (p.family === "dialog") {
     const plan = await db.dialogScanRun.findFirst({
       where: { agencyId, creatorId, dialogId: "__dialog_discovery__" },
@@ -51,50 +96,18 @@ async function observeOperation(db, agencyId, creatorId, p, userId) {
       orderBy: [{ createdAt: "desc" }, { id: "desc" }],
       select: { id: true, status: true, generation: true },
     });
-  } else if (p.family === "vault") {
-    const row = await db.vaultUnsortedSnapshot.findUnique({ where: { agencyId_creatorId: { agencyId, creatorId } } });
-    native = row
-      ? { id: row.id, jobId: row.payload?.scan?.jobId || null, status: row.payload?.scan?.status || null }
-      : null;
-  } else if (["notification", "financial", "campaign"].includes(p.family)) {
-    const jobKey = {
-      notification: "catchup_notifications_scan",
-      financial: "financial_transactions_scan",
-      campaign: "fetch_campaigns",
-    }[p.family];
-    native = await db.jobInstance.findMany({
+  } else if (["notification", "financial", "campaign", "traffic_refresh", "analytics_refresh"].includes(p.family)) {
+    const latest = jobKey => db.jobInstance.findFirst({
       where: { agencyId, creatorId, jobKey },
       orderBy: [{ createdAt: "desc" }, { id: "desc" }],
-      take: 1,
-      select: { id: true, status: true },
+      select: { id: true, status: true, leaseRevision: true },
     });
-  } else if (["subscriber", "hidden"].includes(p.family)) {
-    const row = await db.subscriberDirectoryState.findFirst({ where: { agencyId, creatorId } });
-    native = { runId: row?.currentRunId || null };
-    if (p.family === "hidden")
-      native.item = await db.hiddenOnlineUser.findUnique({
-        where: { creatorId_fanId: { creatorId, fanId: p.input.fanId } },
-        select: { id: true, status: true, updatedAt: true },
-      });
-  } else if (p.family === "automation_candidate") {
-    const row = await candidate(db, agencyId, creatorId, p);
-    native = row ? {
-      id: row.id, updatedAt: row.updatedAt?.toISOString(), latestDeliveryId: row.latestDeliveryId,
-      generation: row.generation,
-      ...(p.input.module === "likes"
-        ? { decisionRevision: row.decisionRevision ?? 0, manualDecision: row.manualDecision ?? null }
-        : {}),
-    } : null;
-  } else if (p.family === "automation_delivery" && p.operation === "retry_safe") {
-    window = await retryWindow(db, agencyId, creatorId, p.input, userId);
-    native = await safeRetryPage(db, agencyId, creatorId, window.input);
-  } else if (p.family === "automation_delivery") {
-    // All other delivery operations address exactly one id (validated in the contract).
-    native = await db.automationDelivery.findMany({
-      where: { agencyId, creatorId, originKind: "AUTOMATION", id: p.input.deliveryId },
-      take: 1,
-      select: { id: true, status: true, leaseRevision: true, generation: true, writeCommitRevision: true },
-    });
+    const keys = { notification: "catchup_notifications_scan", financial: "financial_transactions_scan",
+      campaign: "fetch_campaigns", traffic_refresh: "fetch_campaigns" };
+    if (p.family === "analytics_refresh") {
+      native = await Promise.all([latest(keys.notification), latest(keys.financial), latest(keys.campaign),
+        db.subscriberDirectoryState.findFirst({ where: { agencyId, creatorId }, select: { currentRunId: true } })]);
+    } else native = await latest(keys[p.family]);
   }
   return { revision: digest([p.family, creatorId, state?.revision || 0, native, ...(p.input.cursor ? [p.input.cursor] : [])]), native, window };
 }
@@ -180,9 +193,22 @@ async function apply(db, agencyId, creatorId, userId, member, p, commandId) {
       agencyId, creatorId, p.input.deliveryId,
     );
   }
-  const observed = await observeOperation(db, agencyId, creatorId, p, userId);
+  let observed;
+  try {
+    observed = await observeOperation(db, agencyId, creatorId, p, userId, { lock: true });
+    return await applyObserved(db, agencyId, creatorId, userId, p, commandId, observed);
+  } catch (error) {
+    if (error?.code !== "OPERATION_VERSION_CONFLICT" || error.currentState?.family) throw error;
+    // A spent cursor has no valid successor. Never substitute the first page,
+    // nor leak internal receipt fields through an error response.
+    if (error.currentState) throw versionConflict(p.family, { revision: null, native: error.currentState });
+    if (observed) throw versionConflict(p.family, observed);
+    throw versionConflict(p.family, { revision: null, native: { status: p.input.cursor ? "CURSOR_INVALID" : "REFRESH_REQUIRED" } });
+  }
+}
+async function applyObserved(db, agencyId, creatorId, userId, p, commandId, observed) {
   if (observed.revision !== p.expectedRevision)
-    throw fail("OPERATION_VERSION_CONFLICT", "Operation changed; refresh before starting another action");
+    throw versionConflict(p.family, observed);
   const now = await dbAuthorityNow({ db }),
     common = { db, agencyId, creatorId, userId },
     input = p.input;
@@ -267,7 +293,7 @@ async function apply(db, agencyId, creatorId, userId, member, p, commandId) {
     const row = await candidate(db, agencyId, creatorId, p);
     if (!row) throw fail("candidate_not_found", "Candidate not found", 404);
     if ((input.expectedGeneration != null && input.expectedGeneration !== row.generation) ||
-        (input.expectedDeliveryId && input.expectedDeliveryId !== row.latestDeliveryId)) throw retryConflict();
+        (input.expectedDeliveryId && input.expectedDeliveryId !== row.latestDeliveryId)) throw versionConflict(p.family, observed);
     const i = {
       ...common,
       actorUserId: userId,
@@ -314,7 +340,7 @@ async function apply(db, agencyId, creatorId, userId, member, p, commandId) {
       if (!row) throw fail("DELIVERY_NOT_FOUND", "Delivery not found", 404);
       const terminalCancel = p.operation === "cancel" && ["COMPLETED","SKIPPED","FAILED","CANCELED"].includes(row.status);
       if (!terminalCancel && ((input.expectedLeaseRevision != null && row.leaseRevision !== input.expectedLeaseRevision) ||
-          (input.expectedGeneration != null && row.generation !== input.expectedGeneration))) throw retryConflict();
+          (input.expectedGeneration != null && row.generation !== input.expectedGeneration))) throw versionConflict(p.family, observed);
       value = await owner[
         { retry: "retryActionDelivery", cancel: "cancelActionDelivery", release: "releaseClaimByAdmin" }[p.operation]
       ]({ ...common, actorUserId: userId, ...input });
@@ -380,4 +406,4 @@ async function apply(db, agencyId, creatorId, userId, member, p, commandId) {
     throw fail("OPERATION_RECEIPT_LIMIT", "Operation summary exceeds limit", 413);
   return { humanReference: { outcome } };
 }
-module.exports = { snapshot, authorizeExtra, apply };
+module.exports = { snapshot, authorizeExtra, apply, withOperationView, operationViewRevision };

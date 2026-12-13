@@ -131,10 +131,10 @@ test("incremental Unsorted scan stops after the configured consecutive known-med
   const fx = fixture(["m1", "m2", "m3"]);
   const result = await applyVaultUnsortedChunk({
     db: fx.db,
-    job,
+    job: { ...job, params: { ...job.params, mode: "incremental" },
+      continuation: { phase: "media", mode: "incremental", messagesFolderId: "messages", offset: 0, pages: 0, scanned: 0, knownStreak: 0, stagedCount: 0 } },
     chunkResult: {
-      kind: "vault_unsorted_media_page",
-      continuation: { phase: "media", mode: "incremental", messagesFolderId: "messages", offset: 0, pages: 0, scanned: 0, knownStreak: 0 },
+      kind: "vault_unsorted_media_page", sourceOffset: 0, sourceRevision: 0, messagesFolderId: "messages",
       items: ["m1", "m2", "m3"].map((mediaId) => ({ mediaId, status: "UNSORTED", folderIds: [] })),
       hasMore: true,
       nextOffset: 3,
@@ -150,17 +150,22 @@ test("incremental Unsorted scan stops after the configured consecutive known-med
 test("full scan keeps the last complete generation visible until fenced completion", async () => {
   const fx = fixture(["old-1", "old-2"]);
   const fullJob = { ...job, params: { ...job.params, mode: "full" } };
-  await applyVaultUnsortedChunk({
+  fx.stage.set("foreign", { jobId: "other-owner", mediaId: "foreign" });
+  const transition = await applyVaultUnsortedChunk({
     db: fx.db,
     job: fullJob,
     chunkResult: {
-      kind: "vault_unsorted_begin",
-      continuation: { phase: "media", mode: "full", messagesFolderId: "messages", customFolderIds: ["custom-1"], offset: 0, pages: 0, scanned: 0, knownStreak: 0 },
+      kind: "vault_unsorted_lists_page", sourceOffset: 0, sourceRevision: 0, rawCount: 2, hasMore: false,
+      folders: [{ id: "messages", score: 20, expectedCount: 2 },
+        { id: "custom-1", score: -999, isCustom: true, expectedCount: 1 }],
     },
   });
   assert.equal(fx.calls.assetDeleteMany.length, 0);
   assert.equal(fx.assets.size, 2);
-  assert.equal(fx.calls.stageDeleteMany.length, 1);
+  assert.equal(transition.kind, "vault_unsorted_begin");
+  assert.deepEqual(transition.jobContinuationOverride.customFolderIds, ["custom-1"]);
+  assert.equal(fx.calls.stageDeleteMany.length, 0);
+  assert.equal(fx.stage.get("foreign").jobId, "other-owner");
   assert.equal(fx.getSnapshot().payload.scan.status, "RUNNING");
 });
 
@@ -173,7 +178,7 @@ test("verified full completion refreshes observed rows without shrinking the can
     folderIds: ["custom"], seenAt: new Date(), createdAt: new Date(), updatedAt: new Date(),
   });
   const fullJob = { ...job, params: { ...job.params, mode: "full" } };
-  const result = await applyVaultUnsortedCompletion({ db: fx.db, job: fullJob, result: { mode: "full", pages: 2, scanned: 1, expectedMediaCount: 1, knownStreak: 0 } });
+  const result = await applyVaultUnsortedCompletion({ db: fx.db, job: fullJob, result: { mode: "full", stagedCount: 1, pages: 2, scanned: 1, expectedMediaCount: 1, knownStreak: 0 } });
   assert.equal(fx.calls.assetDeleteMany.length, 0);
   assert.equal(fx.assets.get("fresh").catalogActive, true);
   assert.equal(fx.assets.get("stale").catalogActive, true);
@@ -197,7 +202,7 @@ test("incomplete full completion merges observed rows and preserves the previous
   const result = await applyVaultUnsortedCompletion({
     db: fx.db,
     job: fullJob,
-    result: { mode: "full", pages: 45, scanned: 1777, expectedMediaCount: 2104, knownStreak: 0, sourceIncomplete: true },
+    result: { mode: "full", stagedCount: 2, pages: 45, scanned: 1777, expectedMediaCount: 2104, knownStreak: 0, sourceIncomplete: true },
   });
   assert.equal(fx.calls.assetDeleteMany.length, 0);
   assert.equal([...fx.assets.values()].filter((row) => row.catalogActive).length, 3);
@@ -222,7 +227,7 @@ test("unknown source total is merge-only and can never shrink an existing catalo
   const result = await applyVaultUnsortedCompletion({
     db: fx.db,
     job: fullJob,
-    result: { mode: "full", pages: 18, scanned: 1, expectedMediaCount: 0, knownStreak: 0 },
+    result: { mode: "full", stagedCount: 1, pages: 18, scanned: 1, expectedMediaCount: 0, knownStreak: 0 },
   });
   assert.equal([...fx.assets.values()].filter((row) => row.catalogActive).length, 3);
   assert.equal(result.publicationMode, "merge");
@@ -248,10 +253,10 @@ test("full Messages page uses one staging UPSERT plus one lightweight snapshot U
   };
   await applyVaultUnsortedChunk({
     db: fx.db,
-    job: { ...job, params: { ...job.params, mode: "full" } },
+    job: { ...job, params: { ...job.params, mode: "full" },
+      continuation: { phase: "media", mode: "full", messagesFolderId: "messages", offset: 0, pages: 0, scanned: 0, knownStreak: 0, stagedCount: 0 } },
     chunkResult: {
-      kind: "vault_unsorted_media_page",
-      continuation: { phase: "media", mode: "full", messagesFolderId: "messages", offset: 0, pages: 0, scanned: 0, knownStreak: 0 },
+      kind: "vault_unsorted_media_page", sourceOffset: 0, sourceRevision: 0, messagesFolderId: "messages",
       items: ["m1", "m2", "m3"].map((mediaId) => ({ mediaId, status: "UNSORTED", mediaType: "photo", folderIds: [] })),
       hasMore: true,
       nextOffset: 3,
@@ -279,10 +284,10 @@ test("incremental page refreshes exact published counts in the snapshot UPDATE",
   };
   await applyVaultUnsortedChunk({
     db: fx.db,
-    job,
+    job: { ...job, params: { ...job.params, mode: "incremental" },
+      continuation: { phase: "media", mode: "incremental", messagesFolderId: "messages", offset: 0, pages: 0, scanned: 0, knownStreak: 0, stagedCount: 0 } },
     chunkResult: {
-      kind: "vault_unsorted_media_page",
-      continuation: { phase: "media", mode: "incremental", messagesFolderId: "messages", offset: 0, pages: 0, scanned: 0, knownStreak: 0 },
+      kind: "vault_unsorted_media_page", sourceOffset: 0, sourceRevision: 0, messagesFolderId: "messages",
       items: [
         { mediaId: "known-unsorted", status: "SORTED", folderIds: ["custom"] },
         { mediaId: "new-sorted", status: "SORTED", folderIds: ["custom"] },
@@ -365,4 +370,34 @@ test("orphan reconciliation never upgrades a merge-only full scan to verified", 
   assert.equal(state.snapshot.lastFullScanAt, null);
   assert.equal(state.snapshot.lastMergeScanAt, "2026-07-18T10:15:00.000Z");
   assert.equal(state.snapshot.scan.warning, "source incomplete");
+});
+
+test("Vault selects by score, count, preferred id and does not finish prematurely", async () => {
+  const fx = fixture();
+  const full = { ...job, params: { ...job.params, mode: "full", preferredMessagesFolderId: "preferred" } };
+  const lists = expectedCount => applyVaultUnsortedChunk({ db: fx.db, job: full, chunkResult: {
+    kind: "vault_unsorted_lists_page", sourceOffset: 0, sourceRevision: 0, rawCount: 3, hasMore: false,
+    folders: [{ id: "a", score: 20, expectedCount: 80 }, { id: "unrelated", score: 5, expectedCount: 5000 },
+      { id: "preferred", score: 20, expectedCount }],
+  } });
+  assert.equal((await lists(1)).jobContinuationOverride.messagesFolderId, "a");
+  const begin = (await lists(80)).jobContinuationOverride;
+  assert.equal(begin.messagesFolderId, "preferred");
+  assert.equal(begin.expectedCount, 80);
+  const media = (continuation, items) => applyVaultUnsortedChunk({ db: fx.db, job: { ...full, continuation }, chunkResult: {
+    kind: "vault_unsorted_media_page", sourceOffset: continuation.offset, sourceRevision: continuation.pageRevision,
+    messagesFolderId: "preferred", items, hasMore: false,
+  } });
+  let cursor = (await media(begin, [{ mediaId: "fresh" }])).jobContinuationOverride;
+  assert.equal(cursor.offset, 1);
+  for (let i = 1; i <= 3; i++) {
+    const retry = await media(cursor, []);
+    assert.equal(retry.runAfterMs, 1500);
+    cursor = retry.jobContinuationOverride;
+    assert.equal(cursor.offset, 1);
+    assert.equal(cursor.emptyTailAttempts, i);
+  }
+  const final = await media(cursor, []);
+  assert.equal(final.completionResult.sourceIncomplete, true);
+  assert.match(final.completionResult.incompleteReason, /previous catalog rows preserved/);
 });
