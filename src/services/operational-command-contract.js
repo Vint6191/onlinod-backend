@@ -4,6 +4,10 @@ const { CREATOR_OVERVIEW_RANGE_KEYS } = require("./analytics-range-contract");
 const id = z.string().trim().min(1).max(180),
   text = z.string().max(120),
   ids = z.array(id).max(500);
+const deliveryGuard = {
+  expectedLeaseRevision: z.number().int().nonnegative().optional(),
+  expectedGeneration: z.number().int().nonnegative().optional(),
+};
 const schemas = {
   traffic_refresh: {
     refresh: z.object({
@@ -82,14 +86,16 @@ const schemas = {
     action: z.object({
       module: z.enum(["follow_back", "follow", "likes", "sfs"]),
       candidateId: id,
+      expectedDeliveryId: id.optional(),
+      expectedGeneration: deliveryGuard.expectedGeneration,
       action: z.enum(["ignore", "block", "restore", "follow", "refollow", "like", "run", "retry"]),
     }),
   },
   automation_delivery: {
-    retry: z.object({ deliveryId: id }),
-    cancel: z.object({ deliveryId: id, reason: z.string().max(500).optional() }),
-    release: z.object({ deliveryId: id }),
-    retry_safe: z.object({ moduleKey: text.nullable().optional(), limit: z.number().int().min(1).max(100).optional() }),
+    retry: z.object({ ...deliveryGuard, deliveryId: id }),
+    cancel: z.object({ ...deliveryGuard, deliveryId: id, reason: z.string().max(500).optional() }),
+    release: z.object({ ...deliveryGuard, deliveryId: id }),
+    retry_safe: z.object({ cursor: z.string().regex(/^[a-f0-9]{64}$/).optional(), moduleKey: text.nullable().optional(), limit: z.number().int().min(1).max(100).optional() }),
   },
   automation_plan: {
     follow_back: z.object({ fanId: id.optional(), source: text.optional() }),

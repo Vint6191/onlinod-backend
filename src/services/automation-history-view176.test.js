@@ -9,16 +9,30 @@ function fixture() {
     .map((status, index) => ({id:String(index),status,agencyId:'agency',creatorId:'a',originKind:'AUTOMATION',finishedAt:index,updatedAt:index}));
   rows.push({...rows[1],id:'other-agency',agencyId:'other'}, {...rows[1],id:'not-accessible',creatorId:'b'}, {...rows[1],id:'custom',originKind:'CUSTOM'});
   const calls=[];
-  const select = where => rows.filter(row => row.agencyId===where.agencyId && row.originKind===where.originKind
-    && (!where.creatorId || (typeof where.creatorId==='string' ? row.creatorId===where.creatorId : where.creatorId.in.includes(row.creatorId)))
-    && (!where.status || (typeof where.status==='string' ? row.status===where.status : where.status.in.includes(row.status))));
+  // Use the real history predicate for both reads. The result filters combine
+  // the technical status with JSON markers under nested AND / OR groups.
+  function matches(row,where) {
+    return Object.entries(where).every(([key,filter])=>{
+      if(key==='AND') return filter.every(part=>matches(row,part));
+      if(key==='OR') return filter.some(part=>matches(row,part));
+      const actual=row[key] ?? null;
+      if(!filter || typeof filter!=='object') return actual===filter;
+      if('in' in filter) return filter.in.includes(actual);
+      const value=filter.path ? filter.path.reduce((obj,k)=>obj?.[k],actual) ?? null : actual;
+      if('equals' in filter) return filter.equals===require('@prisma/client').Prisma.AnyNull
+        ? value===null : value===filter.equals;
+      if('not' in filter) return value!==null && value!==filter.not;
+      throw new Error('Unhandled test predicate for '+key);
+    });
+  }
+  const select = where => rows.filter(row => matches(row,where));
   const prisma={automationDelivery:{
     async findMany(input){calls.push(input);const data=select(input.where);if(input.orderBy[0].finishedAt)data.sort((a,b)=>b.finishedAt-a.finishedAt);return data.slice(input.skip,input.skip+input.take);},
     async count({where}){return select(where).length;},
   }};
   const module={exports:{}};
   vm.runInNewContext(fs.readFileSync(require.resolve('./automation-action-delivery-service'),'utf8'),{
-    module,exports:module.exports,console,require:name=>name==='../prisma'?prisma:name==='node:crypto'||name==='./bump-potential-effect-service'?require(name):{},
+    module,exports:module.exports,console,require:name=>name==='../prisma'?prisma:name==='node:crypto'||name==='./bump-potential-effect-service'||name==='./automation-result-filters'?require(name):{},
   });
   return {read:input=>module.exports.listActionDeliveries({agencyId:'agency',creatorIds:['a'],...input}),calls};
 }

@@ -62,7 +62,7 @@ async function apply(tx, agencyId, userId, member, c, context, deviceId) {
   const p = c.payload;
   let value;
   if (c.action === "operation.control")
-    return require("./operational-command-service").apply(tx, agencyId, c.targetId, userId, member, p);
+    return require("./operational-command-service").apply(tx, agencyId, c.targetId, userId, member, p, c.commandId);
   if (c.action.startsWith("claims.")) {
     const isTip = c.action === "claims.tip";
     const row = isTip

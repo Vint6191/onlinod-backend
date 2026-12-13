@@ -1,5 +1,6 @@
 "use strict";
-const { safeRetryPage } = require("./automation-safe-retry");
+const { safeRetryPage, retryConflict } = require("./automation-safe-retry");
+const { retryWindow, operationReference } = require("./automation-operation-results");
 const { digest } = require("./team-command-contract");
 const { dbAuthorityNow } = require("./db-time-authority-service");
 const { canUsePermission } = require("./team-access-control");
@@ -23,9 +24,9 @@ async function candidate(db, agencyId, creatorId, p) {
     },
   });
 }
-async function observeOperation(db, agencyId, creatorId, p) {
+async function observeOperation(db, agencyId, creatorId, p, userId) {
   const state = await db.operationalControlState.findUnique({ where: { id: stateId(agencyId, creatorId, p.family) } });
-  let native = null;
+  let native = null, window = null;
   if (p.family === "dialog_module") {
     native = await db.moduleSetting.findUnique({
       where: { agencyId_moduleKey: { agencyId, moduleKey: "dialog_intelligence" } },
@@ -85,20 +86,21 @@ async function observeOperation(db, agencyId, creatorId, p) {
         : {}),
     } : null;
   } else if (p.family === "automation_delivery" && p.operation === "retry_safe") {
-    native = await safeRetryPage(db, agencyId, creatorId, p.input);
+    window = await retryWindow(db, agencyId, creatorId, p.input, userId);
+    native = await safeRetryPage(db, agencyId, creatorId, window.input);
   } else if (p.family === "automation_delivery") {
     // All other delivery operations address exactly one id (validated in the contract).
     native = await db.automationDelivery.findMany({
       where: { agencyId, creatorId, originKind: "AUTOMATION", id: p.input.deliveryId },
       take: 1,
-      select: { id: true, status: true, leaseRevision: true },
+      select: { id: true, status: true, leaseRevision: true, generation: true, writeCommitRevision: true },
     });
   }
-  return { revision: digest([p.family, creatorId, state?.revision || 0, native]), native };
+  return { revision: digest([p.family, creatorId, state?.revision || 0, native, ...(p.input.cursor ? [p.input.cursor] : [])]), native, window };
 }
 
-async function snapshot(db, agencyId, creatorId, p) {
-  return (await observeOperation(db, agencyId, creatorId, p)).revision;
+async function snapshot(db, agencyId, creatorId, p, userId) {
+  return (await observeOperation(db, agencyId, creatorId, p, userId)).revision;
 }
 async function authorizeExtra(db, member, p) {
   for (const key of permissions(p))
@@ -168,9 +170,15 @@ function compact(value, depth = 0) {
     }
   return result;
 }
-async function apply(db, agencyId, creatorId, userId, member, p) {
+async function apply(db, agencyId, creatorId, userId, member, p, commandId) {
   await authorizeExtra(db, member, p);
-  const observed = await observeOperation(db, agencyId, creatorId, p);
+  if (p.family === "automation_delivery" && p.operation !== "retry_safe") {
+    await db.$queryRawUnsafe(
+      'SELECT id FROM "AutomationDelivery" WHERE "agencyId"=$1 AND "creatorId"=$2 AND id=$3 FOR UPDATE',
+      agencyId, creatorId, p.input.deliveryId,
+    );
+  }
+  const observed = await observeOperation(db, agencyId, creatorId, p, userId);
   if (observed.revision !== p.expectedRevision)
     throw fail("OPERATION_VERSION_CONFLICT", "Operation changed; refresh before starting another action");
   const now = await dbAuthorityNow({ db }),
@@ -256,6 +264,8 @@ async function apply(db, agencyId, creatorId, userId, member, p) {
   else if (p.family === "automation_candidate") {
     const row = await candidate(db, agencyId, creatorId, p);
     if (!row) throw fail("candidate_not_found", "Candidate not found", 404);
+    if ((input.expectedGeneration != null && input.expectedGeneration !== row.generation) ||
+        (input.expectedDeliveryId && input.expectedDeliveryId !== row.latestDeliveryId)) throw retryConflict();
     const i = {
       ...common,
       actorUserId: userId,
@@ -292,18 +302,17 @@ async function apply(db, agencyId, creatorId, userId, member, p) {
     if (p.operation === "retry_safe") {
       // Apply the exact page covered by the version above. Never fill a hole
       // with a different delivery, even when both have a retryable failure.
-      const rows = observed.native;
-      for (const row of rows) {
-        await owner.retryActionDelivery({
-          ...common, actorUserId: userId, deliveryId: row.id, expectedRetry: row,
-        });
-      }
-      value = { requested: rows.length, retried: rows.length };
+      value = await require("./automation-retry-batch").executeRetryBatch({
+        db, agencyId, creatorId, actorUserId: userId, rows: observed.native, input: observed.window.input,
+      });
     } else {
       const row = await db.automationDelivery.findFirst({
         where: { agencyId, creatorId, id: input.deliveryId, originKind: "AUTOMATION" },
       });
       if (!row) throw fail("DELIVERY_NOT_FOUND", "Delivery not found", 404);
+      const terminalCancel = p.operation === "cancel" && ["COMPLETED","SKIPPED","FAILED","CANCELED"].includes(row.status);
+      if (!terminalCancel && ((input.expectedLeaseRevision != null && row.leaseRevision !== input.expectedLeaseRevision) ||
+          (input.expectedGeneration != null && row.generation !== input.expectedGeneration))) throw retryConflict();
       value = await owner[
         { retry: "retryActionDelivery", cancel: "cancelActionDelivery", release: "releaseClaimByAdmin" }[p.operation]
       ]({ ...common, actorUserId: userId, ...input });
@@ -337,8 +346,11 @@ async function apply(db, agencyId, creatorId, userId, member, p) {
     });
     value = { rangeKey: earnings.rangeKey, subscriberJobId: subscribers.job?.id || subscribers.run?.jobId || null };
   }
-  if (value?.ok === false)
-    throw fail(value.code || "OPERATION_REJECTED", value.error || "Operation could not be applied");
+  if (value?.ok === false) {
+    const reason = p.family === "automation_candidate" && typeof value.reason === "string" &&
+      /^[a-z][a-z0-9_]{0,39}$/.test(value.reason) ? value.reason : "OPERATION_REJECTED";
+    throw fail(value.code || reason, value.error || "Operation could not be applied");
+  }
   const state = await db.operationalControlState.upsert({
     where: { id: stateId(agencyId, creatorId, p.family) },
     create: {
@@ -357,8 +369,11 @@ async function apply(db, agencyId, creatorId, userId, member, p) {
     family: p.family,
     operation: p.operation,
     committedControlRevision: state.revision,
-    ...compact(value || {}),
   };
+  if (p.family === "automation_delivery" || p.family === "automation_candidate") {
+    return operationReference({ db, agencyId, creatorId, userId, commandId, p, value, base: outcome, window: observed.window });
+  }
+  Object.assign(outcome, compact(value || {}));
   if (Buffer.byteLength(JSON.stringify(outcome)) > 6000)
     throw fail("OPERATION_RECEIPT_LIMIT", "Operation summary exceeds limit", 413);
   return { humanReference: { outcome } };

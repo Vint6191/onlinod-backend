@@ -35,6 +35,7 @@ function handler(cancel) {
       // Never echo a malformed payload (it may contain credential fields).
       return res.status(error?.issues ? 400 : Number(error?.status) || 500).json({
         ok: false,
+        ...(error.finalAutomationCommandId ? { commandId: error.finalAutomationCommandId, final: true } : {}),
         code: error?.issues ? "VALIDATION_ERROR" : error?.code || "MANAGEMENT_COMMAND_FAILED",
         error: error?.issues
           ? "Invalid management command"
@@ -57,10 +58,37 @@ router.post("/v1/operation-preview", async(req,res)=>{
    if((p.family==='dialog_module') !== (envelope.creatorId===''))throw Object.assign(new Error('Invalid target'),{status:400});
    const authority=await require("../services/management-commit-authority-service").assertManagementCommitAuthority({tx,agencyId:req.auth.agencyId,actorMember:req.auth.membership,creatorIds:envelope.creatorId?[envelope.creatorId]:[]});
    await owner.authorizeExtra(tx,authority.member,p);
-   return {ok:true,expectedRevision:await owner.snapshot(tx,req.auth.agencyId,envelope.creatorId,p)};
+   return {ok:true,expectedRevision:await owner.snapshot(tx,req.auth.agencyId,envelope.creatorId,p,req.auth.userId)};
   },{profile:"SECRET_READ",maxAttempts:1});
   res.setHeader("Cache-Control","no-store, private");return res.json(result);
  }catch(error){return res.status(error?.issues?400:Number(error?.status)||500).json({ok:false,code:error?.issues?"VALIDATION_ERROR":error?.code||"OPERATION_PREVIEW_FAILED",error:"Operation could not be prepared; refresh current data"});}
+});
+router.post("/v1/operation-results", async (req, res) => {
+  res.setHeader("Cache-Control", "no-store, private");
+  try {
+    const { z } = require("zod");
+    const input = z.object({
+      creatorId: z.string().trim().min(1).max(180),
+      commandId: z.string().uuid().transform(v => v.toLowerCase()),
+      offset: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER).optional(),
+      limit: z.number().int().min(1).max(100).optional(),
+    }).strict().parse(req.body);
+    const result = await require("../services/db-commit-kernel").runRootCommit(prisma, async ({ tx }) => {
+      const { agencyId, userId, membership } = req.auth;
+      const authority = await require("../services/management-commit-authority-service")
+        .assertManagementCommitAuthority({ tx, agencyId, actorMember: membership, creatorIds: [input.creatorId] });
+      await require("../services/operational-command-service").authorizeExtra(tx, authority.member, { family: "automation_delivery" });
+      return require("../services/automation-operation-results").readResults(tx, agencyId, userId, input);
+    }, { profile: "SECRET_READ", maxAttempts: 1 });
+    return res.json(result);
+  } catch (error) {
+    if (error.code === "MANAGEMENT_CREATOR_RETIRED")
+      return res.status(404).json({ ok: false, code: "OPERATION_RESULTS_NOT_FOUND", error: "Results unavailable" });
+    return res.status(error.issues ? 400 : Number(error.status) || 500).json({
+      ok: false, code: error.issues ? "VALIDATION_ERROR" : error.code || "OPERATION_RESULTS_FAILED",
+      error: "Operation results unavailable",
+    });
+  }
 });
 router.post("/v1", handler(false));
 router.post("/v1/cancel", handler(true));

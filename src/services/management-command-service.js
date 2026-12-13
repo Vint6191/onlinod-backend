@@ -295,7 +295,19 @@ async function executeManagementCommand({ db, agencyId, userId, actorMember, dev
           result: available ? stable(current) : null,
         };
       }
-      const value = await apply(tx, agencyId, userId, authority.member, deviceId, c, context);
+      let value;
+      try {
+        value = await apply(tx, agencyId, userId, authority.member, deviceId, c, context);
+      } catch (error) {
+        // A definitive business refusal is meaningful only after checking the
+        // receipt for this principal and command. Never infer it from HTTP alone.
+        if (c.action === "operation.control" && ["automation_delivery", "automation_candidate", "automation_plan"].includes(c.payload.family)
+            && [400, 404, 409, 422].includes(error?.status) && error.code &&
+            !["MANAGEMENT_COMMAND_CONFLICT", "OPERATION_RESULTS_UNAVAILABLE"].includes(error.code)) {
+          error.finalAutomationCommandId = c.commandId;
+        }
+        throw error;
+      }
       // No snapshots of notes, names or ciphertext in the receipt. These belong to
       // their canonical rows. Recovery compares a digest under fresh authority.
       const reference = {

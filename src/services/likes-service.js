@@ -1,4 +1,5 @@
 "use strict";
+const { freshLikeWhere } = require("./automation-result-filters");
 
 const crypto = require("node:crypto");
 const { manualLikeDecision, likeProjectionWhere, likeSnapshotWhere } = require("./like-decision");
@@ -386,7 +387,7 @@ async function planLikesLocked({ db, agencyId, creatorId, userId = null, candida
   if (!snapshot?.currentRunId) return { ok: false, created: false, reason: "snapshot_not_ready", planned: 0, skipped: {} };
   const now = new Date();
   const completedToday = await db.automationDelivery.count({
-    where: { agencyId, creatorId, moduleKey: LIKES_MODULE_KEY, actionType: LIKE_POST_ACTION_TYPE, status: "COMPLETED", finishedAt: { gte: dayStart(now) } },
+    where: { agencyId, creatorId, moduleKey: LIKES_MODULE_KEY, ...freshLikeWhere(), finishedAt: { gte: dayStart(now) } },
   });
   const activeCount = await db.automationDelivery.count({
     where: { agencyId, creatorId, moduleKey: LIKES_MODULE_KEY, actionType: LIKE_POST_ACTION_TYPE, status: { in: ACTIVE_DELIVERY_STATUSES } },
@@ -659,7 +660,7 @@ async function validateLikeCandidate({ delivery, candidate, observation, control
     };
   }
   const completedToday = await db.automationDelivery.count({
-    where: { agencyId: delivery.agencyId, creatorId: delivery.creatorId, moduleKey: LIKES_MODULE_KEY, actionType: LIKE_POST_ACTION_TYPE, status: "COMPLETED", finishedAt: { gte: dayStart(now) }, id: { not: delivery.id } },
+    where: { agencyId: delivery.agencyId, creatorId: delivery.creatorId, moduleKey: LIKES_MODULE_KEY, ...freshLikeWhere(), finishedAt: { gte: dayStart(now) }, id: { not: delivery.id } },
   });
   if (completedToday >= settings.dailyLimit) {
     const retryAt = new Date(dayStart(now)); retryAt.setDate(retryAt.getDate() + 1);
@@ -781,8 +782,8 @@ async function listLikes({ agencyId, creatorId, search = "", state = null, offse
       db.automationDelivery.count({ where: { agencyId, creatorId, moduleKey: LIKES_MODULE_KEY, status: "QUEUED" } }),
       db.automationDelivery.count({ where: { agencyId, creatorId, moduleKey: LIKES_MODULE_KEY, status: "CLAIMED" } }),
       db.automationDelivery.count({ where: { agencyId, creatorId, moduleKey: LIKES_MODULE_KEY, status: { in: ["RUNNING", "COMMITTING", "RECONCILE_REQUIRED"] } } }),
-      db.automationDelivery.count({ where: { agencyId, creatorId, moduleKey: LIKES_MODULE_KEY, status: "COMPLETED", finishedAt: { gte: dayStart(now) } } }),
-      db.automationDelivery.count({ where: { agencyId, creatorId, moduleKey: LIKES_MODULE_KEY, status: "COMPLETED", finishedAt: { gte: monthStart(now) } } }),
+      db.automationDelivery.count({ where: { agencyId, creatorId, moduleKey: LIKES_MODULE_KEY, ...freshLikeWhere(), finishedAt: { gte: dayStart(now) } } }),
+      db.automationDelivery.count({ where: { agencyId, creatorId, moduleKey: LIKES_MODULE_KEY, ...freshLikeWhere(), finishedAt: { gte: monthStart(now) } } }),
       db.automationDelivery.count({ where: { agencyId, creatorId, moduleKey: LIKES_MODULE_KEY, status: "FAILED" } }),
       db.automationDelivery.count({ where: { agencyId, creatorId, moduleKey: LIKES_MODULE_KEY, status: "SKIPPED" } }),
     ]),

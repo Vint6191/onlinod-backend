@@ -1,4 +1,5 @@
 "use strict";
+const { knownFailureWhere, withoutMarker } = require("./automation-result-filters");
 const { runDbTransaction } = require("./db-transaction-service");
 
 const { runRootCommit } = require("./db-commit-kernel");
@@ -25,6 +26,8 @@ function counterShape() {
     total: 0,
     completed: 0,
     failed: 0,
+    unknown: 0,
+    already: 0,
     skipped: 0,
     canceled: 0,
     sent: 0,
@@ -40,13 +43,22 @@ function classifyAutomationDelivery(row) {
   const counters = counterShape();
   counters.total = 1;
   const status = String(row?.status || "").toUpperCase();
+  const action = String(row?.actionType || "").toUpperCase();
+  const result = object(row?.result);
+  if (status === "FAILED" && (row.failureCode === "outcome_unresolved_do_not_retry" || result.outcomeState === "UNRESOLVED_DO_NOT_RETRY")) {
+    counters.unknown = 1;
+    return counters;
+  }
+  if (status === "COMPLETED" && action === "LIKE_POST" &&
+      [row.failureCode, result.code, result.validationCode].includes("already_liked")) {
+    counters.already = 1;
+    return counters;
+  }
   if (status === "COMPLETED") counters.completed = 1;
   if (status === "FAILED") counters.failed = 1;
   if (status === "SKIPPED") counters.skipped = 1;
   if (status === "CANCELED") counters.canceled = 1;
 
-  const action = String(row?.actionType || "").toUpperCase();
-  const result = object(row?.result);
   if (status === "COMPLETED" && action === "SEND_MESSAGE") counters.sent = 1;
   if (result.replied === true || result.code === "replied") counters.replied = 1;
   if (status === "COMPLETED" && ["FOLLOW_BACK", "FOLLOW_FAN", "SFS_FOLLOW_TARGET"].includes(action)) counters.followed = 1;
@@ -137,14 +149,18 @@ async function archiveAutomationDeliveryBatch({ tx, rows, olderThan, strict = fa
       AND d."originKind" = 'AUTOMATION' AND d."status" IN ('COMPLETED','FAILED','SKIPPED','CANCELED')
       AND d."finishedAt" IS NOT NULL AND d."finishedAt" < $2::timestamp
       AND d."failureCode" IS DISTINCT FROM 'outcome_unresolved_do_not_retry'
+      AND d."result"->>'outcomeState' IS DISTINCT FROM 'UNRESOLVED_DO_NOT_RETRY'
       AND (d."remoteLifecycleState" IS NULL OR d."remoteLifecycleState" = 'SETTLED')
       AND (d."actionType" <> 'MASS_QUEUE_CREATE' OR d."intentAcknowledgedAt" IS NOT NULL)
     RETURNING d.*`, ids, new Date(olderThan)) : [];
   if (strict && deletedRows.length !== rows.length) throw adminError("ADMIN_ARCHIVE_SELECTION_CHANGED", "Selection changed, is outside scope, or contains protected/live records; reload before archiving", 409);
   const groups = groupDeliveriesForArchive(deletedRows).sort((a,b) => JSON.stringify([a.creatorId,a.moduleKey,a.actionType,a.periodStart]).localeCompare(JSON.stringify([b.creatorId,b.moduleKey,b.actionType,b.periodStart])));
   if (groups.length) {
-    const data = groups.map(group => ({ ...group, id: "ama_" + createHash("sha256").update(JSON.stringify([group.creatorId, group.moduleKey, group.actionType, group.periodStart])).digest("hex") }));
-    const counters = Object.keys(counterShape());
+    // The existing monthly table stores technical terminal counts. For
+    // LIKE_POST, liked now measures actual likes and completed includes both
+    // new and pre-existing reactions. Unknown outcomes stay in the live table.
+    const data = groups.map(({ unknown, already, ...group }) => ({ ...group, completed: group.completed + already, id: "ama_" + createHash("sha256").update(JSON.stringify([group.creatorId, group.moduleKey, group.actionType, group.periodStart])).digest("hex") }));
+    const counters = Object.keys(counterShape()).filter(key => key !== "unknown" && key !== "already");
     const names = ['id','agencyId','creatorId','moduleKey','actionType','periodStart','firstAt','lastAt',...counters];
     const quoted = names.map(name => '"' + name + '"').join(',');
     const types = names.map(name => '"' + name + '" ' + (counters.includes(name) ? 'integer' : ['periodStart','firstAt','lastAt'].includes(name) ? 'timestamp' : 'text')).join(',');
@@ -172,6 +188,7 @@ async function compactAutomationDeliveries({ olderThan, batchSize = 500, db = nu
   let hasMore = false;
   for (; batches < 4; batches += 1) {
     const lifecycleGuards = [
+      withoutMarker("outcomeState", "UNRESOLVED_DO_NOT_RETRY"),
       { OR: [{ failureCode: null }, { failureCode: { not: "outcome_unresolved_do_not_retry" } }] },
       { OR: [{ remoteLifecycleState: null }, { remoteLifecycleState: "SETTLED" }] },
       { OR: [{ actionType: { not: "MASS_QUEUE_CREATE" } }, { intentAcknowledgedAt: { not: null } }] },
@@ -241,22 +258,31 @@ async function getAutomationMetrics({ agencyId, creatorId, from = null, to = nul
     }),
     tx.$queryRawUnsafe(`SELECT "moduleKey",to_char("finishedAt" AT TIME ZONE 'UTC','YYYY-MM') period,
       count(*)::bigint total,
-      count(*) FILTER(WHERE status='COMPLETED')::bigint completed,
-      count(*) FILTER(WHERE status='FAILED')::bigint failed,
+      count(*) FILTER(WHERE status='COMPLETED' AND NOT existing_like)::bigint completed,
+      count(*) FILTER(WHERE status='FAILED' AND NOT unresolved)::bigint failed,
+      count(*) FILTER(WHERE unresolved)::bigint "unknown",
+      count(*) FILTER(WHERE existing_like)::bigint already,
       count(*) FILTER(WHERE status='SKIPPED')::bigint skipped,
       count(*) FILTER(WHERE status='CANCELED')::bigint canceled,
       count(*) FILTER(WHERE status='COMPLETED' AND "actionType"='SEND_MESSAGE')::bigint sent,
-      count(*) FILTER(WHERE result->>'replied'='true' OR result->>'code'='replied')::bigint replied,
+      count(*) FILTER(WHERE NOT unresolved AND NOT existing_like AND (result->>'replied'='true' OR result->>'code'='replied'))::bigint replied,
       count(*) FILTER(WHERE status='COMPLETED' AND "actionType" IN ('FOLLOW_BACK','FOLLOW_FAN','SFS_FOLLOW_TARGET'))::bigint followed,
       count(*) FILTER(WHERE status='COMPLETED' AND "actionType" IN ('UNFOLLOW_FAN','SFS_UNFOLLOW_TARGET'))::bigint unfollowed,
-      count(*) FILTER(WHERE status='COMPLETED' AND "actionType" IN ('LIKE_POST','SFS_LIKE_COMMENT'))::bigint liked,
+      count(*) FILTER(WHERE status='COMPLETED' AND NOT existing_like AND "actionType" IN ('LIKE_POST','SFS_LIKE_COMMENT'))::bigint liked,
       count(*) FILTER(WHERE status='COMPLETED' AND "actionType"='SFS_COMMENT_POST')::bigint commented
-      FROM "AutomationDelivery" WHERE "agencyId"=$1 AND "creatorId"=$2 AND "originKind"='AUTOMATION'
-      AND status IN ('COMPLETED','FAILED','SKIPPED','CANCELED') AND "finishedAt">=$3 AND "finishedAt"<=$4
+      FROM (
+        SELECT "moduleKey", "finishedAt", status, "actionType", result,
+          status='FAILED' AND COALESCE("failureCode"='outcome_unresolved_do_not_retry'
+            OR result->>'outcomeState'='UNRESOLVED_DO_NOT_RETRY',false) AS unresolved,
+          status='COMPLETED' AND "actionType"='LIKE_POST' AND COALESCE("failureCode"='already_liked'
+            OR result->>'code'='already_liked' OR result->>'validationCode'='already_liked',false) AS existing_like
+        FROM "AutomationDelivery" WHERE "agencyId"=$1 AND "creatorId"=$2 AND "originKind"='AUTOMATION'
+        AND status IN ('COMPLETED','FAILED','SKIPPED','CANCELED') AND "finishedAt">=$3 AND "finishedAt"<=$4
+      ) outcomes
       GROUP BY "moduleKey",period`, agencyId,creatorId,start,end),
     tx.automationDelivery.groupBy({
       by: ["moduleKey", "failureCode"],
-      where: { agencyId, creatorId, originKind: "AUTOMATION", status: "FAILED", finishedAt: { gte: start, lte: end } },
+      where: { agencyId, creatorId, originKind: "AUTOMATION", ...knownFailureWhere(), finishedAt: { gte: start, lte: end } },
       _count: { _all: true },
     }),
   ]), { isolationLevel: "RepeatableRead", maxWait: 5000, timeout: 15000 });
@@ -273,7 +299,12 @@ async function getAutomationMetrics({ agencyId, creatorId, from = null, to = nul
   const coarse = [];
   for (const row of archived) {
     const periodStart = new Date(row.periodStart), periodEnd = new Date(Date.UTC(periodStart.getUTCFullYear(),periodStart.getUTCMonth()+1,1)-1);
-    if (start <= periodStart && end >= periodEnd) add(row.moduleKey, periodStart.toISOString().slice(0,7), row);
+    // Old LIKE_POST aggregates had liked == completed. Their lost source
+    // detail cannot be reconstructed. Keep their published totals unchanged.
+    const already = row.actionType === "LIKE_POST" ? Math.max(0, row.completed - row.liked) : 0;
+    if (start <= periodStart && end >= periodEnd) add(row.moduleKey, periodStart.toISOString().slice(0,7), {
+      ...row, already, completed: row.completed - already,
+    });
     else coarse.push({ moduleKey: row.moduleKey, actionType: row.actionType, from: periodStart, to: periodEnd });
   }
   for (const row of liveRows) add(row.moduleKey, row.period, row);

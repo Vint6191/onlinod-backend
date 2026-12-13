@@ -1684,6 +1684,10 @@ async function completeActionDelivery(input) {
   // Preserve the accepted SFS outcome in the durable receipt used by cleanup
   // handoff and retirement, including clients that send outcomeCode separately.
   if(delivery.moduleKey===SFS_MODULE_KEY&&outcomeCode)result.code=outcomeCode.trim().toLowerCase();
+  // Older clients may pass the pre-existing reaction only as outcomeCode.
+  if (delivery.moduleKey === "likes" && delivery.actionType === "LIKE_POST" && outcomeCode) {
+    result.code = outcomeCode.trim().toLowerCase();
+  }
   if (isCommentDelivery(delivery)) {
     const preflightSkip = input.status === "SKIPPED" && !delivery.writeCommitAt
       && outcomeCode === "already_commented" && result.preflight === true;
@@ -1893,7 +1897,9 @@ async function listActionDeliveries({ agencyId, creatorId, creatorIds = null, mo
     : view === "history" ? ["COMPLETED", "FAILED", "SKIPPED", "CANCELED"] : null;
   if (view && !viewStatuses) throw new ActionDeliveryError("DELIVERY_VIEW_INVALID", "Choose queue or history", 400);
   const selectedStatuses = status ? (Array.isArray(status) ? status : [status]) : null;
-  if (viewStatuses && selectedStatuses?.some(value => !viewStatuses.includes(value))) {
+  const historyFilter = view === "history" && selectedStatuses;
+  const allowed = historyFilter ? [...viewStatuses, "UNKNOWN", "ALREADY_LIKED"] : viewStatuses;
+  if (allowed && selectedStatuses?.some(value => !allowed.includes(value))) {
     throw new ActionDeliveryError("DELIVERY_STATUS_VIEW_MISMATCH", "This status does not belong to the selected view", 400);
   }
   const statusFilter = selectedStatuses
@@ -1905,7 +1911,9 @@ async function listActionDeliveries({ agencyId, creatorId, creatorIds = null, mo
     ...(creatorId ? { creatorId } : Array.isArray(creatorIds) ? { creatorId: { in: creatorIds } } : {}),
     ...(moduleKey ? { moduleKey } : {}),
     ...(actionType ? { actionType } : {}),
-    ...(statusFilter ? { status: statusFilter } : {}),
+    ...(historyFilter
+      ? { AND: [{ OR: selectedStatuses.map(require("./automation-result-filters").historyStatusWhere) }] }
+      : statusFilter ? { status: statusFilter } : {}),
     ...(deviceId ? { claimedByDeviceId: deviceId } : {}),
     ...(search ? { OR: [{ fanId: { contains: search, mode: "insensitive" } }, { targetId: { contains: search, mode: "insensitive" } }] } : {}),
   };
@@ -1933,6 +1941,10 @@ async function listActionDeliveries({ agencyId, creatorId, creatorIds = null, mo
   return { ok: true, items, count, offset: skip, nextOffset: skip + items.length, hasMore: skip + items.length < count };
 }
 
+function unsafeRetry(reason, message) {
+  return Object.assign(new ActionDeliveryError("DELIVERY_UNSAFE_RETRY", message), { reason });
+}
+
 async function retryActionDelivery({ agencyId, actorUserId, deliveryId, db = prisma, expectedRetry = null }) {
   const delivery = await db.automationDelivery.findFirst({ where: { id: deliveryId, agencyId, originKind: "AUTOMATION" } });
   const retryGuard = safeRetryGuard(expectedRetry, delivery);
@@ -1942,26 +1954,39 @@ async function retryActionDelivery({ agencyId, actorUserId, deliveryId, db = pri
     throw new ActionDeliveryError("DELIVERY_NOT_RETRYABLE", `Delivery status ${delivery.status} cannot be retried`);
   }
   if (delivery.failureCode && ["permission_denied", "invalid_payload", "fan_not_found", "blocked", "creator_revoked", "custom_media_programmatic_forbidden"].includes(delivery.failureCode)) {
-    throw new ActionDeliveryError("DELIVERY_UNSAFE_RETRY", `Failure ${delivery.failureCode} requires a new action generation`);
+    throw unsafeRetry(delivery.failureCode, `Failure ${delivery.failureCode} requires a new action generation`);
   }
+  // A246: after expiry the operator can finish the original recovery.
+  // An open reconciliation or a generic retry batch never gets this exception.
+  const restoreAfterExpiry = !expectedRetry && delivery.status === "FAILED" &&
+    (isFollowRecoveryDelivery(delivery) || isSfsCleanupDelivery(delivery));
   if (deliveryRequiresReconciliation(delivery) ||
+      (!restoreAfterExpiry && (delivery.failureCode === "outcome_unresolved_do_not_retry" ||
+        delivery.result?.outcomeState === "UNRESOLVED_DO_NOT_RETRY")) ||
       (delivery.status === "FAILED" && automationActionWriteSemantics(delivery.actionType) === "NON_IDEMPOTENT_WRITE" && !SAFE_RETRY_CATEGORIES.includes(delivery.failureCategory))) {
     throw new ActionDeliveryError("DELIVERY_RECONCILIATION_REQUIRED", "Unknown provider outcome must be reconciled before retry");
   }
   const control = await assertDeliveryControl(delivery, {db});
   let retryAt = new Date();
+  // A SQL savepoint cannot undo a deferred JOB_AVAILABLE callback. In a
+  // batch only register it after the owner has accepted both writes.
+  let deferredRefresh;
+  async function refresh(validation) {
+    if (expectedRetry) deferredRefresh = validation;
+    else await scheduleValidationFanRefresh(delivery, validation, "retry", db);
+  }
   if (delivery.moduleKey === "bumps") {
     const validation = await validateBumpDelivery({ delivery, control, now: retryAt, db });
-    if (validation.refreshRequired === true) await scheduleValidationFanRefresh(delivery, validation, "retry", db);
+    if (validation.refreshRequired === true) await refresh(validation);
     if (validation.ok === false && validation.terminal === true) {
-      throw new ActionDeliveryError("DELIVERY_UNSAFE_RETRY", `Bump delivery is no longer valid: ${validation.code || "validation_failed"}`);
+      throw unsafeRetry(validation.code || "validation_failed", `Bump delivery is no longer valid: ${validation.code || "validation_failed"}`);
     }
     if (validation.ok === false && validation.retryAt) retryAt = validation.retryAt;
   }
   if (delivery.moduleKey === "likes") {
     const validation = await validateLikeDelivery({ delivery, control, now: retryAt, db });
     if (validation.ok === false && validation.terminal === true && validation.code !== "already_liked") {
-      throw new ActionDeliveryError("DELIVERY_UNSAFE_RETRY", `Like delivery is no longer valid: ${validation.code || "validation_failed"}`);
+      throw unsafeRetry(validation.code || "validation_failed", `Like delivery is no longer valid: ${validation.code || "validation_failed"}`);
     }
     if (validation.ok === false && validation.code === "already_liked") {
       const now = new Date();
@@ -1994,17 +2019,17 @@ async function retryActionDelivery({ agencyId, actorUserId, deliveryId, db = pri
   }
   if (delivery.moduleKey === FOLLOW_AUTOMATION_MODULE_KEY) {
     const validation = await validateFollowAutomationDelivery({ delivery, control, now: retryAt, db });
-    if (validation.refreshRequired === true) await scheduleValidationFanRefresh(delivery, validation, "retry", db);
+    if (validation.refreshRequired === true) await refresh(validation);
     if (validation.ok === false && validation.terminal === true) {
-      throw new ActionDeliveryError("DELIVERY_UNSAFE_RETRY", `Follow Automation delivery is no longer valid: ${validation.code || "validation_failed"}`);
+      throw unsafeRetry(validation.code || "validation_failed", `Follow Automation delivery is no longer valid: ${validation.code || "validation_failed"}`);
     }
     if (validation.ok === false && validation.retryAt) retryAt = validation.retryAt;
   }
   if (delivery.moduleKey === SFS_MODULE_KEY) {
     const validation = await validateSfsDelivery({ delivery, control, now: retryAt, db });
-    if (validation.refreshRequired === true) await scheduleValidationFanRefresh(delivery, validation, "retry", db);
+    if (validation.refreshRequired === true) await refresh(validation);
     if (validation.ok === false && validation.terminal === true && !["already_unfollowed", "already_followed"].includes(validation.code)) {
-      throw new ActionDeliveryError("DELIVERY_UNSAFE_RETRY", `SFS delivery is no longer valid: ${validation.code || "validation_failed"}`);
+      throw unsafeRetry(validation.code || "validation_failed", `SFS delivery is no longer valid: ${validation.code || "validation_failed"}`);
     }
     if (validation.ok === false && validation.code === "already_followed") {
       const now = new Date();
@@ -2031,6 +2056,15 @@ async function retryActionDelivery({ agencyId, actorUserId, deliveryId, db = pri
   const updated = await runDbTransaction(db, async (tx) => {
     await lockCleanupMutation(tx,delivery);
     await requireLiveAutomationManagementActor({ db: tx, agencyId, actorUserId, creatorId: delivery.creatorId });
+    // Mirror AutomationDelivery_active_target_unique across every origin.
+    // A concurrent insert after this read is still guarded by that index.
+    if (expectedRetry && delivery.targetId != null && await tx.automationDelivery.findFirst({
+      where: {
+        creatorId: delivery.creatorId, moduleKey: delivery.moduleKey, actionType: delivery.actionType,
+        targetId: delivery.targetId, status: { in: ["QUEUED", "CLAIMED", "RUNNING", "RETRY_SCHEDULED"] },
+      },
+      select: { id: true },
+    })) throw new ActionDeliveryError("DELIVERY_TARGET_ACTIVE", "An active delivery already exists for this target");
     const changed = await tx.automationDelivery.updateMany({
       where: { ...retryGuard, id: delivery.id, originKind: "AUTOMATION", status: delivery.status, leaseRevision: delivery.leaseRevision, ...deliveryOutcomeSnapshotWhere(delivery) },
       data: {
@@ -2052,12 +2086,13 @@ async function retryActionDelivery({ agencyId, actorUserId, deliveryId, db = pri
     const latest = await tx.automationDelivery.findUnique({ where: { id: delivery.id } });
     if (latest?.moduleKey === "bumps") {
       const prepared = await prepareBumpRetry({ delivery: latest, db: tx });
-      if (!prepared?.changed) throw new ActionDeliveryError("DELIVERY_UNSAFE_RETRY", "Bump fan state no longer permits retry");
+      if (!prepared?.changed) throw unsafeRetry("bump_episode_superseded", "Bump fan state no longer permits retry");
     }
     if (latest?.moduleKey === "likes") await prepareLikeRetry({ delivery: latest, db: tx });
     if (latest?.moduleKey === FOLLOW_AUTOMATION_MODULE_KEY) await prepareFollowAutomationRetry({ delivery: latest, db: tx });
     if (latest?.moduleKey === SFS_MODULE_KEY) await prepareSfsRetry({ delivery: latest, db: tx });
     await updateModuleCandidateProgress(latest, "QUEUED", null, tx);
+    if (deferredRefresh) await scheduleValidationFanRefresh(delivery, deferredRefresh, "retry", tx);
     return latest;
   });
   return { ok: true, delivery: updated };
@@ -2171,7 +2206,11 @@ async function retrySafeFailures({ agencyId, actorUserId, creatorId = null, modu
     try { results.push(await retryActionDelivery({ agencyId, actorUserId, deliveryId: row.id })); }
     catch (error) { results.push({ ok: false, deliveryId: row.id, code: error?.code || "retry_failed", error: error?.message || String(error) }); }
   }
-  return { ok: true, requested: rows.length, retried: results.filter((item) => item.ok).length, results };
+  // This legacy helper is not the management command. A duplicate can close
+  // a delivery without putting it back on the queue.
+  const retried = results.filter(item => item.ok && !item.duplicate && item.delivery?.status === "QUEUED").length;
+  const rejected = results.filter(item => !item.ok).length;
+  return { ok: true, requested: rows.length, retried, rejected, skipped: rows.length - retried - rejected, results };
 }
 
 module.exports = {
