@@ -1,5 +1,8 @@
 "use strict";
 
+const { AUTOMATION_RULES, validateAutomationPatch } = require("./automation-settings-contract");
+const fields = AUTOMATION_RULES.bumpTemplate;
+
 // Durable message intent, not an audit/diagnostic blob. compactJson deliberately
 // truncates strings and may return {}; neither behavior is valid for a message.
 function invalid(message) {
@@ -8,13 +11,23 @@ function invalid(message) {
 const object = value => value && typeof value === "object" && !Array.isArray(value) ? value : {};
 
 function normalizeBumpContent(input = {}) {
-  const messageText = String(input.messageText ?? input.text ?? "").trim();
-  if (messageText.length > 12000) throw invalid("Message text cannot exceed 12,000 characters.");
-  const price = Number(input.price ?? (Number(input.priceCents ?? 0) / 100));
-  const priceCents = Math.round(price * 100);
-  if (!Number.isFinite(price) || price < 0 || !Number.isSafeInteger(priceCents) || priceCents > 2147483647)
-    throw invalid("Enter a valid price.");
   const currency = require("./usd-money-contract").requireUsdCurrency(input.currency, { allowMissing: true });
+  const messageText = input.messageText ?? input.text ?? "";
+  // A newly selected explicit price (including Free) wins over old UI cents.
+  const price = input.price !== undefined ? input.price
+    : input.priceCents === undefined ? fields.price.default
+      : Number.isSafeInteger(input.priceCents) ? input.priceCents / 100 : NaN;
+  try {
+    validateAutomationPatch("bumpTemplate", {
+      message: messageText, price,
+      ...(input.lockedText === undefined ? {} : { lockedText: input.lockedText }),
+    });
+  } catch (error) {
+    // Existing clients key on this code. Keep the shared field/range metadata.
+    error.code = "AUTOMATION_BUMP_CONTENT_INVALID";
+    throw error;
+  }
+  const priceCents = Math.round(price * 100);
   const selected = input.media ?? input.mediaFiles ?? [];
   if (!Array.isArray(selected)) throw invalid("Select valid Vault media.");
   const media = [], seen = new Set();
@@ -32,9 +45,7 @@ function normalizeBumpContent(input = {}) {
       thumb: /^https?:\/\//i.test(thumb) && thumb.length <= 4096 ? thumb : "",
       duration: Number.isFinite(Number(raw.duration)) ? Math.max(0, Number(raw.duration)) : 0 });
   }
-  // This is the existing storage cardinality, now explicit instead of silently
-  // discarding every attachment after the 200th in generic JSON pruning.
-  if (media.length > 200) throw invalid("Select at most 200 media items per bump.");
+  if (media.length > fields.mediaCount.max) throw invalid(`Select at most ${fields.mediaCount.max} media items per bump.`);
   return { schemaVersion: 1, messageText, price: priceCents / 100, priceCents, currency,
     lockedText: priceCents > 0 && (input.lockedText === true || input.paidMode === "paid_text"), media };
 }

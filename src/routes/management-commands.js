@@ -35,6 +35,9 @@ function handler(cancel) {
       // Never echo a malformed payload (it may contain credential fields).
       return res.status(error?.issues ? 400 : Number(error?.status) || 500).json({
         ok: false,
+        ...(error?.code?.startsWith?.("AUTOMATION_SETTING_") || error?.code === "AUTOMATION_BUMP_CONTENT_INVALID"
+          ? { field: error.field, range: error.range }
+          : {}),
         ...(error.finalAutomationCommandId ? { commandId: error.finalAutomationCommandId, final: true } : {}),
         code: error?.issues ? "VALIDATION_ERROR" : error?.code || "MANAGEMENT_COMMAND_FAILED",
         error: error?.issues

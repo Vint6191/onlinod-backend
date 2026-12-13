@@ -533,6 +533,10 @@ test("Phase3 Bump SEND commit validator turns missing canonical current into ret
   const { commitDatabaseFixture } = require("../../scripts/test-support/commit-database-fixture");
   const db = commitDatabaseFixture({
     automationBumpFanState: { async findUnique() { return null; } },
+    automationTask: { async findFirst({ where }) {
+      assert.deepEqual(where, { agencyId: "agency-1", creatorId: "creator-1", type: "bump_online", clientId: "template-1" });
+      return { id: "server-template-1", status: "active", enabled: true, metadata: {}, deletedAt: null };
+    } },
     creatorFan: { async findMany() { return []; } },
     automationDelivery: { async findMany({ where }) {
       assert.equal(where.agencyId, "agency-1"); assert.equal(where.creatorId, "creator-1");
@@ -646,7 +650,8 @@ test("Phase3 Likes read model and eligible metric use canonical current audience
   assert.match(helper, /fanSubscriptionActiveAuthorityVersion/);
   assert.doesNotMatch(helper, /r\."observedAt" IS NOT NULL/);
   assert.match(helper, /c\."state" IN \('ELIGIBLE', 'DISCOVERED'\)/);
-  assert.match(source, /countCanonicalEligibleLikeCandidates\(\{ agencyId, creatorId, settings, db \}\)/);
+  assert.match(source, /countCanonicalEligibleLikeCandidates\(\{ agencyId, creatorId, settings, now, db \}\)/);
+  assert.match(helper, /likeAgeCutoff\(settings, now\)/);
   assert.match(source, /listLikes[\s\S]*readFanCurrentMap[\s\S]*evaluateLikesCurrent/);
   assert.match(source, /currentEligibility: audience\.code/);
   assert.match(source, /eligible: workflowEligible && audience\.eligible === true/);

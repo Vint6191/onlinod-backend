@@ -77,6 +77,12 @@ for (const [name, method] of [["likes", "ensureAutomaticLikes"], ["sfs", "ensure
       let calls = 0;
       const service = loadService(`./${name}-service`, {
         "./automation-control-service": controlAdapter,
+        "./automation-write-commit-fence-service": {
+          runWithAutomationWriteCommitFence: async ({ db, work, agencyId, creatorId }) => {
+            assert.deepEqual({ agencyId, creatorId }, scope);
+            return work(db);
+          },
+        },
         "./db-transaction-service": {
           runDbTransaction: async (db, work) => work(db),
           withDbAdvisoryXactLock: async () => {

@@ -6,7 +6,7 @@ const { readPublishedSubscriberDirectory } = require("./published-subscriber-sum
 const { readSubscriberConsumerPage } = require("./fan-consumer-cursor-service");
 const { assertAutomationDeliveryAdoption } = require("./automation-delivery-adoption-guard");
 const { nextAutomationWriteSlot } = require("./automation-pacing-service");
-const { runWithAutomationWriteCommitFence } = require("./automation-write-commit-fence-service");
+const { runWithAutomationWriteCommitFence, lockAutomationWriteCommitFence } = require("./automation-write-commit-fence-service");
 const { withDbAdvisoryXactLock } = require("./db-transaction-service");
 const { PRECOMMIT_MUTABLE_STATUSES, ACTIVE_WRITE_WORKFLOW_STATUSES } = require("./automation-delivery-statuses");
 const {
@@ -17,10 +17,11 @@ const {
   requireCreator,
 } = require("./automation-control-service");
 const { listActionDeliveries, retryActionDelivery } = require("./automation-action-delivery-service");
-const { evaluateCandidate } = require("./follow-back-rules");
+const { evaluateCandidate, activeTypeSql } = require("./follow-back-rules");
 const { readFanCurrent, scheduleFanDataPointRefresh, scheduleDurableFanDataRefreshDebt } = require("./fan-data-authority-service");
 const { assertSubscriberPublicationIdle } = require("./subscriber-publication-fence-service");
 const {
+  followBackRequiredFields,
   readFanCurrentMap,
   evaluateFollowBackCurrent,
 } = require("./fan-current-consumer-service");
@@ -194,6 +195,7 @@ async function sessionWriteWorkerCount({ agencyId, creatorId, db = prisma }) {
 
 
 async function planFollowBackLocked({ db, agencyId, creatorId, userId, fanId = null, source = "manual", priority = 60 }) {
+  await lockAutomationWriteCommitFence({ db, agencyId, creatorId });
   await requireCreator(agencyId, creatorId, db);
   await assertSubscriberPublicationIdle({ db, agencyId, creatorId });
   const control = await assertAutomationEnabled({ agencyId, creatorId, moduleKey: FOLLOW_BACK_MODULE_KEY, db });
@@ -535,26 +537,17 @@ async function countEligibleCandidates({ agencyId, creatorId, settings, now = ne
       AND c."state" <> 'STALE'
       AND r."creatorFollowsFanAuthorityVersion" IS NOT NULL
       AND (NOT $8 OR r."fanSubscriptionActiveAuthorityVersion" IS NOT NULL)
-      AND (NOT $9 OR r."fanSubscriptionTypeAuthorityVersion" IS NOT NULL)
       AND COALESCE(c."generation", 1) <= 1
       AND (c."cooldownUntil" IS NULL OR c."cooldownUntil" <= $3)
       AND COALESCE(r."creatorFollowsFan", false) = false
-      AND CASE WHEN r."fanSubscriptionActive" IS FALSE THEN $5 ELSE $4 END
-      AND CASE
-        WHEN lower(COALESCE(r."fanSubscriptionType", '')) LIKE '%expired%' THEN $5
-        WHEN lower(COALESCE(r."fanSubscriptionType", '')) LIKE '%free%' THEN $6
-        WHEN lower(COALESCE(r."fanSubscriptionType", '')) LIKE '%paid%'
-          OR lower(COALESCE(r."fanSubscriptionType", '')) LIKE '%active%' THEN $7
-        ELSE true
-      END
+      AND CASE WHEN r."fanSubscriptionActive" IS FALSE THEN $5 ELSE $4 AND (${activeTypeSql}) END
     `,
     agencyId, creatorId, now,
     settings.activeSubscribers === true,
     settings.expiredSubscribers === true,
     settings.freeSubscribers === true,
     settings.paidSubscribers === true,
-    (settings.activeSubscribers === true) !== (settings.expiredSubscribers === true),
-    (settings.freeSubscribers === true) !== (settings.paidSubscribers === true),
+    followBackRequiredFields(settings).includes("fanSubscriptionActive"),
   );
   return Number(rows?.[0]?.count || 0);
 }
@@ -579,7 +572,7 @@ async function listFollowBack({ agencyId, creatorId, search = "", state = null, 
   await requireCreator(agencyId, creatorId);
   const take = Math.max(1, Math.min(500, Number(limit) || 100));
   const skip = Math.max(0, Number(offset) || 0);
-  const query = clean(search, 160);
+  const query = require("./automation-search").automationSearch(search);
   const where = {
     agencyId,
     creatorId,

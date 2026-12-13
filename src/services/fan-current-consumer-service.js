@@ -3,7 +3,7 @@
 const { boundedFanIds } = require("./fan-data-input");
 
 const { readFanCurrent } = require("./fan-data-authority-service");
-const { evaluateCandidate, subscriptionBucket } = require("./follow-back-rules");
+const { evaluateCandidate, subscriptionBucket, activeTypeDecision } = require("./follow-back-rules");
 const { evaluateRefollowCandidate } = require("./follow-automation-rules");
 const { targetEligibility } = require("./sfs-rules");
 const { validateSubscriberPublicationIdle } = require("./subscriber-publication-fence-service");
@@ -20,7 +20,7 @@ const FAN_CURRENT_UNKNOWN_POLICY = Object.freeze({
   follow_back: Object.freeze({
     missingRelationship: "FAIL_CLOSED_POINT_REFRESH_REQUIRED",
     fanSubscriptionActive: "ALLOWED_BY_EXPLICIT_PRODUCT_POLICY",
-    fanSubscriptionType: "ALLOWED_BY_EXPLICIT_PRODUCT_POLICY",
+    fanSubscriptionType: "POINT_REFRESH_REQUIRED_WHEN_POLICY_DEPENDS_ON_BUCKET",
     creatorFollowsFan: "ALLOWED_BY_EXPLICIT_PRODUCT_POLICY",
   }),
   follow_automation: Object.freeze({
@@ -171,10 +171,14 @@ function classifyRelationshipFreshness(current, { now = new Date(), maxAgeMs = n
   return { freshnessClass: FAN_CURRENT_FRESHNESS_CLASS.FRESH_ENOUGH, refreshRequired: false, code: "fan_current_fresh", observedAt };
 }
 
-function followBackRequiredFields(settings = {}) {
+function followBackRequiredFields(settings = {}, current = null) {
   const fields = ["creatorFollowsFan"];
-  if ((settings.activeSubscribers === true) !== (settings.expiredSubscribers === true)) fields.push("fanSubscriptionActive");
-  if ((settings.freeSubscribers === true) !== (settings.paidSubscribers === true)) fields.push("fanSubscriptionType");
+  const active = settings.activeSubscribers === true;
+  const expired = settings.expiredSubscribers === true;
+  const free = settings.freeSubscribers === true;
+  const paid = settings.paidSubscribers === true;
+  if (active !== expired || (expired && !(free && paid))) fields.push("fanSubscriptionActive");
+  if (active && relationship(current)?.fanSubscriptionActive !== false && free !== paid) fields.push("fanSubscriptionType");
   return uniqueRelationshipFields(fields);
 }
 
@@ -277,8 +281,11 @@ function followBackDecisionCandidate(candidate, current) {
   };
 }
 
-function evaluateFollowBackCurrent(candidate, current, settings, now = new Date(), freshnessPolicy = {}) {
-  const requiredFields = followBackRequiredFields(settings);
+function evaluateFollowBackCurrent(candidate, current, settings, now = new Date(), freshnessPolicy = {}, forClaim = false) {
+  // Claim must know the selected subscriber group. The worker refreshes
+  // creatorFollowsFan in its profile preflight before asking for a permit.
+  const requiredFields = followBackRequiredFields(settings, current)
+    .filter(field => !forClaim || field !== "creatorFollowsFan");
   const freshness = classifyRelationshipFreshness(current, { now, ...freshnessPolicy, requiredFields });
   const decision = followBackDecisionCandidate(candidate, current);
   if (!decision || freshness.refreshRequired === true) {
@@ -418,28 +425,10 @@ function evaluateLikesCurrent(current, settings = {}, now = new Date(), freshnes
 
   if (active === false) return { eligible: true, code: "expired_subscriber" };
 
-  const allowFree = settings.freeSubscribers === true;
-  const allowPaid = settings.paidSubscribers === true;
-  if (!allowFree && !allowPaid) return { eligible: false, code: "subscriber_type_disabled" };
-  if (allowFree && allowPaid) return { eligible: true, code: active === true ? "active_subscriber" : "subscription_state_policy_allows" };
-
-  const bucket = subscriptionBucket(rel.fanSubscriptionType);
-  if (bucket === "free") return allowFree ? { eligible: true, code: "free_subscriber" } : { eligible: false, code: "free_subscribers_disabled" };
-  if (bucket === "paid") return allowPaid ? { eligible: true, code: "paid_subscriber" } : { eligible: false, code: "paid_subscribers_disabled" };
-  if (bucket === "expired") {
-    return active === true
-      ? likesRefreshRequired(
-        "fan_subscription_state_conflict",
-        FAN_CURRENT_UNKNOWN_POLICY.likes.fanSubscriptionType,
-        ["fanSubscriptionActive", "fanSubscriptionType"],
-      )
-      : (allowExpired ? { eligible: true, code: "expired_subscriber" } : { eligible: false, code: "expired_subscribers_disabled" });
-  }
-  return likesRefreshRequired(
-    "fan_subscription_type_unknown",
-    FAN_CURRENT_UNKNOWN_POLICY.likes.fanSubscriptionType,
-    ["fanSubscriptionType"],
-  );
+  const decision = activeTypeDecision(rel.fanSubscriptionType, settings);
+  if (decision.refreshRequired) return { ...decision, unknownPolicy: FAN_CURRENT_UNKNOWN_POLICY.likes.fanSubscriptionType };
+  if (decision.code === "active_subscriber" && active !== true) return { eligible: true, code: "subscription_state_policy_allows" };
+  return decision;
 }
 
 function canonicalBumpCandidate(candidate, current) {
@@ -570,7 +559,7 @@ function evaluateSfsFollowCurrent(candidate, current, settings = {}, now = new D
   };
 }
 
-async function validateFollowBackDeliveryCurrent({ db, delivery, settings, now = new Date() }) {
+async function validateFollowBackDeliveryCurrent({ db, delivery, settings, now = new Date(), forClaim = false }) {
   if (!delivery || delivery.moduleKey !== "follow_back" || delivery.actionType !== "FOLLOW_BACK") return { ok: true };
   const publicationFence = await validateSubscriberPublicationIdle({ db, agencyId: delivery.agencyId, creatorId: delivery.creatorId, now });
   if (publicationFence.ok === false) return publicationFence;
@@ -590,7 +579,13 @@ async function validateFollowBackDeliveryCurrent({ db, delivery, settings, now =
     fanIds: [candidate.fanId],
   });
   const current = currentByFan.get(key(candidate.fanId)) || null;
-  const eligibility = evaluateFollowBackCurrent(candidate, current, settings, now);
+  // The worker performs a profile read after ownership handoff. With both
+  // types allowed, missing legacy facts can be read then. Validation and
+  // prepare-write never take this claim-only path.
+  if (forClaim && !relationship(current) && settings.activeSubscribers && settings.freeSubscribers && settings.paidSubscribers) {
+    return { ok: true, candidate };
+  }
+  const eligibility = evaluateFollowBackCurrent(candidate, current, settings, now, {}, forClaim);
   if (!eligibility.eligible) {
     const retryable = eligibility.retryable === true || eligibility.code === "cooldown";
     return {
@@ -607,7 +602,7 @@ async function validateFollowBackDeliveryCurrent({ db, delivery, settings, now =
       } : {}),
     };
   }
-  const requiredFields = followBackRequiredFields(settings);
+  const requiredFields = followBackRequiredFields(settings, current);
   return { ok: true, candidate, current, fanCurrentFence: buildFanCurrentFieldFence(current, requiredFields) };
 }
 

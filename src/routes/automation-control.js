@@ -2,6 +2,7 @@
 
 const express = require("express");
 const { z } = require("zod");
+const searchQuery = z.string().max(require("../services/automation-settings-contract").AUTOMATION_RULES.search.query.max).optional();
 const prisma = require("../prisma");
 const { requireAuthDevice } = require("../middleware/auth");
 const { dbAuthorityNow } = require("../services/db-time-authority-service");
@@ -95,7 +96,7 @@ function validationError(res, error) {
 function serviceError(res, error, fallback = "AUTOMATION_REQUEST_FAILED") {
   const code = error?.code || fallback;
   const status = Number(error?.status) || (code === "CREATOR_NOT_FOUND" || code === "candidate_not_found" || code === "DELIVERY_NOT_FOUND" ? 404 : 500);
-  return res.status(status).json({ ok: false, code, error: error?.message || "Automation request failed" });
+  return res.status(status).json({ ok: false, code, ...(code.startsWith?.("AUTOMATION_SETTING_") ? {field:error.field,range:error.range} : {}), error: error?.message || "Automation request failed" });
 }
 async function seniorRequired(req, res, next) {
   try {
@@ -240,7 +241,7 @@ router.patch("/controls", seniorRequired, async (req, res) => {
 });
 
 const listFollowSchema = z.object({
-  search: z.string().max(160).optional(),
+  search: searchQuery,
   state: z.string().max(60).optional(),
   offset: z.coerce.number().int().min(0).optional(),
   limit: z.coerce.number().int().min(1).max(500).optional(),
@@ -316,7 +317,7 @@ router.post("/follow-back/:creatorId/candidates/:fanId/action", seniorRequired, 
 
 
 const followAutomationListSchema = z.object({
-  search: z.string().max(160).optional(),
+  search: searchQuery,
   state: z.string().max(60).optional(),
   offset: z.coerce.number().int().min(0).optional(),
   limit: z.coerce.number().int().min(1).max(500).optional(),
@@ -548,7 +549,7 @@ router.post("/bumps/:creatorId/reply-scan", seniorRequired, async (req, res) => 
 });
 
 const likesListSchema = z.object({
-  search: z.string().max(160).optional(),
+  search: searchQuery,
   state: z.string().max(60).optional(),
   offset: z.coerce.number().int().min(0).optional(),
   limit: z.coerce.number().int().min(1).max(500).optional(),
@@ -642,12 +643,12 @@ const deliveryQuerySchema = z.object({
   actionType: z.string().max(80).optional(),
   status: z.string().max(80).optional(),
   deviceId: z.string().max(160).optional(),
-  fan: z.string().max(160).optional(),
+  fan: searchQuery,
   offset: z.coerce.number().int().min(0).optional(),
   limit: z.coerce.number().int().min(1).max(500).optional(),
 });
 const sfsListSchema = z.object({
-  search: z.string().max(160).optional(),
+  search: searchQuery,
   state: z.string().max(60).optional(),
   offset: z.coerce.number().int().min(0).optional(),
   limit: z.coerce.number().int().min(1).max(500).optional(),

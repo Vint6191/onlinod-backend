@@ -16,89 +16,13 @@ const SUPPORTED_MODULE_KEYS = new Set([FOLLOW_BACK_MODULE_KEY, BUMPS_MODULE_KEY,
 const ACTIVE_DELIVERY_STATUSES = ["QUEUED", "CLAIMED", "RUNNING", "RETRY_SCHEDULED"];
 const QUEUED_DELIVERY_STATUSES = ["QUEUED", "RETRY_SCHEDULED"];
 
-const DEFAULT_WORKSPACE_SETTINGS = Object.freeze({
-  globalWriteMinIntervalMs: 15_000,
-  globalWriteMaxIntervalMs: 30_000,
-  randomJitter: true,
-});
-
-const DEFAULT_FOLLOW_BACK_SETTINGS = Object.freeze({
-  enabled: false,
-  automatic: false,
-  activeSubscribers: true,
-  freeSubscribers: true,
-  paidSubscribers: true,
-  expiredSubscribers: false,
-  dailyLimit: 50,
-  minimumIntervalMs: 15_000,
-  maximumIntervalMs: 60_000,
-  randomJitter: true,
-  maxAttempts: 2,
-  refollowEnabled: false,
-  refollowCooldownDays: 14,
-  attentionTouchEnabled: false,
-  likesEnabled: false,
-});
-
-const DEFAULT_BUMP_SETTINGS = Object.freeze({
-  enabled: false,
-  automatic: false,
-  onlineEnabled: true,
-  hiddenOnlineEnabled: true,
-  paidSubscribersEnabled: true,
-  freeSubscribersEnabled: true,
-  subscriptionEventsEnabled: true,
-  dailyLimit: 250,
-  minimumIntervalMs: 15_000,
-  maximumIntervalMs: 30_000,
-  randomJitter: true,
-  maxAttempts: 3,
-  deleteAfterNoReplyMs: 60 * 60_000,
-  hiddenRetryIntervalMs: 3 * 60 * 60_000,
-  afterReplyCooldownMs: 24 * 60 * 60_000,
-  afterSendCooldownMs: 6 * 60 * 60_000,
-  sameTemplateCooldownMs: 24 * 60 * 60_000,
-  onlineObservationTtlMs: 2 * 60_000,
-  candidateBatchSize: 50,
-  verifyRecentMessagesLimit: 20,
-});
-const DEFAULT_FOLLOW_AUTOMATION_SETTINGS = Object.freeze({
-  enabled: false,
-  automatic: false,
-  refollowEnabled: false,
-  dailyLimit: 25,
-  minimumIntervalMs: 15_000,
-  maximumIntervalMs: 60_000,
-  randomJitter: true,
-  maxAttempts: 3,
-  recoveryMaxAttempts: 10,
-  refollowPauseMinMs: 15_000,
-  refollowPauseMaxMs: 60_000,
-  refollowCooldownDays: 14,
-  maxNudgesPerFan: 1,
-});
-
-const DEFAULT_LIKES_SETTINGS = Object.freeze({
-  enabled: false,
-  automatic: false,
-  activeSubscribers: true,
-  freeSubscribers: true,
-  paidSubscribers: true,
-  expiredSubscribers: false,
-  dailyLimit: 100,
-  minimumIntervalMs: 8_000,
-  maximumIntervalMs: 35_000,
-  randomJitter: true,
-  maxAttempts: 3,
-  postsPerFanMin: 1,
-  postsPerFanMax: 3,
-  discoveryPostLimit: 10,
-  contentMaxAgeDays: 90,
-  discoveryBatchSize: 50,
-  discoveryFreshnessHours: 24,
-  onlyUnliked: true,
-});
-
+const { automationDefaults, validateAutomationPatch } = require("./automation-settings-contract");
+const { readAutomationSettings } = require("./automation-settings-read");
+const DEFAULT_WORKSPACE_SETTINGS = Object.freeze(automationDefaults("workspace"));
+const DEFAULT_FOLLOW_BACK_SETTINGS = Object.freeze(automationDefaults("follow_back"));
+const DEFAULT_BUMP_SETTINGS = Object.freeze(automationDefaults("bumps"));
+const DEFAULT_FOLLOW_AUTOMATION_SETTINGS = Object.freeze(automationDefaults("follow"));
+const DEFAULT_LIKES_SETTINGS = Object.freeze(automationDefaults("likes"));
 
 function object(value) {
   return value && typeof value === "object" && !Array.isArray(value) ? value : {};
@@ -107,144 +31,15 @@ function clean(value, max = 160) {
   const text = String(value ?? "").trim();
   return text ? text.slice(0, max) : null;
 }
-function int(value, fallback, min, max) {
-  const parsed = Number(value);
-  if (!Number.isFinite(parsed)) return fallback;
-  return Math.max(min, Math.min(max, Math.floor(parsed)));
-}
-function bool(value, fallback) {
-  return value === undefined || value === null ? fallback : value === true;
-}
 function workspaceScopeKey() { return "workspace"; }
 function creatorScopeKey(creatorId) { return `creator:${creatorId}`; }
 function moduleScopeKey(creatorId, moduleKey) { return `creator:${creatorId}:module:${moduleKey}`; }
 
-function normalizeWorkspaceSettings(value) {
-  const input = object(value);
-  const min = int(input.globalWriteMinIntervalMs, DEFAULT_WORKSPACE_SETTINGS.globalWriteMinIntervalMs, 1_000, 10 * 60_000);
-  const max = int(input.globalWriteMaxIntervalMs, DEFAULT_WORKSPACE_SETTINGS.globalWriteMaxIntervalMs, min, 30 * 60_000);
-  return {
-    globalWriteMinIntervalMs: min,
-    globalWriteMaxIntervalMs: max,
-    randomJitter: bool(input.randomJitter, DEFAULT_WORKSPACE_SETTINGS.randomJitter),
-  };
-}
-
-function normalizeFollowBackSettings(value) {
-  const input = object(value);
-  const minimumIntervalMs = int(input.minimumIntervalMs, DEFAULT_FOLLOW_BACK_SETTINGS.minimumIntervalMs, 5_000, 30 * 60_000);
-  const maximumIntervalMs = int(input.maximumIntervalMs, DEFAULT_FOLLOW_BACK_SETTINGS.maximumIntervalMs, minimumIntervalMs, 60 * 60_000);
-  return {
-    enabled: bool(input.enabled, DEFAULT_FOLLOW_BACK_SETTINGS.enabled),
-    automatic: bool(input.automatic, DEFAULT_FOLLOW_BACK_SETTINGS.automatic),
-    activeSubscribers: bool(input.activeSubscribers, DEFAULT_FOLLOW_BACK_SETTINGS.activeSubscribers),
-    freeSubscribers: bool(input.freeSubscribers, DEFAULT_FOLLOW_BACK_SETTINGS.freeSubscribers),
-    paidSubscribers: bool(input.paidSubscribers, DEFAULT_FOLLOW_BACK_SETTINGS.paidSubscribers),
-    expiredSubscribers: bool(input.expiredSubscribers, DEFAULT_FOLLOW_BACK_SETTINGS.expiredSubscribers),
-    dailyLimit: int(input.dailyLimit, DEFAULT_FOLLOW_BACK_SETTINGS.dailyLimit, 0, 10_000),
-    minimumIntervalMs,
-    maximumIntervalMs,
-    randomJitter: bool(input.randomJitter, DEFAULT_FOLLOW_BACK_SETTINGS.randomJitter),
-    maxAttempts: int(input.maxAttempts, DEFAULT_FOLLOW_BACK_SETTINGS.maxAttempts, 1, 10),
-    refollowEnabled: bool(input.refollowEnabled, DEFAULT_FOLLOW_BACK_SETTINGS.refollowEnabled),
-    refollowCooldownDays: int(input.refollowCooldownDays, DEFAULT_FOLLOW_BACK_SETTINGS.refollowCooldownDays, 1, 365),
-    attentionTouchEnabled: bool(input.attentionTouchEnabled, DEFAULT_FOLLOW_BACK_SETTINGS.attentionTouchEnabled),
-    likesEnabled: bool(input.likesEnabled, DEFAULT_FOLLOW_BACK_SETTINGS.likesEnabled),
-  };
-}
-
-function normalizeBumpSettings(value) {
-  const input = object(value);
-  const minimumIntervalMs = int(input.minimumIntervalMs, DEFAULT_BUMP_SETTINGS.minimumIntervalMs, 15_000, 30 * 60_000);
-  const maximumIntervalMs = int(
-    input.maximumIntervalMs,
-    DEFAULT_BUMP_SETTINGS.maximumIntervalMs,
-    Math.max(minimumIntervalMs, DEFAULT_BUMP_SETTINGS.maximumIntervalMs),
-    60 * 60_000,
-  );
-  return {
-    enabled: bool(input.enabled, DEFAULT_BUMP_SETTINGS.enabled),
-    automatic: bool(input.automatic, DEFAULT_BUMP_SETTINGS.automatic),
-    onlineEnabled: bool(input.onlineEnabled, DEFAULT_BUMP_SETTINGS.onlineEnabled),
-    hiddenOnlineEnabled: bool(input.hiddenOnlineEnabled, DEFAULT_BUMP_SETTINGS.hiddenOnlineEnabled),
-    paidSubscribersEnabled: bool(input.paidSubscribersEnabled, DEFAULT_BUMP_SETTINGS.paidSubscribersEnabled),
-    freeSubscribersEnabled: bool(input.freeSubscribersEnabled, DEFAULT_BUMP_SETTINGS.freeSubscribersEnabled),
-    subscriptionEventsEnabled: bool(input.subscriptionEventsEnabled, DEFAULT_BUMP_SETTINGS.subscriptionEventsEnabled),
-    dailyLimit: int(input.dailyLimit, DEFAULT_BUMP_SETTINGS.dailyLimit, 0, 100_000),
-    minimumIntervalMs,
-    maximumIntervalMs,
-    randomJitter: bool(input.randomJitter, DEFAULT_BUMP_SETTINGS.randomJitter),
-    maxAttempts: int(input.maxAttempts, DEFAULT_BUMP_SETTINGS.maxAttempts, 1, 10),
-    deleteAfterNoReplyMs: int(input.deleteAfterNoReplyMs, DEFAULT_BUMP_SETTINGS.deleteAfterNoReplyMs, 60_000, 14 * 24 * 60 * 60_000),
-    hiddenRetryIntervalMs: int(input.hiddenRetryIntervalMs, DEFAULT_BUMP_SETTINGS.hiddenRetryIntervalMs, 5 * 60_000, 30 * 24 * 60 * 60_000),
-    afterReplyCooldownMs: int(input.afterReplyCooldownMs, DEFAULT_BUMP_SETTINGS.afterReplyCooldownMs, 0, 90 * 24 * 60 * 60_000),
-    afterSendCooldownMs: int(input.afterSendCooldownMs, DEFAULT_BUMP_SETTINGS.afterSendCooldownMs, 0, 90 * 24 * 60 * 60_000),
-    sameTemplateCooldownMs: int(input.sameTemplateCooldownMs, DEFAULT_BUMP_SETTINGS.sameTemplateCooldownMs, 0, 90 * 24 * 60 * 60_000),
-    onlineObservationTtlMs: int(input.onlineObservationTtlMs, DEFAULT_BUMP_SETTINGS.onlineObservationTtlMs, 30_000, 60 * 60_000),
-    candidateBatchSize: int(input.candidateBatchSize, DEFAULT_BUMP_SETTINGS.candidateBatchSize, 1, 500),
-    verifyRecentMessagesLimit: int(input.verifyRecentMessagesLimit, DEFAULT_BUMP_SETTINGS.verifyRecentMessagesLimit, 5, 100),
-  };
-}
-
-function normalizeFollowAutomationSettings(value) {
-  const input = object(value);
-  const minimumIntervalMs = int(input.minimumIntervalMs, DEFAULT_FOLLOW_AUTOMATION_SETTINGS.minimumIntervalMs, 15_000, 30 * 60_000);
-  const maximumIntervalMs = int(input.maximumIntervalMs, DEFAULT_FOLLOW_AUTOMATION_SETTINGS.maximumIntervalMs, minimumIntervalMs, 60 * 60_000);
-  const refollowPauseMinMs = int(input.refollowPauseMinMs, DEFAULT_FOLLOW_AUTOMATION_SETTINGS.refollowPauseMinMs, 15_000, 10 * 60_000);
-  const refollowPauseMaxMs = int(input.refollowPauseMaxMs, DEFAULT_FOLLOW_AUTOMATION_SETTINGS.refollowPauseMaxMs, refollowPauseMinMs, 30 * 60_000);
-  return {
-    enabled: bool(input.enabled, DEFAULT_FOLLOW_AUTOMATION_SETTINGS.enabled),
-    automatic: bool(input.automatic, DEFAULT_FOLLOW_AUTOMATION_SETTINGS.automatic),
-    refollowEnabled: bool(input.refollowEnabled, DEFAULT_FOLLOW_AUTOMATION_SETTINGS.refollowEnabled),
-    dailyLimit: int(input.dailyLimit, DEFAULT_FOLLOW_AUTOMATION_SETTINGS.dailyLimit, 0, 10_000),
-    minimumIntervalMs,
-    maximumIntervalMs,
-    randomJitter: bool(input.randomJitter, DEFAULT_FOLLOW_AUTOMATION_SETTINGS.randomJitter),
-    maxAttempts: int(input.maxAttempts, DEFAULT_FOLLOW_AUTOMATION_SETTINGS.maxAttempts, 1, 10),
-    recoveryMaxAttempts: int(input.recoveryMaxAttempts, DEFAULT_FOLLOW_AUTOMATION_SETTINGS.recoveryMaxAttempts, 1, 25),
-    refollowPauseMinMs,
-    refollowPauseMaxMs,
-    refollowCooldownDays: int(input.refollowCooldownDays, DEFAULT_FOLLOW_AUTOMATION_SETTINGS.refollowCooldownDays, 1, 365),
-    maxNudgesPerFan: int(input.maxNudgesPerFan, DEFAULT_FOLLOW_AUTOMATION_SETTINGS.maxNudgesPerFan, 1, 20),
-  };
-}
-
-function normalizeLikesSettings(value) {
-  const input = object(value);
-  const minimumIntervalMs = int(input.minimumIntervalMs, DEFAULT_LIKES_SETTINGS.minimumIntervalMs, 3_000, 30 * 60_000);
-  const maximumIntervalMs = int(input.maximumIntervalMs, DEFAULT_LIKES_SETTINGS.maximumIntervalMs, minimumIntervalMs, 60 * 60_000);
-  const postsPerFanMin = int(input.postsPerFanMin, DEFAULT_LIKES_SETTINGS.postsPerFanMin, 1, 10);
-  const postsPerFanMax = int(input.postsPerFanMax, DEFAULT_LIKES_SETTINGS.postsPerFanMax, postsPerFanMin, 10);
-  return {
-    enabled: bool(input.enabled, DEFAULT_LIKES_SETTINGS.enabled),
-    automatic: bool(input.automatic, DEFAULT_LIKES_SETTINGS.automatic),
-    activeSubscribers: bool(input.activeSubscribers, DEFAULT_LIKES_SETTINGS.activeSubscribers),
-    freeSubscribers: bool(input.freeSubscribers, DEFAULT_LIKES_SETTINGS.freeSubscribers),
-    paidSubscribers: bool(input.paidSubscribers, DEFAULT_LIKES_SETTINGS.paidSubscribers),
-    expiredSubscribers: bool(input.expiredSubscribers, DEFAULT_LIKES_SETTINGS.expiredSubscribers),
-    dailyLimit: int(input.dailyLimit, DEFAULT_LIKES_SETTINGS.dailyLimit, 0, 100_000),
-    minimumIntervalMs,
-    maximumIntervalMs,
-    randomJitter: bool(input.randomJitter, DEFAULT_LIKES_SETTINGS.randomJitter),
-    maxAttempts: int(input.maxAttempts, DEFAULT_LIKES_SETTINGS.maxAttempts, 1, 10),
-    postsPerFanMin,
-    postsPerFanMax,
-    discoveryPostLimit: int(input.discoveryPostLimit, DEFAULT_LIKES_SETTINGS.discoveryPostLimit, 1, 50),
-    contentMaxAgeDays: int(input.contentMaxAgeDays, DEFAULT_LIKES_SETTINGS.contentMaxAgeDays, 1, 3650),
-    discoveryBatchSize: int(input.discoveryBatchSize, DEFAULT_LIKES_SETTINGS.discoveryBatchSize, 1, 500),
-    discoveryFreshnessHours: int(input.discoveryFreshnessHours, DEFAULT_LIKES_SETTINGS.discoveryFreshnessHours, 1, 24 * 30),
-    onlyUnliked: bool(input.onlyUnliked, DEFAULT_LIKES_SETTINGS.onlyUnliked),
-  };
-}
-
-function normalizeModuleSettings(moduleKey, value) {
-  if (moduleKey === FOLLOW_BACK_MODULE_KEY) return normalizeFollowBackSettings(value);
-  if (moduleKey === BUMPS_MODULE_KEY) return normalizeBumpSettings(value);
-  if (moduleKey === LIKES_MODULE_KEY) return normalizeLikesSettings(value);
-  if (moduleKey === FOLLOW_AUTOMATION_MODULE_KEY) return normalizeFollowAutomationSettings(value);
-  if (moduleKey === SFS_MODULE_KEY) return normalizeSfsSettings(value);
-  return object(value);
-}
+function normalizeWorkspaceSettings(value) { return readAutomationSettings("workspace", value); }
+function normalizeFollowBackSettings(value) { return readAutomationSettings("follow_back", value); }
+function normalizeBumpSettings(value) { return readAutomationSettings("bumps", value); }
+function normalizeFollowAutomationSettings(value) { return readAutomationSettings("follow", value); }
+function normalizeLikesSettings(value) { return readAutomationSettings("likes", value); }
 
 async function requireCreator(agencyId, creatorId, db = prisma) {
   const creator = await db.creatorAccount.findFirst({
@@ -275,6 +70,7 @@ function moduleSnapshot(row, settings, workspaceEnabled, creatorEnabled) {
   return {
     enabled,
     configuredEnabled,
+    ...(row?.settings?._sourceRevisions ? {sourceRevisions: row.settings._sourceRevisions} : {}),
     settings: { ...settings, enabled },
     updatedAt: row?.updatedAt || null,
     effectiveEnabled: workspaceEnabled && creatorEnabled && enabled,
@@ -445,13 +241,47 @@ async function setAutomationControl({ agencyId, userId, scope, creatorId = null,
       ? creatorScopeKey(creatorId)
       : moduleScopeKey(creatorId, moduleKey);
   const existing = await db.automationControlState.findUnique({ where: { agencyId_scopeKey: { agencyId, scopeKey } } });
-  const nextSettings = normalizedScope === "workspace"
-    ? normalizeWorkspaceSettings(settings === undefined ? existing?.settings : settings)
-    : normalizedScope === "module"
-      ? normalizeModuleSettings(moduleKey, settings === undefined ? existing?.settings : settings)
-      : object(settings === undefined ? existing?.settings : settings);
-  const nextEnabled = enabled === undefined ? existing?.enabled !== false : enabled === true;
-  if (normalizedScope === "module") nextSettings.enabled = nextEnabled;
+  const isModule = normalizedScope === "module";
+  const stored = object(existing?.settings);
+  // A missing module is OFF. Workspace/creator switches represent absence
+  // of a pause. Older forms echo the last nested switch in their full DTO.
+  const priorEnabled = isModule ? existing?.enabled === true : existing?.enabled !== false;
+  const nextEnabled = enabled === undefined ? priorEnabled : enabled;
+  if (typeof nextEnabled !== "boolean")
+    throw Object.assign(new Error("enabled — допустимы только true или false"), {code:"AUTOMATION_SETTING_TYPE",field:"enabled",status:400});
+  // Legacy control DTOs can repeat the top-level flag in settings.
+  // Accept only an exact echo. Its presence never triggers a transition.
+  if (!isModule && Object.hasOwn(settings ?? {}, "enabled")) {
+    if (settings.enabled !== nextEnabled)
+      throw Object.assign(new Error("enabled не совпадает с переключателем"), {code:"AUTOMATION_SETTING_SWITCH",field:"enabled",status:400});
+    settings = {...settings};
+    delete settings.enabled;
+  }
+  let nextSettings;
+  let withdrawal;
+  if (normalizedScope === "creator") {
+    if (settings !== undefined && Object.keys(settings).length)
+      throw Object.assign(new Error("У модели доступен только переключатель enabled"), {code:"AUTOMATION_SETTING_UNKNOWN",field:"settings",status:400});
+    nextSettings = stored;
+  } else {
+    const section = isModule ? moduleKey : "workspace";
+    const previous = readAutomationSettings(section, stored);
+    const patch = settings === undefined ? {} : settings;
+    if (isModule && patch?.enabled !== undefined && patch.enabled !== nextEnabled && patch.enabled !== (priorEnabled && previous.enabled))
+      throw Object.assign(new Error("Измените enabled отдельным переключателем модуля"), {code:"AUTOMATION_SETTING_SWITCH",field:"enabled",status:400});
+    // Validate the merged pair, including a persisted partner omitted by the
+    // client. Switch-only writes must stay possible for a malformed legacy row.
+    nextSettings = settings === undefined && existing ? {...stored} :
+      {...stored, ...validateAutomationPatch(section, patch, stored)};
+    if (isModule) {
+      nextSettings.enabled = enabled === undefined && existing ? previous.enabled : nextEnabled;
+      if (settings !== undefined && (moduleKey === BUMPS_MODULE_KEY || moduleKey === SFS_MODULE_KEY)) {
+        withdrawal = await require("./automation-withdrawal-service").withdrawSettings(db, {
+          agencyId, creatorId, moduleKey, previous, next: nextSettings, stored
+        });
+      }
+    }
+  }
 
   const row = await db.automationControlState.upsert({
     where: { agencyId_scopeKey: { agencyId, scopeKey } },
@@ -465,6 +295,8 @@ async function setAutomationControl({ agencyId, userId, scope, creatorId = null,
       updatedByUserId: userId || null,
     },
     update: {
+      // Keep the optimistic token advancing even for writes within one ms.
+      ...(existing?.updatedAt ? {updatedAt: new Date(Math.max(Date.now(), +new Date(existing.updatedAt) + 1))} : {}),
       enabled: nextEnabled,
       settings: nextSettings,
       updatedByUserId: userId || null,
@@ -473,13 +305,14 @@ async function setAutomationControl({ agencyId, userId, scope, creatorId = null,
 
   // Persist only the authoritative switch and its durable work item here.
   // A parameter-only save must not restart an in-flight transition.
-  const transition = enabled !== undefined || existing?.enabled !== nextEnabled
+  const transition = enabled !== undefined
     ? await enqueueControl(db, row)
     : await currentTransition(db, agencyId, {scopeKey});
   return {
     ok: true,
     control: row,
     transition,
+    ...(withdrawal ? {withdrawal} : {}),
     changedDeliveries: 0,
     changedJobs: 0,
     snapshot: creatorId ? await getAutomationControlSnapshot({ agencyId, creatorId, db }) : null,

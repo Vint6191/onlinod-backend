@@ -2,81 +2,10 @@
 
 function object(value) { return value && typeof value === "object" && !Array.isArray(value) ? value : {}; }
 function clean(value, max = 500) { const text = String(value ?? "").trim(); return text ? text.slice(0, max) : null; }
-function integer(value, fallback, min, max) {
-  const parsed = Number(value);
-  if (!Number.isFinite(parsed)) return fallback;
-  return Math.max(min, Math.min(max, Math.floor(parsed)));
-}
-function bool(value, fallback) { return value === undefined || value === null ? fallback : value === true; }
-
-const DEFAULT_SFS_SETTINGS = Object.freeze({
-  enabled: false,
-  automatic: false,
-  huntingEnabled: true,
-  commentsEnabled: true,
-  commentLikesEnabled: true,
-  dailyLimit: 20,
-  wallScanPosts: 40,
-  discoveryFreshnessHours: 12,
-  maxPinnedPosts: 5,
-  commentsPageLimit: 20,
-  commentsMaxPages: 50,
-  commentLikesPerPost: 8,
-  commentLikesDailyCap: 800,
-  minimumIntervalMs: 15_000,
-  maximumIntervalMs: 45_000,
-  randomJitter: true,
-  maxAttempts: 3,
-  followToScanMinMs: 10_000,
-  followToScanMaxMs: 30_000,
-  unfollowMinMinutes: 3,
-  unfollowMaxMinutes: 10,
-  quickUnfollowMinMs: 30_000,
-  quickUnfollowMaxMs: 90_000,
-  safetyUnfollowMs: 15 * 60_000,
-  oneTargetForever: true,
-  freeTargetsOnly: true,
-});
-
-function normalizeSfsSettings(value) {
-  const input = object(value);
-  const minimumIntervalMs = integer(input.minimumIntervalMs, DEFAULT_SFS_SETTINGS.minimumIntervalMs, 15_000, 30 * 60_000);
-  const maximumIntervalMs = integer(input.maximumIntervalMs, DEFAULT_SFS_SETTINGS.maximumIntervalMs, minimumIntervalMs, 60 * 60_000);
-  const followToScanMinMs = integer(input.followToScanMinMs, DEFAULT_SFS_SETTINGS.followToScanMinMs, 1_000, 10 * 60_000);
-  const followToScanMaxMs = integer(input.followToScanMaxMs, DEFAULT_SFS_SETTINGS.followToScanMaxMs, followToScanMinMs, 30 * 60_000);
-  const unfollowMinMinutes = integer(input.unfollowMinMinutes, DEFAULT_SFS_SETTINGS.unfollowMinMinutes, 1, 60);
-  const unfollowMaxMinutes = integer(input.unfollowMaxMinutes, DEFAULT_SFS_SETTINGS.unfollowMaxMinutes, unfollowMinMinutes, 120);
-  const quickUnfollowMinMs = integer(input.quickUnfollowMinMs, DEFAULT_SFS_SETTINGS.quickUnfollowMinMs, 5_000, 30 * 60_000);
-  const quickUnfollowMaxMs = integer(input.quickUnfollowMaxMs, DEFAULT_SFS_SETTINGS.quickUnfollowMaxMs, quickUnfollowMinMs, 60 * 60_000);
-  return {
-    enabled: bool(input.enabled, DEFAULT_SFS_SETTINGS.enabled),
-    automatic: bool(input.automatic, DEFAULT_SFS_SETTINGS.automatic),
-    huntingEnabled: bool(input.huntingEnabled, DEFAULT_SFS_SETTINGS.huntingEnabled),
-    commentsEnabled: bool(input.commentsEnabled, DEFAULT_SFS_SETTINGS.commentsEnabled),
-    commentLikesEnabled: bool(input.commentLikesEnabled, DEFAULT_SFS_SETTINGS.commentLikesEnabled),
-    dailyLimit: integer(input.dailyLimit, DEFAULT_SFS_SETTINGS.dailyLimit, 0, 100),
-    wallScanPosts: integer(input.wallScanPosts, DEFAULT_SFS_SETTINGS.wallScanPosts, 1, 100),
-    discoveryFreshnessHours: integer(input.discoveryFreshnessHours, DEFAULT_SFS_SETTINGS.discoveryFreshnessHours, 1, 168),
-    maxPinnedPosts: integer(input.maxPinnedPosts, DEFAULT_SFS_SETTINGS.maxPinnedPosts, 1, 10),
-    commentsPageLimit: integer(input.commentsPageLimit, DEFAULT_SFS_SETTINGS.commentsPageLimit, 1, 50),
-    commentsMaxPages: integer(input.commentsMaxPages, DEFAULT_SFS_SETTINGS.commentsMaxPages, 1, 100),
-    commentLikesPerPost: integer(input.commentLikesPerPost, DEFAULT_SFS_SETTINGS.commentLikesPerPost, 0, 50),
-    commentLikesDailyCap: integer(input.commentLikesDailyCap, DEFAULT_SFS_SETTINGS.commentLikesDailyCap, 0, 10_000),
-    minimumIntervalMs,
-    maximumIntervalMs,
-    randomJitter: bool(input.randomJitter, DEFAULT_SFS_SETTINGS.randomJitter),
-    maxAttempts: integer(input.maxAttempts, DEFAULT_SFS_SETTINGS.maxAttempts, 1, 10),
-    followToScanMinMs,
-    followToScanMaxMs,
-    unfollowMinMinutes,
-    unfollowMaxMinutes,
-    quickUnfollowMinMs,
-    quickUnfollowMaxMs,
-    safetyUnfollowMs: integer(input.safetyUnfollowMs, DEFAULT_SFS_SETTINGS.safetyUnfollowMs, 60_000, 24 * 60 * 60_000),
-    oneTargetForever: bool(input.oneTargetForever, DEFAULT_SFS_SETTINGS.oneTargetForever),
-    freeTargetsOnly: bool(input.freeTargetsOnly, DEFAULT_SFS_SETTINGS.freeTargetsOnly),
-  };
-}
+const { automationDefaults } = require("./automation-settings-contract");
+const { readAutomationSettings } = require("./automation-settings-read");
+const DEFAULT_SFS_SETTINGS = Object.freeze(automationDefaults("sfs"));
+function normalizeSfsSettings(value) { return readAutomationSettings("sfs", value); }
 
 function cleanUsername(value) {
   return String(value || "")

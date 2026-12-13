@@ -1,4 +1,5 @@
 "use strict";
+const { activeTypeSql } = require("./follow-back-rules");
 const { freshLikeWhere } = require("./automation-result-filters");
 
 const crypto = require("node:crypto");
@@ -40,6 +41,12 @@ const RETRYABLE_FAILURES = new Set([
 function clean(value, max = 500) { const text = String(value ?? "").trim(); return text ? text.slice(0, max) : null; }
 function object(value) { return value && typeof value === "object" && !Array.isArray(value) ? value : {}; }
 function dateOrNull(value) { if (!value) return null; const d = value instanceof Date ? value : new Date(value); return Number.isFinite(d.getTime()) ? d : null; }
+function likeAgeCutoff(settings, now) {
+  return new Date(now.getTime() - settings.contentMaxAgeDays * 24 * 60 * 60_000);
+}
+function likeContentTooOld(candidate, settings, now) {
+  return !!candidate.publishedAt && candidate.publishedAt < likeAgeCutoff(settings, now);
+}
 function dayStart(date = new Date()) { const out = new Date(date); out.setHours(0, 0, 0, 0); return out; }
 function monthStart(date = new Date()) { return new Date(date.getFullYear(), date.getMonth(), 1); }
 function stableHash(value) { return crypto.createHash("sha256").update(JSON.stringify(value)).digest("hex").slice(0, 24); }
@@ -72,6 +79,13 @@ async function sessionWriteWorkerCount({ agencyId, creatorId, db = prisma }) {
 }
 async function withCreatorLock(db, agencyId, creatorId, fn) {
   return withDbAdvisoryXactLock({ db, key: `p12:likes:${agencyId}:${creatorId}`, work: fn });
+}
+
+// Keep the order used by candidate management. Scan completion may re-enter
+// the planner, so take the creator commit fence before the Likes advisory lock.
+function withLikePlanningLock(db, agencyId, creatorId, work) {
+  return runWithAutomationWriteCommitFence({ db, agencyId, creatorId,
+    work: tx => withCreatorLock(tx, agencyId, creatorId, work) });
 }
 
 function jobAuthorityAt(job) {
@@ -293,7 +307,7 @@ async function applyLikesDiscoveryChunk({ db = prisma, job, chunkResult }) {
 
 async function applyLikesDiscoveryCompletion({ job, result, db = prisma }) {
   if (!job?.creatorId || !job?.agencyId) throw new Error("Likes discovery job is missing creator scope");
-  return withCreatorLock(db, job.agencyId, job.creatorId, async (tx) => {
+  return withLikePlanningLock(db, job.agencyId, job.creatorId, async (tx) => {
     const snapshotRunId = clean(object(job.params).snapshotRunId || object(result).snapshotRunId, 160);
     const snapshot = await currentSnapshot({ agencyId: job.agencyId, creatorId: job.creatorId, db: tx });
     if (snapshotRunId && snapshot?.currentRunId !== snapshotRunId) {
@@ -395,7 +409,6 @@ async function planLikesLocked({ db, agencyId, creatorId, userId = null, candida
   let capacity = Math.max(0, settings.dailyLimit - completedToday - activeCount);
   if (!capacity) return { ok: true, created: false, reason: "daily_limit", planned: 0, skipped: { daily_limit: 1 } };
   const ids = [...new Set((Array.isArray(candidateIds) ? candidateIds : []).map((value) => clean(value, 160)).filter(Boolean))];
-  const cutoff = new Date(now.getTime() - settings.contentMaxAgeDays * 24 * 60 * 60_000);
   const take = Math.min(500, Math.max(capacity * 4, 100));
   const findPage = ({ afterKey, take: pageSize }) => db.automationContentCandidate.findMany({
     where: {
@@ -413,7 +426,7 @@ async function planLikesLocked({ db, agencyId, creatorId, userId = null, candida
     && (!row.cooldownUntil || row.cooldownUntil <= now)
     && row.canToggleFavorite !== false && row.canViewMedia !== false
     && (!settings.onlyUnliked || row.isFavorite !== true)
-    && (!row.publishedAt || row.publishedAt >= cutoff));
+    && !likeContentTooOld(row, settings, now));
   const blocked = await currentBlockedFans({ agencyId, creatorId, fanIds: [...new Set(candidates.map((row) => row.ownerFanId))], db });
   const skipped = {};
   const refreshFanIds = new Set();
@@ -556,7 +569,7 @@ async function planLikes(input) {
     priority = 60,
     scheduleFanRefresh = (args) => scheduleFanDataPointRefresh({ ...args, db }),
   } = input;
-  const result = await withCreatorLock(db, agencyId, creatorId, (tx) => planLikesLocked({ ...input, db: tx }));
+  const result = await withLikePlanningLock(db, agencyId, creatorId, (tx) => planLikesLocked({ ...input, db: tx }));
 
   // Refresh scheduling happens only after the planning transaction releases its
   // creator advisory lock. Unknown current facts therefore fail closed first,
@@ -604,8 +617,13 @@ async function ensureAutomaticLikes({ agencyId, creatorId, source = "automatic",
   return resolveAutomaticLikesResult({ discovery, planning });
 }
 
-async function validateLikeDelivery({ delivery, control, now = new Date(), db = prisma, forClaim = false }) {
+async function validateLikeDelivery({ delivery, control, now = new Date(), db = prisma, forClaim = false, lockCandidate = false }) {
   if (!delivery || delivery.moduleKey !== LIKES_MODULE_KEY || delivery.actionType !== LIKE_POST_ACTION_TYPE) return { ok: true };
+  if (lockCandidate) {
+    await db.$queryRawUnsafe(`SELECT id FROM "AutomationContentCandidate"
+      WHERE "agencyId"=$1 AND "creatorId"=$2 AND "contentType"='post' AND "contentId"=$3 FOR UPDATE`,
+    delivery.agencyId, delivery.creatorId, delivery.targetId || clean(object(delivery.payload).postId, 160));
+  }
   const candidate = await db.automationContentCandidate.findFirst({
     where: { agencyId: delivery.agencyId, creatorId: delivery.creatorId, contentType: "post", contentId: delivery.targetId || clean(object(delivery.payload).postId, 160) },
   });
@@ -637,6 +655,7 @@ async function validateLikeCandidate({ delivery, candidate, observation, control
   const blocked = await currentBlockedFans({ agencyId: delivery.agencyId, creatorId: delivery.creatorId, fanIds: [candidate.ownerFanId], db });
   if (blocked.has(candidate.ownerFanId)) return { ok: false, terminal: true, status: "CANCELED", code: "blocked_or_ignored" };
   const settings = normalizeLikesSettings(control.modules.likes.settings);
+  if (likeContentTooOld(candidate, settings, now)) return { ok: false, terminal: true, status: "SKIPPED", code: "content_too_old" };
   const currentByFan = await readFanCurrentMap(db, {
     agencyId: delivery.agencyId,
     creatorId: delivery.creatorId,
@@ -714,7 +733,7 @@ async function prepareLikeRetry({ delivery, db = prisma }) {
   await updateLikeCandidateFromDelivery({ delivery, state: "QUEUED", status: "QUEUED", failureCode: null, db, manualRetry: true });
 }
 
-async function countCanonicalEligibleLikeCandidates({ agencyId, creatorId, settings, db = prisma }) {
+async function countCanonicalEligibleLikeCandidates({ agencyId, creatorId, settings, now, db = prisma }) {
   const allowActive = settings?.activeSubscribers === true;
   const allowExpired = settings?.expiredSubscribers === true;
   const allowFree = settings?.freeSubscribers === true;
@@ -732,28 +751,13 @@ async function countCanonicalEligibleLikeCandidates({ agencyId, creatorId, setti
       AND c."state" IN ('ELIGIBLE', 'DISCOVERED') AND c."manualDecision" IS NULL
       AND (c."decisionRevision" > 0 OR COALESCE(c."latestError", '') NOT IN ('block','ignore','canceled'))
       AND r."fanSubscriptionActiveAuthorityVersion" IS NOT NULL
-      AND (NOT $7 OR r."fanSubscriptionActive" IS FALSE OR r."fanSubscriptionTypeAuthorityVersion" IS NOT NULL)
+      AND (c."publishedAt" IS NULL OR c."publishedAt" >= $5)
       AND CASE
         WHEN r."fanSubscriptionActive" IS FALSE THEN $4
-        WHEN r."fanSubscriptionActive" IS TRUE THEN
-          $3 AND CASE
-            WHEN $5 AND $6 THEN true
-            WHEN $5 THEN lower(COALESCE(r."fanSubscriptionType", '')) LIKE '%free%'
-            WHEN $6 THEN lower(COALESCE(r."fanSubscriptionType", '')) LIKE '%paid%'
-              OR lower(COALESCE(r."fanSubscriptionType", '')) LIKE '%active%'
-            ELSE false
-          END
-        ELSE
-          ($3 AND $4) AND CASE
-            WHEN $5 AND $6 THEN true
-            WHEN $5 THEN lower(COALESCE(r."fanSubscriptionType", '')) LIKE '%free%'
-            WHEN $6 THEN lower(COALESCE(r."fanSubscriptionType", '')) LIKE '%paid%'
-              OR lower(COALESCE(r."fanSubscriptionType", '')) LIKE '%active%'
-            ELSE false
-          END
+        ELSE $3 AND (r."fanSubscriptionActive" IS TRUE OR $4) AND (${activeTypeSql})
       END
     `,
-    agencyId, creatorId, allowActive, allowExpired, allowFree, allowPaid, allowFree !== allowPaid,
+    agencyId, creatorId, allowActive, allowExpired, likeAgeCutoff(settings, now), allowFree, allowPaid,
   );
   return Number(rows?.[0]?.count || 0);
 }
@@ -762,14 +766,15 @@ async function listLikes({ agencyId, creatorId, search = "", state = null, offse
   await requireCreator(agencyId, creatorId, db);
   const control = await getAutomationControlSnapshot({ agencyId, creatorId, db });
   const settings = normalizeLikesSettings(control.modules.likes.settings);
+  const query = require("./automation-search").automationSearch(search);
   const where = {
     agencyId, creatorId, contentType: "post",
     ...(state ? { state } : {}),
-    ...(clean(search, 160) ? { OR: [
-      { username: { contains: clean(search, 160), mode: "insensitive" } },
-      { displayName: { contains: clean(search, 160), mode: "insensitive" } },
-      { contentId: { contains: clean(search, 160), mode: "insensitive" } },
-      { ownerFanId: { contains: clean(search, 160), mode: "insensitive" } },
+    ...(query ? { OR: [
+      { username: { contains: query, mode: "insensitive" } },
+      { displayName: { contains: query, mode: "insensitive" } },
+      { contentId: { contains: query, mode: "insensitive" } },
+      { ownerFanId: { contains: query, mode: "insensitive" } },
     ] } : {}),
   };
   const now = new Date();
@@ -778,7 +783,7 @@ async function listLikes({ agencyId, creatorId, search = "", state = null, offse
     db.automationContentCandidate.count({ where }),
     Promise.all([
       db.automationContentCandidate.count({ where: { agencyId, creatorId, contentType: "post" } }),
-      countCanonicalEligibleLikeCandidates({ agencyId, creatorId, settings, db }),
+      countCanonicalEligibleLikeCandidates({ agencyId, creatorId, settings, now, db }),
       db.automationDelivery.count({ where: { agencyId, creatorId, moduleKey: LIKES_MODULE_KEY, status: "QUEUED" } }),
       db.automationDelivery.count({ where: { agencyId, creatorId, moduleKey: LIKES_MODULE_KEY, status: "CLAIMED" } }),
       db.automationDelivery.count({ where: { agencyId, creatorId, moduleKey: LIKES_MODULE_KEY, status: { in: ["RUNNING", "COMMITTING", "RECONCILE_REQUIRED"] } } }),
@@ -797,7 +802,9 @@ async function listLikes({ agencyId, creatorId, search = "", state = null, offse
   });
   const publicItems = items.map((item) => {
     const current = currentByFan.get(String(item.ownerFanId || "")) || null;
-    const audience = evaluateLikesCurrent(current, settings, now);
+    const audience = likeContentTooOld(item, settings, now)
+      ? { eligible: false, code: "content_too_old" }
+      : evaluateLikesCurrent(current, settings, now);
     const decision = manualLikeDecision(item);
     const workflowEligible = !decision && (item.state === "ELIGIBLE" || item.state === "DISCOVERED");
     return {
@@ -889,6 +896,7 @@ module.exports = {
   scheduleLikesCurrentRefresh,
   ensureAutomaticLikes,
   validateLikeDelivery,
+  likeContentTooOld,
   finalizeLikeSuccess,
   finalizeLikeFailure,
   finalizeLikeTerminal,

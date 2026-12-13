@@ -667,7 +667,7 @@ async function countCanonicalEligibleRefollowCandidates({ agencyId, creatorId, s
       AND r."performer" = false
       AND r."subscribePriceCents" <= 0
     `,
-    agencyId, creatorId, now, Number(settings.maxNudgesPerFan || 1),
+    agencyId, creatorId, now, Number(settings.maxNudgesPerFan ?? require("./automation-settings-contract").automationRule("follow","maxNudgesPerFan").default),
   );
   return Number(rows?.[0]?.count || 0);
 }
@@ -678,7 +678,7 @@ async function listFollowAutomation({ agencyId, creatorId, search = "", state = 
   const settings = normalizeFollowAutomationSettings(control.modules.follow.settings);
   const take = Math.max(1, Math.min(500, Number(limit) || 100));
   const skip = Math.max(0, Number(offset) || 0);
-  const text = clean(search, 160);
+  const text = require("./automation-search").automationSearch(search);
   const where = {
     agencyId, creatorId,
     ...(state ? { state } : {}),

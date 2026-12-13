@@ -285,17 +285,22 @@ async function recordSfsJobFailure({ job, error, terminal = true, db = prisma })
 }
 
 async function loadTemplates({ agencyId, creatorId, db = prisma }) {
+  const fields = require("./automation-settings-contract").AUTOMATION_RULES.sfsTemplate;
+  // Historical rows retain their previous execution bounds without being rewritten.
+  const existing = (field, value) => Math.max(field.min, Math.min(field.max, int(value, field.default)));
   const tasks = await db.automationTask.findMany({
-    where: { agencyId, creatorId, type: "sfs_comment", enabled: true, status: { not: "deleted" }, deletedAt: null },
+    where: { agencyId, creatorId, type: "sfs_comment", enabled: true, status: "active", deletedAt: null },
     orderBy: [{ updatedAt: "desc" }, { createdAt: "asc" }], take: 200,
   });
   return tasks.map((task) => {
     const config = object(task.config); const rules = object(task.rules);
+    const text = config.commentText ?? config.messageText;
     return {
-      id: task.id, text: clean(config.commentText ?? config.messageText, 5000),
-      weight: Math.max(1, Math.min(100, int(rules.weight, 1))),
-      dailyUseLimit: Math.max(1, Math.min(100, int(rules.dailyUseLimit, 20))),
-      forbidSameTemplateBackToBack: rules.forbidSameTemplateBackToBack !== false,
+      revision: require("./automation-withdrawal-service").templateRevision(task),
+      id: task.id, text: typeof text === "string" && text.length <= fields.message.max && text.trim() ? text : null,
+      weight: existing(fields.weight, rules.weight),
+      dailyUseLimit: existing(fields.dailyUseLimit, rules.dailyUseLimit),
+      forbidSameTemplateBackToBack: rules.forbidSameTemplateBackToBack ?? fields.forbidSameTemplateBackToBack.default,
     };
   }).filter((row) => row.text);
 }
@@ -482,6 +487,7 @@ async function applySfsTargetScanCompletion({ job, result, db = prisma }) {
     const control = await getAutomationControlSnapshot({ agencyId: job.agencyId, creatorId: job.creatorId, db: tx });
     const settings = normalizeSfsSettings(control.modules.sfs.settings);
     const templates = await loadTemplates({ agencyId: job.agencyId, creatorId: job.creatorId, db: tx });
+    const { sourceRevision } = require("./automation-withdrawal-service");
     const posts = Array.isArray(payload.posts) ? payload.posts : [];
     const now = new Date();
     let commentCount = 0;
@@ -525,7 +531,8 @@ async function applySfsTargetScanCompletion({ job, result, db = prisma }) {
               agencyId: job.agencyId, creatorId: job.creatorId, originKind: "AUTOMATION", moduleKey: SFS_MODULE_KEY,
               actionType: SFS_COMMENT_POST_ACTION_TYPE, targetId: postId, fanId: candidate.targetUserId,
               idempotencyKey, generation: candidateGeneration, priority: 75,
-              payload: { candidateId: candidate.id, sfsActionOrdinal: ++actionOrdinal, targetUserId: candidate.targetUserId, postId, templateId: template.id, text: template.text },
+              payload: { candidateId: candidate.id, sfsActionOrdinal: ++actionOrdinal, targetUserId: candidate.targetUserId, postId, templateId: template.id, text: template.text,
+                sourceRevision: sourceRevision(control.modules.sfs, "comments"), templateRevision: template.revision },
               status: "QUEUED", scheduledAt: now, notBefore: cursor, maxAttempts: settings.maxAttempts,
             } });
             commentCount += 1;
@@ -550,7 +557,8 @@ async function applySfsTargetScanCompletion({ job, result, db = prisma }) {
               agencyId: job.agencyId, creatorId: job.creatorId, originKind: "AUTOMATION", moduleKey: SFS_MODULE_KEY,
               actionType: SFS_LIKE_COMMENT_ACTION_TYPE, targetId: commentId, fanId: candidate.targetUserId,
               idempotencyKey, generation: candidateGeneration, priority: 65,
-              payload: { candidateId: candidate.id, sfsActionOrdinal: ++actionOrdinal, targetUserId: candidate.targetUserId, postId, commentId, authorId: clean(comment.authorId, 160) },
+              payload: { candidateId: candidate.id, sfsActionOrdinal: ++actionOrdinal, targetUserId: candidate.targetUserId, postId, commentId, authorId: clean(comment.authorId, 160),
+                sourceRevision: sourceRevision(control.modules.sfs, "comment_likes") },
               status: "QUEUED", scheduledAt: now, notBefore: cursor, maxAttempts: settings.maxAttempts,
             } });
             likeCount += 1;
@@ -608,6 +616,8 @@ async function validateSfsDelivery({ delivery, control, now = new Date(), db = p
   if (candidate.completedAt || candidate.state === "COMPLETED") return { ok: false, terminal: true, code: "cycle_completed" };
   if (candidate.blocked) return { ok: false, terminal: true, code: "blocked" };
   if (candidate.ignored) return { ok: false, terminal: true, code: "ignored" };
+  const denied = await require("./automation-withdrawal-service").validateWithdrawal({ delivery, control, db });
+  if (denied) return denied;
   if (delivery.notBefore && delivery.notBefore.getTime() > now.getTime()) return { ok: false, terminal: false, code: "not_before", retryAt: delivery.notBefore };
   if (delivery.actionType !== SFS_FOLLOW_TARGET_ACTION_TYPE) return { ok: true, candidate };
 
@@ -762,7 +772,7 @@ async function listSfs({ agencyId, creatorId, search = "", state = null, offset 
   await requireCreator(agencyId, creatorId, db);
   const control = await getAutomationControlSnapshot({ agencyId, creatorId, db });
   const settings = normalizeSfsSettings(control.modules.sfs.settings);
-  const take = Math.max(1, Math.min(500, Number(limit) || 100)); const skip = Math.max(0, Number(offset) || 0); const q = clean(search, 160);
+  const take = Math.max(1, Math.min(500, Number(limit) || 100)); const skip = Math.max(0, Number(offset) || 0); const q = require("./automation-search").automationSearch(search);
   const where = { agencyId, creatorId, ...(state ? { state } : {}), ...(q ? { OR: [
     { username: { contains: q, mode: "insensitive" } }, { displayName: { contains: q, mode: "insensitive" } }, { targetUserId: { contains: q, mode: "insensitive" } },
   ] } : {}) };

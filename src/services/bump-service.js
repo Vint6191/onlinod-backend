@@ -67,7 +67,13 @@ function stripPrivateRelationshipMetadata(value) {
   return output;
 }
 function clean(value, max = 500) { const text = String(value ?? "").trim(); return text ? text.slice(0, max) : null; }
-function int(value, fallback, min, max) { const n = Number(value); return Number.isFinite(n) ? Math.max(min, Math.min(max, Math.floor(n))) : fallback; }
+// Existing snapshots can predate the settings contract. Preserve the prior
+// read fallback without accepting or rewriting out-of-range settings.
+function storedDuration(key, value, fallback) {
+  const rule = require("./automation-settings-contract").automationRule("bumps", key);
+  const n = Number(value);
+  return Number.isFinite(n) ? Math.max(rule.min, Math.min(rule.max, Math.floor(n))) : fallback ?? rule.default;
+}
 function date(value) { const d = value instanceof Date ? value : new Date(value || 0); return Number.isFinite(d.getTime()) ? d : null; }
 function dayStart(input = new Date()) { const out = new Date(input); out.setHours(0, 0, 0, 0); return out; }
 function sourceKey(value) { const key = clean(value, 80) || "manual"; return SOURCE_KEYS.has(key) ? key : "manual"; }
@@ -151,7 +157,7 @@ async function activeTemplates({ agencyId, creatorId, source, eligibleLimit = nu
 
     cursorId = rows[rows.length - 1]?.id || null;
     const candidates = rows
-      .map(taskToTemplate)
+      .map(row => ({ ...taskToTemplate(row), revision: require("./automation-withdrawal-service").templateRevision(row) }))
       .filter((item) => triggerEnabled(item, source) && (item.text || item.mediaFiles.length));
     const customIds = await classifyBumpCustomMediaIds({
       agencyId, creatorId, mediaIds: candidates.flatMap((item) => item.mediaFiles), db,
@@ -257,12 +263,8 @@ async function planBumps({ agencyId, creatorId, userId = null, source = "manual"
     return withDbAdvisoryXactLock({ db: scoped, key: `p11:bumps:${agencyId}:${creatorId}`, work: async (tx) => {
     const control = await assertAutomationEnabled({ agencyId, creatorId, moduleKey: BUMPS_MODULE_KEY, db: tx });
     const settings = control.modules.bumps.settings;
-    const sourceEnabled = normalizedSource === "online" ? settings.onlineEnabled
-      : normalizedSource === "hidden_online" ? settings.hiddenOnlineEnabled
-        : normalizedSource === "paid_subscriber" ? settings.paidSubscribersEnabled
-          : normalizedSource === "free_subscriber" ? settings.freeSubscribersEnabled
-            : normalizedSource === "subscription_event" ? settings.subscriptionEventsEnabled
-              : true;
+    const { bumpSourceEnabled, sourceRevision } = require("./automation-withdrawal-service");
+    const sourceEnabled = bumpSourceEnabled(settings, normalizedSource);
     if (!sourceEnabled) return { ok: true, source: normalizedSource, planned: 0, skipped: [{ code: "source_disabled" }] };
     if (["hidden_online", "paid_subscriber", "free_subscriber"].includes(normalizedSource)) {
       await assertSubscriberPublicationIdle({ db: tx, agencyId, creatorId });
@@ -344,6 +346,8 @@ async function planBumps({ agencyId, creatorId, userId = null, source = "manual"
       const payload = {
         schemaVersion: 1,
         source: normalizedSource,
+        sourceRevision: sourceRevision(control.modules.bumps, normalizedSource),
+        templateRevision: template.revision,
         plannedAt: plannedAt.toISOString(),
         snapshotRunId: candidate.snapshotRunId || null,
         fan: {
@@ -607,7 +611,7 @@ async function persistPolicyDeadline(db, state, settings, timing = {}) {
 async function persistTemplateDeadline(db, state, templateId, timing) {
   if (!state || !templateId || state.lastTemplateId !== templateId) return null;
   const sentAt = eventDate(state.lastTemplateSentAt);
-  const duration = int(timing.sameTemplateCooldownMs, 0, 0, 90 * 24 * 60 * 60_000);
+  const duration = storedDuration("sameTemplateCooldownMs", timing.sameTemplateCooldownMs, 0);
   const deadline = maxDate(state.templateCooldownUntil, sentAt && new Date(+sentAt + duration));
   if (deadline && (!state.templateCooldownUntil || +deadline > +state.templateCooldownUntil)) {
     await db.automationBumpFanState.updateMany({ where: { id: state.id, lastTemplateId: templateId,
@@ -637,11 +641,6 @@ async function inBumpMutation(db, delivery, work) {
 async function validateBumpDelivery({ delivery, control = null, now = new Date(), db = prisma }) {
   if (!delivery || delivery.moduleKey !== BUMPS_MODULE_KEY) return { ok: true };
   const payload = object(delivery.payload);
-  const derivedSource = sourceKey(payload.source);
-  if (delivery.actionType === SEND_ACTION && ["hidden_online", "paid_subscriber", "free_subscriber"].includes(derivedSource)) {
-    const publicationFence = await validateSubscriberPublicationIdle({ db, agencyId: delivery.agencyId, creatorId: delivery.creatorId, now });
-    if (publicationFence.ok === false) return publicationFence;
-  }
   const snapshot = control || await assertAutomationEnabled({ agencyId: delivery.agencyId, creatorId: delivery.creatorId, moduleKey: BUMPS_MODULE_KEY, db });
   const state = await db.automationBumpFanState.findUnique({ where: { creatorId_fanId: { creatorId: delivery.creatorId, fanId: delivery.fanId } } });
   let fanCurrentFence = null;
@@ -658,6 +657,13 @@ async function validateBumpDelivery({ delivery, control = null, now = new Date()
         customMediaIds: [...customMediaIds],
       };
     }
+    const denied = await require("./automation-withdrawal-service").validateWithdrawal({ delivery, control: snapshot, db });
+    if (denied) return denied;
+    const derivedSource = sourceKey(payload.source || delivery.trigger);
+    if (["hidden_online", "paid_subscriber", "free_subscriber"].includes(derivedSource)) {
+      const publicationFence = await validateSubscriberPublicationIdle({ db, agencyId: delivery.agencyId, creatorId: delivery.creatorId, now });
+      if (publicationFence.ok === false) return publicationFence;
+    }
     if (state?.blocked) return { ok: false, terminal: true, status: "CANCELED", code: "blocked" };
     if (state?.ignored) return { ok: false, terminal: true, status: "CANCELED", code: "ignored" };
     if (state?.pendingMessageId && state.pendingDeliveryId !== delivery.id) return { ok: false, terminal: true, status: "SKIPPED", code: "pending_reply" };
@@ -668,7 +674,7 @@ async function validateBumpDelivery({ delivery, control = null, now = new Date()
       return { ok: false, terminal: true, status: "SKIPPED", code: "bump_episode_superseded" };
     }
     const cooldownUntil = await persistPolicyDeadline(db, state, snapshot.modules.bumps.settings, object(payload.timing));
-    const source = sourceKey(payload.source);
+    const source = derivedSource;
     const currentTiming = templateTiming(template, snapshot.modules.bumps.settings, source);
     const templateDeadline = await persistTemplateDeadline(db, state, template.id, {
       sameTemplateCooldownMs: Math.max(currentTiming.sameTemplateCooldownMs, Number(object(payload.timing).sameTemplateCooldownMs) || 0),
@@ -743,7 +749,7 @@ async function finalizeBumpSend({ delivery, result, db = prisma }) {
     const ownership = bumpMessageOwnership(delivery, result);
     if (!ownership || ownership.messageId !== messageId) throw Object.assign(new Error("Bump message ownership requires an exact provider send acknowledgement"), { code: "bump_message_ownership_unproven", status: 409 });
     const sentAt = eventDate(result.sentAt || delivery.sentAt) || new Date();
-    const cancelAt = new Date(+sentAt + int(timing.deleteAfterNoReplyMs, 60 * 60_000, 60_000, 14 * 24 * 60 * 60_000));
+    const cancelAt = new Date(+sentAt + storedDuration("deleteAfterNoReplyMs", timing.deleteAfterNoReplyMs));
     const identity = { creatorId_fanId: { creatorId: delivery.creatorId, fanId: delivery.fanId } };
     const existingState = await tx.automationBumpFanState.findUnique({ where: identity });
     const settings = await currentBumpSettings(tx, delivery);
@@ -791,7 +797,7 @@ async function finalizeBumpSend({ delivery, result, db = prisma }) {
       pendingCancelAt: alreadyReplied ? null : cancelAt,
       ...(alreadyReplied ? { lastFinalizedAt: maxDate(existingState?.lastFinalizedAt, existingState.lastAnyRepliedAt) } : {}),
       templateCooldownUntil: maxDate(existingState?.lastTemplateId === (template.id || delivery.contentCollectionId) ? existingState.templateCooldownUntil : null,
-        new Date(+sentAt + int(timing.sameTemplateCooldownMs, 24 * 60 * 60_000, 0, 90 * 24 * 60 * 60_000))),
+        new Date(+sentAt + storedDuration("sameTemplateCooldownMs", timing.sameTemplateCooldownMs))),
       metadata: { ...object(existingState?.metadata), cancelDeliveryId: cancel.id, source: payload.source || null, bumpTiming: effectiveTiming },
     } : {};
     await tx.automationBumpFanState.upsert({ where: identity,

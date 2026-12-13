@@ -114,7 +114,7 @@ async function apply(tx, agencyId, userId, member, c, context, deviceId) {
       db: tx,
       _commitFenceHeld: true,
     });
-    return { ...value, humanReference: { changedDeliveries: value.changedDeliveries, changedJobs: value.changedJobs } };
+    return { ...value, humanReference: { changedDeliveries: value.changedDeliveries, changedJobs: value.changedJobs, withdrawal: value.withdrawal } };
   }
   if (c.action === "automation.template") {
     const type = p.kind === "bump" ? "bump_online" : "sfs_comment";
@@ -168,7 +168,7 @@ async function apply(tx, agencyId, userId, member, c, context, deviceId) {
         db: tx,
       });
     }
-    return { humanReference: { taskId: value.item?.id || row?.id, deleted: p.operation === "delete" } };
+    return { humanReference: { taskId: value.item?.id || row?.id, deleted: p.operation === "delete", withdrawal: value.withdrawal } };
   }
   if (c.action === "traffic.cost") {
     require("./usd-money-contract").requireUsdCurrency(p.currency);
@@ -311,8 +311,9 @@ async function current(tx, agencyId, member, c, ref) {
 
   if (["media.folder", "media.delete", "creator.retire"].includes(c.action)) return ref.humanReference.outcome;
   if (c.action === "automation.template") {
+    const withdrawal = ref.humanReference.withdrawal;
     if (ref.humanReference.deleted)
-      return { ok: true, accountId: c.targetId, creatorId: c.targetId, deleted: true, item: null };
+      return { ok: true, accountId: c.targetId, creatorId: c.targetId, deleted: true, item: null, withdrawal };
     const row = await tx.automationTask.findFirst({
       where: { agencyId, creatorId: c.targetId, id: ref.humanReference.taskId },
     });
@@ -321,6 +322,7 @@ async function current(tx, agencyId, member, c, ref) {
           ok: true,
           accountId: c.targetId,
           creatorId: c.targetId,
+          withdrawal,
           item: (p.kind === "bump" ? templates.taskToBump : templates.taskToSfsComment)(row),
           task: row,
         }

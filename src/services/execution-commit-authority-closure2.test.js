@@ -156,7 +156,7 @@ function loadActionService(db) {
     effective: { workspaceEnabled: true, creatorEnabled: true },
     workspace: { settings: { globalWriteMinIntervalMs: 0, globalWriteMaxIntervalMs: 0, randomJitter: false } },
     modules: {
-      bumps: { settings: {} }, follow_back: { settings: {} }, likes: { settings: {} }, follow: { settings: {} }, sfs: { settings: {} },
+      bumps: { settings: {} }, follow_back: { settings: { dailyLimit: 1 } }, likes: { settings: {} }, follow: { settings: {} }, sfs: { settings: {} },
     },
   };
   cacheModule("./automation-control-service", {
@@ -372,6 +372,9 @@ test("Closure2 Bump reply annotates COMMITTING delete without SKIPPED divergence
 });
 
 function loadGenerationServices(db) {
+  // Prior Bump and Follow Back fixtures close over their own fake transaction.
+  // Keep the current kernel transaction when Likes now joins the real fence.
+  fresh("./automation-write-commit-fence-service");
   const planning = loadPlanningServices(db);
   return planning;
 }
@@ -473,6 +476,15 @@ function commitRaceDb({ moduleKey, targetId, actionType }) {
     workerDevice: { findUnique: async () => ({ id: "device-1", userId: "user-1", agencyId: "agency-1", lastSeenAt: new Date() }) },
     agencyMember: { findFirst: async () => ({ id: "member-1", agencyId: "agency-1", accessEpoch: 7, role: "OWNER", assignedCreators: "all" }) },
     automationDelivery: {
+      count: async ({ where }) => {
+        assert.equal(where.agencyId, delivery.agencyId);
+        assert.equal(where.creatorId, delivery.creatorId);
+        assert.equal(where.moduleKey, "follow_back");
+        assert.equal(where.actionType, "FOLLOW_BACK");
+        assert.equal(where.status, "COMPLETED");
+        assert.ok(where.finishedAt.gte instanceof Date);
+        return 0;
+      },
       findUnique: async ({ where }) => where.id === delivery.id ? delivery : null,
       updateMany: async ({ where, data }) => {
         if (!rowMatches(delivery, where)) return { count: 0 };

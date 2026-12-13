@@ -190,11 +190,15 @@ test("Closure4 real FollowBack and Follow Automation planning paths survive a qu
     assert.equal(back.summary.created, 0);
     assert.equal(auto.summary.created, 0);
     assert.equal(fx.calls.query.length, 0);
-    assert.equal(fx.calls.execute.filter(call => /pg_advisory_xact_lock/.test(call.sql)).length, 2);
-    assert.deepEqual(fx.calls.execute.filter(call => /pg_advisory_xact_lock/.test(call.sql)).map((call) => call.args[0]), [
-      "follow_back_plan:agency-1:creator-1",
-      "follow_automation_plan:agency-1:creator-1",
+    const locks = fx.calls.execute.filter(call => /pg_advisory_xact_lock/.test(call.sql));
+    assert.equal(locks.length, 4);
+    assert.deepEqual(locks.map(call => call.args), [
+      ["follow_back_plan:agency-1:creator-1"],
+      ["onlinod:automation-write-commit:v1", "agency-1"],
+      ["onlinod:automation-creator-commit:v1", JSON.stringify(["agency-1", "creator-1"])],
+      ["follow_automation_plan:agency-1:creator-1"],
     ]);
+    assert.deepEqual(locks.map(call => call.sql.includes("pg_advisory_xact_lock_shared")), [false, true, false, false]);
 
     delete require.cache[followBackId];
     delete require.cache[followAutomationId];

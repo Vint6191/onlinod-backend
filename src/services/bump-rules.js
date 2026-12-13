@@ -1,5 +1,6 @@
 "use strict";
 
+const { automationRule } = require("./automation-settings-contract");
 const crypto = require("node:crypto");
 const { onlineObservationFresh } = require("./bump-write-window-service");
 const { normalizeUsdCurrency } = require("./usd-money-contract");
@@ -9,8 +10,8 @@ function int(value, fallback, min, max) { const n = Number(value); return Number
 function date(value) { const d = value instanceof Date ? value : new Date(value || 0); return Number.isFinite(d.getTime()) ? d : null; }
 
 function htmlText(value = "") {
-  const raw = String(value || "").trim();
-  if (!raw) return "";
+  const raw = String(value || "");
+  if (!raw.trim()) return "";
   if (/^\s*<\w+/i.test(raw)) return raw;
   return `<p>${raw.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replace(/\r?\n/g, "</p><p>")}</p>`;
 }
@@ -75,22 +76,24 @@ function triggerEnabled(template, source) {
 function templateTiming(template, settings, source) {
   const rules = object(template.rules);
   const hidden = source === "hidden_online";
-  const deleteAfterNoReplyMs = hidden
-    ? int(rules.hiddenDeleteAfterNoReplyHours, settings.deleteAfterNoReplyMs / 3_600_000, 1, 720) * 3_600_000
-    : int(rules.deleteAfterNoReplyHours ?? rules.replyTimeoutHours, settings.deleteAfterNoReplyMs / 3_600_000, 1, 720) * 3_600_000;
+  const msPerHour = automationRule("bumps", "afterSendCooldownMs").scale;
+  const hours = (key, raw, inherited) => {
+    if (raw == null) return inherited;
+    const field = automationRule("bumpTemplate", key);
+    return int(raw, inherited / msPerHour, field.min, field.max) * msPerHour;
+  };
+  const sent = hours("sentCooldownHours", rules.sentCooldownHours, settings.afterSendCooldownMs);
   return {
-    deleteAfterNoReplyMs,
-    afterReplyCooldownMs: Math.max(settings.afterReplyCooldownMs, int(rules.replyCooldownHours, settings.afterReplyCooldownMs / 3_600_000, 0, 2160) * 3_600_000),
-    afterSendCooldownMs: Math.max(settings.afterSendCooldownMs,
-      int(rules.sentCooldownHours, settings.afterSendCooldownMs / 3_600_000, 0, 2160) * 3_600_000, hidden
-      ? int(
-          rules.hiddenRetryAfterNoReplyHours ?? rules.hiddenCadenceHours,
-          settings.hiddenRetryIntervalMs / 3_600_000,
-          1,
-          720,
-        ) * 3_600_000
-      : int(rules.sentCooldownHours, settings.afterSendCooldownMs / 3_600_000, 0, 2160) * 3_600_000),
-    sameTemplateCooldownMs: int(rules.cooldownHours ?? rules.sameTemplateCooldownHours, settings.sameTemplateCooldownMs / 3_600_000, 0, 2160) * 3_600_000,
+    deleteAfterNoReplyMs: hidden
+      ? hours("hiddenDeleteAfterNoReplyHours", rules.hiddenDeleteAfterNoReplyHours, settings.deleteAfterNoReplyMs)
+      : hours("deleteAfterNoReplyHours", rules.deleteAfterNoReplyHours ?? rules.replyTimeoutHours, settings.deleteAfterNoReplyMs),
+    afterReplyCooldownMs: Math.max(settings.afterReplyCooldownMs,
+      hours("replyCooldownHours", rules.replyCooldownHours, settings.afterReplyCooldownMs)),
+    afterSendCooldownMs: Math.max(settings.afterSendCooldownMs, sent, hidden
+      ? hours("hiddenRetryAfterNoReplyHours", rules.hiddenRetryAfterNoReplyHours ?? rules.hiddenCadenceHours, settings.hiddenRetryIntervalMs)
+      : sent),
+    // Old templates with an explicit zero must remain readable.
+    sameTemplateCooldownMs: hours("sameTemplateCooldownHours", rules.cooldownHours ?? rules.sameTemplateCooldownHours, settings.sameTemplateCooldownMs),
   };
 }
 

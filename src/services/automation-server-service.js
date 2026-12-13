@@ -14,6 +14,10 @@ const {
 } = require("./server-store-utils");
 const { classifyProgrammaticCustomMediaProvenance } = require("./custom-content-delivery-service");
 const { normalizeBumpContent } = require("./bump-content");
+const { validateAutomationPatch } = require("./automation-settings-contract");
+const {
+  bumpDefaults, sfsDefaults, sectionFor, taskOptions, templateTitle, sfsContent, sfsRules,
+} = require("./automation-template-contract");
 const { normalizeUsdCurrency, requireUsdCurrency } = require("./usd-money-contract");
 
 function normalizeConfiguredMoney(value) {
@@ -102,15 +106,22 @@ function normalizeTaskInput(input = {}, { agencyId, userId, patch = false, exist
   requireUsdCurrency(input.currency, { allowMissing: true });
   const data = {};
   if (!patch || input.type !== undefined) data.type = normalizeTaskType(input.type);
-  if (!patch || input.title !== undefined || input.name !== undefined) data.title = clean(input.title || input.name || "Untitled automation", 180) || "Untitled automation";
-  if (!patch || input.enabled !== undefined) data.enabled = boolValue(input.enabled, true);
+  const section = sectionFor(normalizeTaskType(input.type ?? existingType));
+  if (!patch || input.title !== undefined || input.name !== undefined) data.title = section
+    ? templateTitle(section, input.title ?? input.name)
+    : clean(input.title || input.name || "Untitled automation", 180) || "Untitled automation";
+  if (!patch || input.enabled !== undefined) data.enabled = section
+    ? validateAutomationPatch(section, input.enabled === undefined ? {} : {enabled:input.enabled}).enabled
+    : boolValue(input.enabled, true);
   if (!patch || input.status !== undefined) data.status = normalizeStatus(input.status, data.enabled === false ? "paused" : "active");
   if (!patch || input.creatorId !== undefined || input.accountId !== undefined) data.creatorId = optional(input.creatorId || input.accountId, 100);
   if (!patch || input.clientId !== undefined || input.id !== undefined) data.clientId = optional(input.clientId || input.id, 120);
-  if (!patch || input.config !== undefined) data.config = normalizeTaskType(input.type ?? existingType) === "bump_online"
-    ? normalizeBumpContent(input.config || {}) : compactJson(normalizeConfiguredMoney(input.config || {}), 16000);
-  if (!patch || input.triggers !== undefined) data.triggers = compactJson(input.triggers || {}, 8000);
-  if (!patch || input.rules !== undefined) data.rules = compactJson(input.rules || {}, 8000);
+  if (!patch || input.config !== undefined) data.config = section === "bumpTemplate"
+    ? normalizeBumpContent(input.config || {}) : section === "sfsTemplate"
+      ? sfsContent(normalizeConfiguredMoney(input.config || {}))
+      : compactJson(normalizeConfiguredMoney(input.config || {}), 16000);
+  if (!patch || input.triggers !== undefined) data.triggers = taskOptions(section, input.triggers);
+  if (!patch || input.rules !== undefined) data.rules = taskOptions(section, input.rules);
   if (!patch || input.schedule !== undefined) data.schedule = compactJson(input.schedule || {}, 8000);
   if (!patch || input.stats !== undefined) data.stats = compactJson(input.stats || {}, 8000);
   if (!patch || input.metadata !== undefined) data.metadata = compactJson(input.metadata || {}, 4000);
@@ -155,8 +166,9 @@ async function assertReusableBumpMediaAllowed({ agencyId, creatorId, media, db =
 }
 function normalizeBumpToTask(input = {}, accountId = null) {
   const id = clean(input.id || input.clientId, 120);
-  const title = clean(input.title || input.messageText || input.text || "Bump", 180) || "Bump";
-  const triggers = input.triggers && typeof input.triggers === "object" ? input.triggers : { fanOnline: true };
+  const title = templateTitle("bumpTemplate", input.title);
+  const { enabled } = validateAutomationPatch("bumpTemplate", input.enabled === undefined ? {} : { enabled: input.enabled });
+  const triggers = input.triggers && typeof input.triggers === "object" ? input.triggers : { fanOnline: bumpDefaults.fanOnline };
   const rules = input.rules && typeof input.rules === "object" ? input.rules : {};
   const trashedAt = input.trashedAt || input.deletedAt || null;
   const purgeAfter = input.purgeAfter || (trashedAt ? addDaysIso(trashedAt, BUMP_TRASH_RETENTION_DAYS) : null);
@@ -167,8 +179,8 @@ function normalizeBumpToTask(input = {}, accountId = null) {
     creatorId: accountId || input.creatorId || input.accountId || null,
     type: "bump_online",
     title,
-    enabled: input.enabled !== false && !trashedAt,
-    status: trashedAt ? "deleted" : (input.enabled === false ? "paused" : "active"),
+    enabled: enabled && !trashedAt,
+    status: trashedAt ? "deleted" : (enabled ? "active" : "paused"),
     config,
     triggers,
     rules,
@@ -316,8 +328,8 @@ function taskToBump(task) {
     accountId: task.creatorId || "",
     creatorId: task.creatorId || null,
     enabled: task.enabled === true && task.status !== "deleted" && !task.deletedAt && normalizeUsdCurrency(config.currency, { allowMissing: true }) !== null,
-    title: task.title || config.messageText?.slice?.(0, 42) || "Bump",
-    messageText: clean(config.messageText || config.text || "", 12000),
+    title: task.title ?? "Bump",
+    messageText: config.messageText ?? config.text ?? "",
     price: normalizeUsdCurrency(config.currency, { allowMissing: true }) ? Number(config.price ?? (Number(config.priceCents || 0) / 100)) || 0 : null,
     lockedText: config.lockedText === true || config.paidMode === "paid_text",
     currency: normalizeUsdCurrency(config.currency, { allowMissing: true }),
@@ -345,7 +357,7 @@ async function listTasks({ agencyId, query = {} }) {
   if (filter==='enabled') clauses.push('enabled=true');
   if (filter==='paused') clauses.push('enabled=false');
   if (!filter && clean(query.status,40)) add('status=?',clean(query.status,40));
-  const search=clean(query.search,200),trigger=clean(query.trigger,80);
+  const search=require("./automation-search").automationSearch(query.search,"templateSearch"),trigger=clean(query.trigger,80);
   if (search) {
     params.push(search); const n=params.length;
     clauses.push(`(position(lower($${n}) in lower(title))>0 OR position(lower($${n}) in lower(coalesce(config->>'messageText',config->>'commentText',config->>'text','')))>0)`);
@@ -394,7 +406,20 @@ function creatorTaskWhere({ agencyId, creatorId, id = null, clientId = null, typ
   return where;
 }
 
+// Direct product routes enter the same creator fence as human commands.
+// Inside an admitted human command db is already the transaction client.
+async function runTemplateWrite(db, agencyId, creatorId, write) {
+  return require("./db-transaction-service").runDbTransaction(db, async tx => {
+    await require("./sfs-mutation-authority-service").lockSfsScope(tx, { agencyId, creatorId });
+    return write(tx);
+  }, { timeout: 30_000 });
+}
+
 async function updateTaskWithFence({ db = prisma, where, data, notFoundCode = "AUTOMATION_TASK_NOT_FOUND" }) {
+  const existing = await db.automationTask.findFirst({ where });
+  const withdrawal = await require("./automation-withdrawal-service").withdrawTemplate(db, existing, data);
+  // A second edit in the same millisecond must still invalidate the old CAS.
+  if (existing?.updatedAt) data.updatedAt = new Date(Math.max(Date.now(), existing.updatedAt.getTime() + 1));
   let result;
   try {
     result = await db.automationTask.updateMany({ where, data });
@@ -407,7 +432,7 @@ async function updateTaskWithFence({ db = prisma, where, data, notFoundCode = "A
   if (Number(result?.count || 0) !== 1) {
     throw automationTaskError(notFoundCode, "Automation task is outside the current creator boundary or no longer exists", 409);
   }
-  return db.automationTask.findFirst({ where });
+  return { ok: true, item: await db.automationTask.findFirst({ where }), withdrawal };
 }
 
 async function upsertTask({ agencyId, userId, input = {}, expectedCreatorId = null, db = prisma }) {
@@ -415,6 +440,9 @@ async function upsertTask({ agencyId, userId, input = {}, expectedCreatorId = nu
   const canonicalCreatorId = clean(expectedCreatorId || requestedCreatorId, 100);
   if (expectedCreatorId && requestedCreatorId && requestedCreatorId !== canonicalCreatorId) {
     throw automationTaskError("AUTOMATION_TASK_CREATOR_MISMATCH", "Automation task creator does not match the validated creator", 409);
+  }
+  if (canonicalCreatorId && typeof db.$transaction === "function") {
+    return runTemplateWrite(db, agencyId, canonicalCreatorId, tx => upsertTask({ agencyId, userId, input, expectedCreatorId, db: tx }));
   }
   if (canonicalCreatorId) await sharedRequireCreator(db, agencyId, canonicalCreatorId);
 
@@ -425,11 +453,11 @@ async function upsertTask({ agencyId, userId, input = {}, expectedCreatorId = nu
     : { ...input, clientId: input.clientId || input.id };
   const data = normalizeTaskInput(canonicalInput, { agencyId, userId });
   if (canonicalCreatorId) data.creatorId = canonicalCreatorId;
+  if (data.metadata) delete data.metadata._templateRevision;
   const update = { ...data };
   delete update.agencyId;
   delete update.createdByUserId;
 
-  let item;
   if (rawId && !rawId.startsWith("bump_") && !rawId.startsWith("local") && !rawId.startsWith("tmp")) {
     const existingById = await db.automationTask.findFirst({ where: { id: rawId, agencyId }, select: { id: true, creatorId: true } });
     if (existingById) {
@@ -437,16 +465,16 @@ async function upsertTask({ agencyId, userId, input = {}, expectedCreatorId = nu
         throw automationTaskError("AUTOMATION_TASK_CREATOR_MISMATCH", "Automation task id belongs to another creator", 409);
       }
       const where = creatorTaskWhere({ agencyId, creatorId: canonicalCreatorId || existingById.creatorId, id: existingById.id });
-      item = await updateTaskWithFence({ db, where, data: update, notFoundCode: "AUTOMATION_TASK_CREATOR_MISMATCH" });
+      return updateTaskWithFence({ db, where, data: update, notFoundCode: "AUTOMATION_TASK_CREATOR_MISMATCH" });
     }
   }
 
-  if (!item && clientId) {
+  if (clientId) {
     const scopedWhere = creatorTaskWhere({ agencyId, creatorId: canonicalCreatorId, clientId });
     const existingScoped = await db.automationTask.findFirst({ where: scopedWhere, select: { id: true, creatorId: true } });
     if (existingScoped) {
       const where = creatorTaskWhere({ agencyId, creatorId: canonicalCreatorId || existingScoped.creatorId, id: existingScoped.id });
-      item = await updateTaskWithFence({ db, where, data: update, notFoundCode: "AUTOMATION_TASK_CREATOR_MISMATCH" });
+      return updateTaskWithFence({ db, where, data: update, notFoundCode: "AUTOMATION_TASK_CREATOR_MISMATCH" });
     } else {
       const existingAgencyClient = await db.automationTask.findFirst({ where: { agencyId, clientId }, select: { id: true, creatorId: true } });
       if (existingAgencyClient) {
@@ -454,28 +482,34 @@ async function upsertTask({ agencyId, userId, input = {}, expectedCreatorId = nu
           throw automationTaskError("AUTOMATION_TASK_ID_CONFLICT", "Automation task clientId already belongs to another creator", 409);
         }
         const where = creatorTaskWhere({ agencyId, creatorId: canonicalCreatorId || existingAgencyClient.creatorId, id: existingAgencyClient.id });
-        item = await updateTaskWithFence({ db, where, data: update, notFoundCode: "AUTOMATION_TASK_ID_CONFLICT" });
+        return updateTaskWithFence({ db, where, data: update, notFoundCode: "AUTOMATION_TASK_ID_CONFLICT" });
       }
     }
   }
 
-  if (!item) {
-    try {
-      item = await db.automationTask.create({ data: { ...data, clientId: data.clientId || null } });
-    } catch (err) {
-      if (err?.code === "P2002") {
-        throw automationTaskError("AUTOMATION_TASK_ID_CONFLICT", "Automation task id/clientId conflicts with another creator task", 409);
-      }
-      throw err;
+  try {
+    // A newly created server identity never accepts a legacy epoch-zero
+    // snapshot that referred to a now-reused clientId only.
+    if (["bump_online", "sfs_comment"].includes(data.type)) {
+      data.metadata = { ...data.metadata, _templateRevision: 1 };
     }
+    const item = await db.automationTask.create({ data: { ...data, clientId: data.clientId || null } });
+    return { ok: true, item, withdrawal: { count: 0, reasons: [] } };
+  } catch (err) {
+    if (err?.code === "P2002") {
+      throw automationTaskError("AUTOMATION_TASK_ID_CONFLICT", "Automation task id/clientId conflicts with another creator task", 409);
+    }
+    throw err;
   }
-  return { ok: true, item };
 }
 
-async function patchTask({ agencyId, userId, taskId, patch = {}, creatorId = null }) {
+async function patchTask({ agencyId, userId, taskId, patch = {}, creatorId = null, db = prisma }) {
   const id = clean(taskId, 120);
   const cid = clean(creatorId, 100);
-  const existing = await prisma.automationTask.findFirst({ where: { id, agencyId } });
+  if (cid && typeof db.$transaction === "function") {
+    return runTemplateWrite(db, agencyId, cid, tx => patchTask({ agencyId, userId, taskId, patch, creatorId, db: tx }));
+  }
+  const existing = await db.automationTask.findFirst({ where: { id, agencyId } });
   if (!existing) throw automationTaskError("AUTOMATION_TASK_NOT_FOUND", "Automation task not found", 404);
   if (existing.creatorId && (!cid || String(existing.creatorId) !== cid)) {
     throw automationTaskError("AUTOMATION_TASK_CREATOR_MISMATCH", "Creator-owned task requires its canonical creator boundary", 409);
@@ -492,13 +526,15 @@ async function patchTask({ agencyId, userId, taskId, patch = {}, creatorId = nul
     data.creatorId = requested || null;
   }
   const where = creatorTaskWhere({ agencyId, creatorId: existing.creatorId || null, id: existing.id });
-  const item = await updateTaskWithFence({ where, data, notFoundCode: "AUTOMATION_TASK_CREATOR_MISMATCH" });
-  return { ok: true, item };
+  return updateTaskWithFence({ db, where, data, notFoundCode: "AUTOMATION_TASK_CREATOR_MISMATCH" });
 }
 
 async function trashTask({ agencyId, userId, taskId, creatorId = null, permanent = false, db = prisma }) {
   const id = clean(taskId, 120);
   const cid = clean(creatorId, 100);
+  if (cid && typeof db.$transaction === "function") {
+    return runTemplateWrite(db, agencyId, cid, tx => trashTask({ agencyId, userId, taskId, creatorId, permanent, db: tx }));
+  }
   const existing = await db.automationTask.findFirst({ where: { id, agencyId } });
   if (!existing) throw automationTaskError("AUTOMATION_TASK_NOT_FOUND", "Automation task not found", 404);
   if (existing.creatorId && (!cid || String(existing.creatorId) !== cid)) {
@@ -508,11 +544,12 @@ async function trashTask({ agencyId, userId, taskId, creatorId = null, permanent
   if (permanent) {
     const deleted = await db.automationTask.deleteMany({ where });
     if (Number(deleted?.count || 0) !== 1) throw automationTaskError("AUTOMATION_TASK_CREATOR_MISMATCH", "Automation task delete lost creator authority", 409);
-    return { ok: true, deleted: true };
+    const withdrawal = await require("./automation-withdrawal-service").withdrawTemplate(db, existing, null);
+    return { ok: true, deleted: true, withdrawal };
   }
   const deletedAt = new Date();
   const meta = toPlainObject(existing.metadata);
-  const item = await updateTaskWithFence({ db,
+  return updateTaskWithFence({ db,
     where,
     notFoundCode: "AUTOMATION_TASK_CREATOR_MISMATCH",
     data: {
@@ -528,12 +565,14 @@ async function trashTask({ agencyId, userId, taskId, creatorId = null, permanent
       }),
     },
   });
-  return { ok: true, item };
 }
 
 async function restoreTask({ agencyId, userId, taskId, creatorId = null, db = prisma }) {
   const id = clean(taskId, 120);
   const cid = clean(creatorId, 100);
+  if (cid && typeof db.$transaction === "function") {
+    return runTemplateWrite(db, agencyId, cid, tx => restoreTask({ agencyId, userId, taskId, creatorId, db: tx }));
+  }
   const existing = await db.automationTask.findFirst({ where: { id, agencyId } });
   if (!existing) throw automationTaskError("AUTOMATION_TASK_NOT_FOUND", "Automation task not found", 404);
   normalizeConfiguredMoney(existing.config);
@@ -545,12 +584,11 @@ async function restoreTask({ agencyId, userId, taskId, creatorId = null, db = pr
   delete meta.purgeAfter;
   delete meta.trashRetentionDays;
   const where = creatorTaskWhere({ agencyId, creatorId: existing.creatorId || null, id: existing.id });
-  const item = await updateTaskWithFence({ db,
+  return updateTaskWithFence({ db,
     where,
     notFoundCode: "AUTOMATION_TASK_CREATOR_MISMATCH",
-    data: { status: "active", deletedAt: null, metadata: cleanJsonForPrisma(meta), updatedByUserId: userId || null },
+    data: { enabled: false, status: "active", deletedAt: null, metadata: cleanJsonForPrisma(meta), updatedByUserId: userId || null },
   });
-  return { ok: true, item };
 }
 
 async function gcExpiredBumps({ agencyId, creatorId = null } = {}) {
@@ -585,7 +623,7 @@ async function saveBump({ agencyId, userId, accountId, input = {} }) {
   const taskInput = normalizeBumpToTask({ ...(input || {}), creatorId: canonicalAccountId, accountId: canonicalAccountId }, canonicalAccountId);
   await assertReusableBumpMediaAllowed({ agencyId, creatorId: canonicalAccountId, media: taskInput.config?.media, db: prisma });
   const result = await upsertTask({ agencyId, userId, input: taskInput, expectedCreatorId: canonicalAccountId });
-  return { ok: true, accountId: String(accountId || taskInput.creatorId || ""), item: taskToBump(result.item), task: result.item };
+  return { ok: true, accountId: String(accountId || taskInput.creatorId || ""), withdrawal: result.withdrawal, item: taskToBump(result.item), task: result.item };
 }
 
 async function trashBump({ agencyId, userId, accountId, bumpId, permanent = false, restore = false }) {
@@ -606,43 +644,27 @@ async function trashBump({ agencyId, userId, accountId, bumpId, permanent = fals
     ? await restoreTask({ agencyId, userId, taskId: task.id, creatorId: canonicalAccountId })
     : await trashTask({ agencyId, userId, taskId: task.id, creatorId: canonicalAccountId, permanent });
   const items = accountId ? (await listBumps({ agencyId, creatorId: accountId, query: { includeTrash: true } })).items : [];
-  return { ok: true, accountId: String(accountId || task.creatorId || ""), item: result.item ? taskToBump(result.item) : null, items };
+  return { ok: true, accountId: String(accountId || task.creatorId || ""), withdrawal: result.withdrawal, item: result.item ? taskToBump(result.item) : null, items };
 }
 
 function normalizeSfsCommentToTask(input = {}, accountId = null) {
   requireUsdCurrency(input.currency, { allowMissing: true });
   const id = clean(input.id || input.clientId, 120);
-  const commentText = clean(input.commentText || input.messageText || input.text || "", 5000);
-  const title = clean(input.title || commentText.slice(0, 80) || "SFS comment", 180) || "SFS comment";
+  const config = sfsContent(input);
+  const title = templateTitle("sfsTemplate", input.title);
+  const { enabled } = validateAutomationPatch("sfsTemplate", input.enabled === undefined ? {} : { enabled: input.enabled });
   const trashedAt = input.trashedAt || input.deletedAt || null;
-  const dailyUseLimit = clampInt(input.dailyUseLimit || input.rules?.dailyUseLimit, 20, 1, 100);
-  const weight = clampInt(input.weight || input.rules?.weight, 1, 1, 100);
-  const config = {
-    schemaVersion: input.schemaVersion || 1,
-    templateType: "sfs_comment",
-    commentText,
-    // SFS comment templates are intentionally text-only. Media/price stay out
-    // of this payload so future worker logic cannot accidentally treat these
-    // as normal bump messages.
-    media: [],
-    price: 0,
-    currency: "USD",
-  };
   return {
     id: id || undefined,
     clientId: id || undefined,
     creatorId: accountId || input.creatorId || input.accountId || null,
     type: "sfs_comment",
     title,
-    enabled: input.enabled !== false && !trashedAt,
-    status: trashedAt ? "deleted" : (input.enabled === false ? "paused" : "active"),
+    enabled: enabled && !trashedAt,
+    status: trashedAt ? "deleted" : (enabled ? "active" : "paused"),
     config,
     triggers: {},
-    rules: {
-      dailyUseLimit,
-      weight,
-      forbidSameTemplateBackToBack: input.rules?.forbidSameTemplateBackToBack !== false,
-    },
+    rules: sfsRules(input),
     stats: input.stats || {},
     metadata: cleanJsonForPrisma({
       ...(toPlainObject(input.metadata)),
@@ -671,19 +693,19 @@ function taskToSfsComment(task = {}) {
     creatorId: task.creatorId || "",
     templateType: "sfs_comment",
     enabled: task.enabled !== false && task.status !== "deleted",
-    title: task.title || "SFS comment",
+    title: task.title ?? "SFS comment",
     commentText: cfg.commentText || cfg.messageText || "",
     messageText: cfg.commentText || cfg.messageText || "",
     text: cfg.commentText || cfg.messageText || "",
     media: [],
     price: 0,
-    dailyUseLimit: clampInt(rules.dailyUseLimit, 20, 1, 100),
-    weight: clampInt(rules.weight, 1, 1, 100),
+    dailyUseLimit: rules.dailyUseLimit ?? sfsDefaults.dailyUseLimit,
+    weight: rules.weight ?? sfsDefaults.weight,
     rules: {
       ...rules,
-      dailyUseLimit: clampInt(rules.dailyUseLimit, 20, 1, 100),
-      weight: clampInt(rules.weight, 1, 1, 100),
-      forbidSameTemplateBackToBack: rules.forbidSameTemplateBackToBack !== false,
+      dailyUseLimit: rules.dailyUseLimit ?? sfsDefaults.dailyUseLimit,
+      weight: rules.weight ?? sfsDefaults.weight,
+      forbidSameTemplateBackToBack: rules.forbidSameTemplateBackToBack ?? sfsDefaults.forbidSameTemplateBackToBack,
     },
     stats: toPlainObject(task.stats),
     trashedAt,
@@ -702,16 +724,9 @@ async function listSfsComments({ agencyId, creatorId, query = {} }) {
 
 async function saveSfsComment({ agencyId, userId, accountId, input = {} }) {
   const canonicalAccountId = clean(accountId, 100);
-  const text = clean(input.commentText || input.messageText || input.text || "", 5000);
-  if (!text) {
-    const err = new Error("Comment text is required");
-    err.status = 400;
-    err.code = "SFS_COMMENT_TEXT_REQUIRED";
-    throw err;
-  }
-  const taskInput = normalizeSfsCommentToTask({ ...(input || {}), commentText: text, creatorId: canonicalAccountId, accountId: canonicalAccountId }, canonicalAccountId);
+  const taskInput = normalizeSfsCommentToTask({ ...(input || {}), creatorId: canonicalAccountId, accountId: canonicalAccountId }, canonicalAccountId);
   const result = await upsertTask({ agencyId, userId, input: taskInput, expectedCreatorId: canonicalAccountId });
-  return { ok: true, accountId: String(accountId || taskInput.creatorId || ""), item: taskToSfsComment(result.item), task: result.item };
+  return { ok: true, accountId: String(accountId || taskInput.creatorId || ""), withdrawal: result.withdrawal, item: taskToSfsComment(result.item), task: result.item };
 }
 
 async function trashSfsComment({ agencyId, userId, accountId, templateId, permanent = false, restore = false }) {
@@ -732,7 +747,7 @@ async function trashSfsComment({ agencyId, userId, accountId, templateId, perman
     ? await restoreTask({ agencyId, userId, taskId: task.id, creatorId: canonicalAccountId })
     : await trashTask({ agencyId, userId, taskId: task.id, creatorId: canonicalAccountId, permanent });
   const items = accountId ? (await listSfsComments({ agencyId, creatorId: accountId, query: { includeTrash: true } })).items : [];
-  return { ok: true, accountId: String(accountId || task.creatorId || ""), item: result.item ? taskToSfsComment(result.item) : null, items };
+  return { ok: true, accountId: String(accountId || task.creatorId || ""), withdrawal: result.withdrawal, item: result.item ? taskToSfsComment(result.item) : null, items };
 }
 
 // =============================================================================

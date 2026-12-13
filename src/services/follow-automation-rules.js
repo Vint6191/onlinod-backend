@@ -30,7 +30,7 @@ function evaluateRefollowCandidate(candidate, settings, now = new Date()) {
   if (candidate.fanSubscriptionActive !== false) return { eligible: false, code: "subscription_state_unknown" };
   if (candidate.creatorFollowsFan !== true) return { eligible: false, code: "creator_not_following" };
   if (candidate.cooldownUntil && candidate.cooldownUntil > now) return { eligible: false, code: "cooldown" };
-  if (Number(candidate.nudgeCount || 0) >= Number(settings.maxNudgesPerFan || 1)) {
+  if (Number(candidate.nudgeCount || 0) >= Number(settings.maxNudgesPerFan ?? require("./automation-settings-contract").automationRule("follow","maxNudgesPerFan").default)) {
     return { eligible: false, code: "max_refollow_nudges_reached" };
   }
   return { eligible: true, code: "fan_expired_creator_following" };
