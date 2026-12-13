@@ -1,4 +1,5 @@
 "use strict";
+const { discoveryPart } = require("./discovery-run");
 const { dbAuthorityNow } = require("./db-time-authority-service");
 const { scope, stateKey, earliest, outcome, retryDelay, instant, sfsTargets, position } = require("./discovery-coverage");
 
@@ -108,8 +109,12 @@ async function checkClaim(db, job, now) {
 async function plan(db, owner, settings, now, force) {
   const active = await db.jobInstance.findFirst({ where: { ...scope(owner), jobKey: "sfs_target_discovery",
     status: { in: ["CLAIMED","SCHEDULED","RUNNING","PUBLISHING"] } },
-    select: { id: true, status: true, nextRunAt: true }, orderBy: [{ createdAt: "asc" },{ id: "asc" }] });
-  if (active) return { reason: "already_running", job: active, retryAt: active.status === "SCHEDULED" ? active.nextRunAt : null };
+    select: { id:true, status:true, nextRunAt:true, leaseUntil:true, continuation:true, params:true },
+    orderBy: [{ createdAt: "asc" },{ id: "asc" }] });
+  if (active) {
+    const job = discoveryPart(active, now);
+    return { reason:job.reason || "already_running", job, retryAt:job.retryAt };
+  }
   const header = await directory(db, owner);
   if (!header) {
     const until = force ? 0 : await legacyExpiry(db, owner, settings, now);
@@ -131,8 +136,8 @@ async function plan(db, owner, settings, now, force) {
     else resumeTargets.push(target);
   }
   if (resumeTargets.length) return { sfsDirectoryId: header.snapshotRunId,
-    wallScanPosts: header.metadata.wallScanPosts, resumeTargets };
-  if (waits.length) return { reason: "retry_wait", retryAt: earliest(waits) };
+    wallScanPosts: header.metadata.wallScanPosts, resumeTargets, deferredCount:waits.length, retryAt:earliest(waits) };
+  if (waits.length) return { reason: "retry_wait", deferredCount:waits.length, retryAt: earliest(waits) };
   // The last profile was accepted, but the scan may have been cancelled
   // before its final acknowledgment. A cancellation cannot start a TTL.
   return {};

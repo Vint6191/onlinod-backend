@@ -3,6 +3,7 @@ const { mediaOffset, readMediaPage } = require("./media-read-page");
 const { runDbTransaction } = require("./db-transaction-service");
 const crypto = require("node:crypto");
 const authority = require("./vault-catalog-authority");
+const { deriveJobPhase } = require("./job-phase");
 const { dbAuthorityNow } = require("./db-time-authority-service");
 const prisma = require("../prisma");
 const { scheduleJobNow } = require("./job-scheduler");
@@ -85,11 +86,11 @@ function snapshotPayload(snapshot, patch = {}) {
     },
   };
 }
-function publicJob(job) {
+function publicJob(job, now) {
   if (!job) return null;
   return {
     id: job.id,
-    status: job.status,
+    ...deriveJobPhase(job, now),
     progress: job.progress || null,
     continuation: job.continuation || null,
     attempts: job.attempts,
@@ -369,7 +370,8 @@ async function readCatalog(db, { agencyId, creatorId }) {
   const activeJob = identity.status === "ACTIVE" && identity.jobId ? await db.jobInstance.findFirst({
     where: { ...key, id: identity.jobId, jobKey: VAULT_UNSORTED_JOB_KEY, status: { in: ACTIVE_JOB_STATUSES } },
   }) : null;
-  const state = { ok: true, creatorId, activeJob: publicJob(activeJob) };
+  const now = activeJob ? await dbAuthorityNow({ db }) : null;
+  const state = { ok: true, creatorId, activeJob: publicJob(activeJob, now) };
   if (identity.status === "AMBIGUOUS") {
     state.code = "VAULT_CATALOG_OWNER_CONFLICT";
     state.error = "Conflicting catalog scans. Cancel the old scans before starting a new full scan.";
@@ -382,6 +384,9 @@ async function readCatalog(db, { agencyId, creatorId }) {
     state.snapshot = publicSnapshot(await reconcileOrphanedSnapshot(db, { ...key, snapshot: loadedSnapshot, activeJob }));
   }
   const final = identity.status === "ACTIVE" && !activeJob ? await authority.catalogIdentity(db, key) : identity;
+  // The owner stays ACTIVE until the catalog lifecycle advances. Never
+  // persist the read projection or use it as a catalog decision revision.
+  if (state.activeJob && state.snapshot) state.snapshot.scan.status = state.activeJob.status;
   state.catalogStatus = final.status;
   state.operationRevision = require("./operational-command-service").operationViewRevision("vault", creatorId, final);
   return state;
@@ -393,8 +398,10 @@ async function getVaultUnsortedState({ agencyId, creatorId, db = prisma }) {
     // Portable repositories with no SQL access can only render a projection.
     const snapshot = await db.vaultUnsortedSnapshot.findUnique({ where: { agencyId_creatorId: area } });
     const activeJob = await loadActiveJob(db, creatorId);
-    return { ok: true, creatorId, activeJob: publicJob(activeJob),
-      snapshot: publicSnapshot(await reconcileOrphanedSnapshot(db, { ...area, snapshot, activeJob })) };
+    const job = publicJob(activeJob, await dbAuthorityNow({ db, fallbackNow: new Date() }));
+    const projection = publicSnapshot(await reconcileOrphanedSnapshot(db, { ...area, snapshot, activeJob }));
+    if (job && projection) projection.scan.status = job.status;
+    return { ok: true, creatorId, activeJob: job, snapshot: projection };
   }
   return withCatalog(db, area, tx => readCatalog(tx, area));
 }
@@ -460,8 +467,11 @@ async function scheduleVaultUnsortedScan({
     const existing = await tx.vaultUnsortedSnapshot.findUnique({ where: { agencyId_creatorId: area } });
     if (owner.status === "ACTIVE") {
       const job = await ownerJob(tx, area, owner);
-      if (job && ACTIVE_JOB_STATUSES.includes(job.status))
-        return { ok: true, created: false, reason: "already_in_flight", job: publicJob(job), snapshot: publicSnapshot(existing) };
+      if (job && ACTIVE_JOB_STATUSES.includes(job.status)) {
+        const view = publicJob(job, now), snapshot = publicSnapshot(existing);
+        if (snapshot) snapshot.scan.status = view.status;
+        return { ok: true, created: false, reason: view.reason || "already_in_flight", status: view.status, job: view, snapshot };
+      }
       return rejected("OPERATION_VERSION_CONFLICT", "The scan has finished. Refresh its state.");
     }
     const normalizedMode = normalizeMode(mode);
@@ -487,7 +497,7 @@ async function scheduleVaultUnsortedScan({
       expectedCount: 0, knownStreak: 0, startedAt: now.toISOString(), completedAt: null,
       lastError: null, published: false, warning: null, publicationMode: "",
     } });
-    return { ok: true, created: true, reason: scheduled.reason, job: publicJob(scheduled.job), snapshot: publicSnapshot(snapshot) };
+    return { ok: true, created: true, reason: scheduled.reason, job: publicJob(scheduled.job, now), snapshot: publicSnapshot(snapshot) };
   });
 }
 
@@ -539,7 +549,7 @@ async function resumeVaultUnsortedScan({ agencyId, creatorId, userId, db = prism
     await authority.writeDecision(tx, area, owner, { ...owner, status: "ACTIVE" });
     const snapshot = await updateSnapshot(tx, { ...area, userId,
       patch: { scanStatus: "QUEUED", jobId: job.id, completedAt: null, lastError: null } });
-    return { ok: true, created: true, reason: "resumed", job: publicJob(job), snapshot: publicSnapshot(snapshot) };
+    return { ok: true, created: true, reason: "resumed", job: publicJob(job, now), snapshot: publicSnapshot(snapshot) };
   });
 }
 

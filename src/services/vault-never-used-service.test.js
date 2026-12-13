@@ -87,6 +87,7 @@ function dbFixture({
       return 1;
     },
     async $queryRawUnsafe(sql, ...params) {
+      if (sql === 'SELECT clock_timestamp() AS "authorityNow"') return [{ authorityNow: date() }];
       if (sql.includes('FROM "VaultCatalogOwner"')) {
         assert.match(sql, /WHERE "agencyId"=\$1 AND "creatorId"=\$2/);
         assert.deepEqual(params, ["agency-1", "creator-1"]);
@@ -520,6 +521,13 @@ test("an active daily discovery preserves published dialog and message counters"
   assert.equal(result.pipeline.stage, "DISCOVERING_DIALOGS");
   assert.equal(result.pipeline.dialogs.discovered, 2);
   assert.equal(result.pipeline.dialogs.messagesCommitted, 120);
+  const expired = await getNeverUsedPipelineState({
+    agencyId: "agency-1", creatorId: "creator-1",
+    db: dbFixture({ complete: true, dialogStates, discoveryRuns: [activeRun, previousRun], dialogActiveJobs: [activeJob] }),
+    now: activeJob.leaseUntil,
+  });
+  assert.equal(expired.pipeline.stage, "WAITING_FOR_WORKER");
+  assert.equal(expired.pipeline.dialogs.discovery.running, false);
 });
 
 test("scheduled durable work is shown as WAITING_FOR_WORKER", async () => {

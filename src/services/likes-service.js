@@ -2,6 +2,7 @@
 const { moduleQueueCounts } = require("./automation-queue-metrics");
 const { readAutomationDay } = require("./automation-daily-quota-service");
 const { dbAuthorityNow } = require("./db-time-authority-service");
+const { discoveryPart, dispatchSummary } = require("./discovery-run");
 const { likeDailyBalance, checkLikeDailyAdmission } = require("./likes-daily-admission");
 const { freshLikeWhere } = require("./automation-result-filters");
 
@@ -126,14 +127,23 @@ async function eligibleDiscoveryFans({ agencyId, creatorId, settings, now, snaps
     consumerKey: "likes:discovery", fanIds: requested, limit: maxFans });
   if (!rows.length) return { fans: [], reason: "no_targets" };
   const ids = rows.map(row => row.fanId);
+  const reservations = [];
   const [hiddenStatuses, recentDiscovery, occupied] = await Promise.all([
     db.hiddenOnlineUser.findMany({ where: { agencyId, creatorId, fanId: { in: ids }, status: { in: ["ignored", "blocked"] } }, select: { fanId: true } }),
     coverage.likesStates(db, { agencyId, creatorId }, snapshotRunId, ids),
-    coverage.occupiedLikes(db, { agencyId, creatorId }, snapshotRunId, ids),
+    coverage.occupiedLikes(db, { agencyId, creatorId }, snapshotRunId, ids, null, reservations),
   ]);
   const excluded = new Set(hiddenStatuses.map(row => row.fanId));
   const states = new Map(recentDiscovery.map(row => [row.ownerFanId, row]));
+  const owners = new Map();
+  for (const hit of reservations) {
+    if (excluded.has(hit.id) || owners.has(hit.jobId)) continue;
+    const part = discoveryPart({ ...hit, id:hit.jobId, params:{ discoveryRunId:hit.runId, batchIndex:hit.batchIndex } }, now);
+    owners.set(hit.jobId, { ...part, batchSize:hit.batchSize });
+  }
+  const existingJobs = [...owners.values()].sort((a,b) => a.id.localeCompare(b.id));
   const fresh = [], waits = [], selected = [];
+  let deferredCount = 0;
   for (const row of rows) {
     if (excluded.has(row.fanId) || occupied.has(row.fanId)) continue;
     const debt = coverage.likesNeed(states.get(row.fanId), {
@@ -143,16 +153,20 @@ async function eligibleDiscoveryFans({ agencyId, creatorId, settings, now, snaps
     waits.push(...debt.waits);
     fresh.push(...debt.fresh);
     if (debt.needed.length) selected.push({ ...row, sources: debt.needed });
+    else if (debt.waits.length) deferredCount++;
   }
-  if (!selected.length) return { fans: [],
-    reason: occupied.size ? "already_running" : waits.length ? "retry_wait" : fresh.length ? "recently_done" : "no_targets",
+  const priorReason = existingJobs.every(j => j.reason === existingJobs[0]?.reason)
+    ? existingJobs[0]?.reason : null;
+  if (!selected.length) return { fans: [], existingJobs, deferredCount,
+    reason: existingJobs.length ? priorReason || "already_running"
+      : waits.length ? "retry_wait" : fresh.length ? "recently_done" : "no_targets",
     retryAt: coverage.earliest(waits.length ? waits : fresh) };
   const currentByFan = await readFanCurrentMap(db, { agencyId, creatorId, fanIds: selected.map((row) => row.fanId) });
   const fans = selected.map((row) => {
     const identity = currentByFan.get(row.fanId)?.platformIdentity || {};
     return { ...row, username: identity.username || null, name: identity.platformDisplayName || null, avatarUrl: identity.avatarUrl || null };
   });
-  return { fans, retryAt: coverage.earliest(waits) };
+  return { fans, existingJobs, deferredCount, retryAt: coverage.earliest(waits) };
 }
 
 async function scheduleLikesDiscovery(input) {
@@ -169,8 +183,9 @@ async function scheduleLikesDiscoveryLocked({ agencyId, creatorId, userId = null
   const snapshot = await currentSnapshot({ agencyId, creatorId, db });
   if (!snapshot?.currentRunId) return { ok: false, created: false, reason: "snapshot_not_ready", jobs: [] };
   const now = await dbAuthorityNow({ db, fallbackNow: new Date() });
-  const { fans, reason, retryAt } = await eligibleDiscoveryFans({ agencyId, creatorId, settings, now, snapshotRunId: snapshot.currentRunId, fanIds, force, maxFans, db });
-  if (!fans.length) return { ok: true, created: false, reason, retryAt, jobs: [], fans: 0 };
+  const { fans, reason, retryAt, existingJobs = [], deferredCount = 0 } = await eligibleDiscoveryFans({ agencyId, creatorId, settings, now, snapshotRunId: snapshot.currentRunId, fanIds, force, maxFans, db });
+  if (!fans.length) return { ok: true, reason, jobs: [], existingJobs, fans: 0,
+    ...dispatchSummary([], existingJobs, deferredCount, retryAt) };
   const batches = chunks(fans, settings.discoveryBatchSize);
   // Ownership is resolved per target under the creator lock. The key below
   // identifies a particular dispatch only, separate from freshness and debt.
@@ -204,10 +219,11 @@ async function scheduleLikesDiscoveryLocked({ agencyId, creatorId, userId = null
       shouldResetExisting: (existing) => !["CLAIMED", "SCHEDULED"].includes(existing.status),
       protectedStatuses: ["CLAIMED"],
     });
-    const job = planned.job;
-    jobs.push({ id: job.id, status: job.status, batchSize: batch.length });
+    const destination = planned.created ? jobs : existingJobs;
+    destination.push(discoveryPart(planned.job, now));
   }
-  return { ok: true, created: jobs.some((job) => job.status === "SCHEDULED"), reason: "scheduled", jobs, fans: fans.length, retryAt };
+  return { ok: true, reason: jobs.length ? "scheduled" : "already_running", runId: discoveryRunId,
+    jobs, existingJobs, fans: fans.length, ...dispatchSummary(jobs, existingJobs, deferredCount, retryAt) };
 }
 
 function decisionChanged() {
@@ -240,7 +256,12 @@ async function applyLikesDiscoveryChunk({ db = prisma, job, chunkResult }) {
       return { type: "likes_content", fanId, applied: 0, stale: true, sideEffect: "STALE_NOOP", snapshotRunId };
     }
 
-    const posts = (Array.isArray(payload.posts) ? payload.posts : []).map((post) => normalizeDiscoveredLikePost(post, fan, now)).filter(Boolean);
+    // Use the leased job's window at the same database moment as its source
+    // receipt. A delayed page cannot revive expired content. Equality is valid.
+    const age = normalizeLikesSettings({ contentMaxAgeDays: job.params?.contentMaxAgeDays });
+    const posts = (Array.isArray(payload.posts) ? payload.posts : [])
+      .map(post => normalizeDiscoveredLikePost(post, fan, now))
+      .filter(post => post && !likeContentTooOld(post, age, now));
     // A queued item can predate decisionRevision, including a stale ELIGIBLE
     // projection. Check the actual workflow owner before publishing availability.
     const ownerRows = posts.length ? await tx.automationDelivery.findMany({

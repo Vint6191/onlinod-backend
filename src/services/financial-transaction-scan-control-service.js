@@ -1,6 +1,7 @@
 "use strict";
 
 const crypto = require("node:crypto");
+const { deriveJobPhase, collectorStartDecision } = require("./job-phase");
 const { activeCollectorJob, currentCollectorJob, pauseCollectorJob } = require("./analytics-scan-job-authority");
 const prisma = require("../prisma");
 const { scheduleJobNow } = require("./job-scheduler");
@@ -37,18 +38,12 @@ function isManualJob(job) {
 function onlyFansUtcDateTime(date) {
   return new Date(date).toISOString().slice(0, 19).replace("T", " ");
 }
-function jobStatus(job) {
+function jobStatus(job, now) {
   if (!job) return "IDLE";
-  if (job.status === "SCHEDULED") return "QUEUED";
-  if (job.status === "CLAIMED") return "RUNNING";
-  if (job.status === "PAUSED") return "PAUSED";
-  if (job.status === "FAILED") return "FAILED";
-  if (job.status === "CANCELLED") return "CANCELLED";
   if (job.status === "DONE") return object(job.result).complete === true ? "COMPLETE" : "PARTIAL";
-  return String(job.status || "IDLE").toUpperCase();
+  return deriveJobPhase(job, now).status;
 }
-async function countOnlineBindings(db, creator, now = null) {
-  const authorityNow = await dbAuthorityNow({ db, fallbackNow: now || new Date() });
+async function countOnlineBindings(db, creator, authorityNow) {
   const freshnessWindow = capabilityFreshnessWindow(authorityNow, 2 * 60 * 1000);
   return db.deviceCreatorBinding.count({
     where: {
@@ -65,7 +60,7 @@ async function startManualFinancialTransactionScan({ db = prisma, creator, reque
     // Manual and automatic starts share one collector planning boundary. The
     // read is repeated under the same advisory lock used by accept/complete, so
     // a cross-replica manual click cannot create a second provider traversal.
-    const active = await activeCollectorJob(tx, creator.id, JOB_KEY);
+    const active = await activeCollectorJob(tx, creator.id, JOB_KEY, authorityNow);
     if (active?.status === "PAUSED") {
       const planned = await reschedulePlannedJob({
         db: tx, job: active, params: active.params || {}, priority: active.priority || 0,
@@ -73,9 +68,9 @@ async function startManualFinancialTransactionScan({ db = prisma, creator, reque
         lastProgressAt: active.lastProgressAt || null, startedAt: active.startedAt || null, resetAttempts: false,
         protectedStatuses: [],
       });
-      return { job: planned.job, action: "resumed" };
+      return collectorStartDecision(planned.job, authorityNow, planned.rescheduled ? "resumed" : null);
     }
-    if (active) return { job: active, action: active.status === "CLAIMED" ? "already_running" : "already_queued" };
+    if (active) return collectorStartDecision(active, authorityNow);
 
     const state = typeof tx.creatorFinancialCollectionState?.findUnique === "function"
       ? await tx.creatorFinancialCollectionState.findUnique({ where: { creatorId: creator.id } })
@@ -102,7 +97,7 @@ async function startManualFinancialTransactionScan({ db = prisma, creator, reque
         collectorType: COLLECTOR_TYPES.FINANCIAL, collectionMode: "full", state, now: authorityNow,
       }),
     });
-    return { job: scheduled.job, action: scheduled.reason === "already_claimed" ? "already_running" : "created" };
+    return collectorStartDecision(scheduled.job, authorityNow, scheduled.created === false ? null : "created");
   }});
 }
 
@@ -133,7 +128,8 @@ function transactionForClient(row) {
 }
 
 async function readManualFinancialTransactionScan({ db = prisma, creator, limit = 100, offset = 0, cursor = null }) {
-  const job = await currentCollectorJob(db, creator.id, JOB_KEY);
+  const observedAt = await dbAuthorityNow({ db, fallbackNow: new Date() });
+  const job = await currentCollectorJob(db, creator.id, JOB_KEY, observedAt);
   const safeLimit = Math.max(1, Math.min(200, integer(limit, 100, 200)));
   if (Number(offset) !== 0) throw Object.assign(new Error("Use the returned Financial page cursor"), { code: "FINANCIAL_CURSOR_REQUIRED", status: 409 });
   const safeOffset = 0;
@@ -176,7 +172,7 @@ async function readManualFinancialTransactionScan({ db = prisma, creator, limit 
     summary = quarantine(summary); statusSummary = statusSummary.map(quarantine);
     typeSummary = typeSummary.map(quarantine); charts = charts.map(quarantine);
   }
-  const onlineWorkers = await countOnlineBindings(db, creator);
+  const onlineWorkers = await countOnlineBindings(db, creator, observedAt);
   const continuationEnvelope = object(job?.continuation);
   const continuation = run?.cursor || (continuationEnvelope.driverPhase === "execute" ? object(continuationEnvelope.jobContinuation) : continuationEnvelope);
   const totalChart = charts.find((row) => row.category === "TOTAL") || null;
@@ -192,7 +188,7 @@ async function readManualFinancialTransactionScan({ db = prisma, creator, limit 
     chartGrossCents: totalChart ? totalChart.grossCents : null,
     chartNetCents: !moneyUnavailableReason && totalChart?.netCents != null ? Number(totalChart.netCents) : null,
   };
-  let status = jobStatus(job);
+  let status = jobStatus(job, observedAt);
   if (job?.status === "DONE") {
     const verified = run?.proof.complete === true && run?.cursor.phase === "done" && scannerRejected === 0 && computedReconciliation.chartReady
       && computedReconciliation.countMatched && computedReconciliation.grossMatched !== false && computedReconciliation.netMatched;
@@ -201,6 +197,7 @@ async function readManualFinancialTransactionScan({ db = prisma, creator, limit 
   return {
     ok: true,
     creatorId: creator.id,
+    ...deriveJobPhase(job, observedAt),
     jobId: job?.id || null,
     status,
     manual: isManualJob(job),
@@ -224,7 +221,7 @@ async function readManualFinancialTransactionScan({ db = prisma, creator, limit 
     lastProgressAt: iso(job?.lastProgressAt),
     lastErrorCode: moneyUnavailableReason || (status === "FAILED" ? "FINANCIAL_TRANSACTION_SCAN_FAILED" : null),
     lastErrorMessage: status === "FAILED" ? clean(job?.lastError, 1000) : null,
-    currentMessage: clean(progress.message, 500),
+    currentMessage: status === "WAITING" ? null : clean(progress.message, 500),
     onlineWorkers,
     summary,
     statusSummary,

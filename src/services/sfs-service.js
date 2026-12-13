@@ -14,6 +14,7 @@ const { runDbTransaction, withDbAdvisoryXactLock } = require("./db-transaction-s
 const { lockSfsScope, sfsCandidateWhere, readSfsProjectionAuthority } = require("./sfs-mutation-authority-service");
 const { readAutomationDay, readDailyQuota, readDailyQuotaBatch } = require("./automation-daily-quota-service");
 const { dbAuthorityNow } = require("./db-time-authority-service");
+const { discoveryPart, dispatchSummary } = require("./discovery-run");
 const { projectFanObservationBatch, scheduleFanDataPointRefresh, scheduleDurableFanDataRefreshDebt } = require("./fan-data-authority-service");
 const { consumeFanObservationToken } = require("./fan-observation-token-service");
 const { PRECOMMIT_MUTABLE_STATUSES } = require("./automation-delivery-statuses");
@@ -103,15 +104,21 @@ async function scheduleSfsDiscovery({ agencyId, creatorId, userId = null, force 
   const settings = normalizeSfsSettings(control.modules.sfs.settings);
   if (!settings.huntingEnabled) return { ok: false, created: false, reason: "hunting_disabled" };
   const now = await dbAuthorityNow({ db, fallbackNow: new Date() });
-  const decision = await discoveryCoverage.plan(db, { agencyId, creatorId }, settings, now, force);
-  if (decision.reason) return { ok: true, created: false, ...decision };
+  const { deferredCount = 0, retryAt, ...decision } = await discoveryCoverage.plan(db, { agencyId, creatorId }, settings, now, force);
+  if (decision.reason) {
+    const existingJobs = decision.job ? [decision.job] : [];
+    return { ok:true, ...decision, jobs:[], existingJobs, ...dispatchSummary([], existingJobs, deferredCount, retryAt) };
+  }
   const discoveryRunId = crypto.randomUUID();
   const params = { source, force, discoveryRunId, requestedByUserId: userId, wallScanPosts: settings.wallScanPosts,
     sfsDirectoryId: discoveryRunId, discoveryFreshnessHours: settings.discoveryFreshnessHours,
     observationTokenVersion: 1, observationReadLeaseVersion: 1, ...decision };
   const planned = await ensurePlannedJob({ db, jobKey: SFS_DISCOVERY_JOB_KEY, scope: "creator", creatorId, agencyId,
     idempotencyKey: `sfs_discovery:${creatorId}:${discoveryRunId}`, params, priority, scheduledAt: now, nextRunAt: now });
-  return { ok: true, created: planned.created, reason: planned.created ? "scheduled" : "already_running", job: planned.job };
+  const part = discoveryPart(planned.job, now);
+  const jobs = planned.created ? [part] : [], existingJobs = planned.created ? [] : [part];
+  return { ok:true, reason: planned.created ? "scheduled" : "already_running", job: planned.job,
+    runId: discoveryRunId, jobs, existingJobs, ...dispatchSummary(jobs, existingJobs, deferredCount, retryAt) };
   });
 }
 

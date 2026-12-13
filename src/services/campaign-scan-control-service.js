@@ -6,6 +6,7 @@ const { countsExact } = require("./campaign-bounded-frontier-service");
 
 
 const crypto = require("node:crypto");
+const { deriveJobPhase, collectorStartDecision } = require("./job-phase");
 const { activeCollectorJob, pauseCollectorJob } = require("./analytics-scan-job-authority");
 const prisma = require("../prisma");
 const { scheduleJobNow } = require("./job-scheduler");
@@ -44,13 +45,8 @@ function isManualJob(job) {
   const params = object(job?.params);
   return params.manualCampaignScan === true && params.manualCampaignScanVersion === MANUAL_VERSION;
 }
-function jobStatus(job) {
+function jobStatus(job, now) {
   if (!job) return "IDLE";
-  if (job.status === "SCHEDULED") return "QUEUED";
-  if (job.status === "CLAIMED") return "RUNNING";
-  if (job.status === "PAUSED") return "PAUSED";
-  if (job.status === "FAILED") return "FAILED";
-  if (job.status === "CANCELLED") return "CANCELLED";
   if (job.status === "DONE") {
     const result = object(job.result);
     // Collector status proves provider traversal only. FanData freshness is a
@@ -60,7 +56,7 @@ function jobStatus(job) {
       && integer(result.campaignScannerRejected, 0) === 0 && integer(result.claimerScannerRejected, 0) === 0;
     return complete ? "COMPLETE" : "PARTIAL";
   }
-  return String(job.status || "IDLE").toUpperCase();
+  return deriveJobPhase(job, now).status;
 }
 async function recentJobs(db, creatorId, statuses = null, take = 40) {
   const rows = await db.jobInstance.findMany({
@@ -70,8 +66,7 @@ async function recentJobs(db, creatorId, statuses = null, take = 40) {
   });
   return rows.filter(isManualJob);
 }
-async function countOnlineBindings(db, creator, now = null) {
-  const authorityNow = await dbAuthorityNow({ db, fallbackNow: now || new Date() });
+async function countOnlineBindings(db, creator, authorityNow) {
   const freshnessWindow = capabilityFreshnessWindow(authorityNow, 2 * 60 * 1000);
   return db.deviceCreatorBinding.count({
     where: {
@@ -96,7 +91,10 @@ async function startManualCampaignScan({ db = prisma, creator, requestedByUserId
       const repaired = await repairFailedCampaignFanRefreshDemands({ db: tx, creatorId: creator.id, now: authorityNow, maxDemands: 500 });
       return { job: null, action: repaired.recovered > 0 || repaired.promotedJobs > 0 ? "refresh_repair_queued" : "refresh_repair_noop", repaired };
     }
-    const active = await activeCollectorJob(tx, creator.id, JOB_KEY);
+    const active = await activeCollectorJob(tx, creator.id, JOB_KEY, authorityNow);
+    const selected = deriveJobPhase(active, authorityNow);
+    if (selected.leaseExpired || selected.status === "PUBLISHING" || selected.reason === "completion_pending")
+      return collectorStartDecision(active, authorityNow);
     const activeParams = object(active?.params);
     const activeUsesDirectoryReuse = Number(activeParams.campaignDirectoryReuseVersion || 0) >= 1
       && Boolean(clean(activeParams.campaignDirectoryReuseGeneration, 120));
@@ -127,9 +125,9 @@ async function startManualCampaignScan({ db = prisma, creator, requestedByUserId
         lastProgressAt: active.lastProgressAt || null, startedAt: active.startedAt || null, resetAttempts: false,
         protectedStatuses: [],
       });
-      return { job: planned.job, action: "resumed" };
+      return collectorStartDecision(planned.job, authorityNow, planned.rescheduled ? "resumed" : null);
     }
-    if (active) return { job: active, action: active.status === "CLAIMED" ? "already_running" : "already_queued" };
+    if (active) return collectorStartDecision(active, authorityNow);
 
     // If the provider collector already finished but delegated FanData debt is
     // still open, START is a recovery/status action, never permission to replay
@@ -189,7 +187,7 @@ async function startManualCampaignScan({ db = prisma, creator, requestedByUserId
         collectorType: COLLECTOR_TYPES.CAMPAIGNS, collectionMode: "full", state, now: authorityNow,
       }),
     });
-    return { job: scheduled.job, action: scheduled.reason === "already_claimed" ? "already_running" : "created" };
+    return collectorStartDecision(scheduled.job, authorityNow, scheduled.created === false ? null : "created");
   }});
 }
 
@@ -201,9 +199,10 @@ async function readManualCampaignScan({ db = prisma, creator, limit = 50, offset
   if (!creator?.id || !creator?.agencyId) throw new Error("Creator scope is required");
   const jobs = await recentJobs(db, creator.id, null, 60);
   const manualJob = jobs[0] || null;
-  const active = await activeCollectorJob(db, creator.id, JOB_KEY);
+  const observedAt = await dbAuthorityNow({ db, fallbackNow: new Date() });
+  const active = await activeCollectorJob(db, creator.id, JOB_KEY, observedAt);
   const job = active || manualJob;
-  const manualCollectorStatus = jobStatus(manualJob);
+  const manualCollectorStatus = jobStatus(manualJob, observedAt);
   const safeLimit = Math.max(1, Math.min(200, integer(limit, 100, 200)));
   const safeOffset = Math.max(0, Math.min(1_000_000, integer(offset, 0, 1_000_000)));
   const progress = object(job?.progress);
@@ -211,9 +210,9 @@ async function readManualCampaignScan({ db = prisma, creator, limit = 50, offset
   const continuationEnvelope = object(job?.continuation);
   const continuation = continuationEnvelope.driverPhase === "execute" ? object(continuationEnvelope.jobContinuation) : continuationEnvelope;
   const page = await readCampaignsWithRevenue({ db, creatorId: creator.id, limit: safeLimit, offset: safeOffset, cursor });
-  const onlineWorkers = await countOnlineBindings(db, creator);
+  const onlineWorkers = await countOnlineBindings(db, creator, observedAt);
   const collectionState = await db.creatorCampaignCollectionState?.findUnique?.({ where: { creatorId: creator.id } }) || null;
-  const capacityNow = await dbAuthorityNow({ db, fallbackNow: new Date() });
+  const capacityNow = observedAt;
   const directoryDiscovery = campaignDirectoryDiscoveryCapacityState(collectionState, capacityNow);
   const campaignRefs = Array.isArray(continuation.campaigns) ? continuation.campaigns : [];
   const manualEnvelope = object(manualJob?.continuation);
@@ -231,9 +230,9 @@ async function readManualCampaignScan({ db = prisma, creator, limit = 50, offset
   if (currentCoverageSourceJobId && typeof db.jobInstance?.findUnique === "function") {
     currentCoverageJob = await db.jobInstance.findUnique({ where: { id: currentCoverageSourceJobId } });
   }
-  const currentCoverageCollectorStatus = currentCoverageJob ? jobStatus(currentCoverageJob) : null;
+  const currentCoverageCollectorStatus = currentCoverageJob ? jobStatus(currentCoverageJob, observedAt) : null;
   const currentCoverageOwnsPresentation = canonicalCoveragePresent && (!coverageMatches || !job);
-  const collectorStatus = active ? jobStatus(active) : currentCoverageOwnsPresentation
+  const collectorStatus = active ? jobStatus(active, observedAt) : currentCoverageOwnsPresentation
     ? (currentCoverageCollectorStatus || manualCollectorStatus)
     : manualCollectorStatus;
   // The endpoint presents two independent authorities: the selected manual job
@@ -299,6 +298,7 @@ async function readManualCampaignScan({ db = prisma, creator, limit = 50, offset
   return {
     ok: true,
     creatorId: creator.id,
+    ...deriveJobPhase(!active && currentCoverageOwnsPresentation && currentCoverageJob ? currentCoverageJob : job, observedAt),
     jobId: job?.id || null,
     status,
     collectorStatus,
@@ -371,7 +371,7 @@ async function readManualCampaignScan({ db = prisma, creator, limit = 50, offset
     lastProgressAt: iso(job?.lastProgressAt),
     lastErrorCode: status === "FAILED" ? "CAMPAIGN_SCAN_FAILED" : (status === "PARTIAL" ? stateErrorCode : null),
     lastErrorMessage: status === "FAILED" ? clean(job?.lastError, 1000) : (status === "PARTIAL" ? stateErrorMessage : null),
-    currentMessage: clean(progress.message, 500),
+    currentMessage: status === "WAITING" ? null : clean(progress.message, 500),
     onlineWorkers,
     campaignPage: page,
 

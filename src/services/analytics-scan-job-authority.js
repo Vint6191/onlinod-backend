@@ -2,23 +2,33 @@
 
 const { runDbTransaction } = require("./db-transaction-service");
 const { dbAuthorityNow } = require("./db-time-authority-service");
+const { deriveJobPhase } = require("./job-phase");
 const ACTIVE_STATUSES = ["SCHEDULED", "PUBLISHING", "CLAIMED", "PAUSED"];
 
 // Trigger provenance does not create a separate collector. START, STOP and the
 // operational reader must select the same job, including an automatic run that
 // a manual START adopted. Trigger provenance must not hide that run when its
 // lease ends: the operational reader also exposes the latest terminal result.
-async function activeCollectorJob(db, creatorId, jobKey) {
+async function activeCollectorJob(db, creatorId, jobKey, now) {
   const rows = await db.jobInstance.findMany({
     where: { creatorId, jobKey, status: { in: ACTIVE_STATUSES } },
     orderBy: [{ priority: "desc" }, { createdAt: "asc" }, { id: "asc" }],
     take: 1,
   });
-  return rows.find(row => ACTIVE_STATUSES.includes(row.status)) || null;
+  const first = rows.find(row => ACTIVE_STATUSES.includes(row.status)) || null;
+  if (!first || !deriveJobPhase(first, now).leaseExpired) return first;
+  // A stale high-priority row cannot hide another collector's live phase.
+  // If there is no live owner, keep the original row for normal recovery.
+  const live = await db.jobInstance.findMany({
+    where: { creatorId, jobKey, OR: [{ status: "PUBLISHING" }, { status: "CLAIMED", leaseUntil: { gt: now } }] },
+    orderBy: [{ priority: "desc" }, { createdAt: "asc" }, { id: "asc" }],
+    take: 1,
+  });
+  return live.find(row => deriveJobPhase(row, now).active) || first;
 }
 
-async function currentCollectorJob(db, creatorId, jobKey) {
-  const active = await activeCollectorJob(db, creatorId, jobKey);
+async function currentCollectorJob(db, creatorId, jobKey, now) {
+  const active = await activeCollectorJob(db, creatorId, jobKey, now);
   if (active) return active;
   const rows = await db.jobInstance.findMany({
     where: { creatorId, jobKey },
@@ -34,11 +44,11 @@ async function pauseCollectorJob({ db, creatorId, jobKey, collectorType, now = n
   // STOP wait for Job while a progress/publication transaction held Job and
   // waited for Collector. The job status+revision CAS is the STOP authority.
   return runDbTransaction(db, async tx => {
-    const active = await activeCollectorJob(tx, creatorId, jobKey);
+    const authorityNow = await dbAuthorityNow({ db: tx, fallbackNow: now });
+    const active = await activeCollectorJob(tx, creatorId, jobKey, authorityNow);
     if (!active) return { job: null, action: "idle" };
     if (active.status === "PUBLISHING") return { job: active, action: "publishing" };
     if (active.status === "PAUSED") return { job: active, action: "already_paused" };
-    const authorityNow = await dbAuthorityNow({ db: tx, fallbackNow: now });
     const result = await tx.jobInstance.updateMany({
       where: { id: active.id, status: { in: ["SCHEDULED", "CLAIMED"] }, leaseRevision: active.leaseRevision },
       data: {

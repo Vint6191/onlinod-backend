@@ -1,5 +1,5 @@
 "use strict";
-const { operationReference } = require("./automation-operation-results");
+const { operationReference, isDiscovery } = require("./automation-operation-results");
 const { digest } = require("./team-command-contract");
 const { dbAuthorityNow } = require("./db-time-authority-service");
 const { canUsePermission } = require("./team-access-control");
@@ -402,11 +402,14 @@ async function applyObserved(db, agencyId, creatorId, userId, p, commandId, obse
     operation: p.operation,
     committedControlRevision: state.revision,
   };
-  if (p.family === "automation_delivery" || p.family === "automation_candidate") {
+  if (p.family === "automation_delivery" || p.family === "automation_candidate" || isDiscovery(p)) {
     return operationReference({ db, agencyId, creatorId, userId, commandId, p, value, base: outcome, window: observed.window });
   }
-  const discovery = p.family === "automation_plan" && ["likes_discover", "sfs_discover"].includes(p.operation);
-  Object.assign(outcome, compact(value || {}, 0, discovery));
+  Object.assign(outcome, compact(value || {}));
+  if (["notification","financial","campaign"].includes(p.family) && p.operation === "start" && value?.status && value.job?.id) {
+    outcome.job = { id:value.job.id, status:value.status };
+    outcome.retryAt = value.retryAt || null;
+  }
   if (Buffer.byteLength(JSON.stringify(outcome)) > 6000)
     throw fail("OPERATION_RECEIPT_LIMIT", "Operation summary exceeds limit", 413);
   return { humanReference: { outcome } };

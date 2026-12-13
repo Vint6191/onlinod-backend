@@ -1,6 +1,7 @@
 "use strict";
 
 const crypto = require("node:crypto");
+const { deriveJobPhase, collectorStartDecision } = require("./job-phase");
 const { activeCollectorJob, currentCollectorJob, pauseCollectorJob } = require("./analytics-scan-job-authority");
 const prisma = require("../prisma");
 const { scheduleJobNow } = require("./job-scheduler");
@@ -41,19 +42,14 @@ function isManualJob(job) {
   const params = object(job?.params);
   return params.manualNotificationScan === true && params.manualNotificationScanVersion === 1;
 }
-function scanStatus(job, sync) {
+function scanStatus(job, sync, now) {
   if (!job) return "IDLE";
-  if (job.status === "SCHEDULED") return "QUEUED";
-  if (job.status === "CLAIMED") return "RUNNING";
-  if (job.status === "PAUSED") return "PAUSED";
-  if (job.status === "FAILED") return "FAILED";
-  if (job.status === "CANCELLED") return "CANCELLED";
   if (job.status === "DONE") {
     if (sync?.sourceJobId === job.id && sync.status === "COMPLETE") return "COMPLETE";
     if (sync?.sourceJobId === job.id && sync.status === "FAILED") return "FAILED";
     return "PARTIAL";
   }
-  return String(job.status || "IDLE").toUpperCase();
+  return deriveJobPhase(job, now).status;
 }
 function scanMode(job, sync) {
   const params = object(job?.params);
@@ -104,14 +100,16 @@ async function startManualNotificationScan({ db = prisma, creator, requestedByUs
     // START must never create a second notification walk beside an automatic
     // initial/catch-up job. The read and possible creation are serialized by the
     // same collector advisory lock used by generation accept/complete.
-    let active = await activeCollectorJob(tx, creator.id, JOB_KEY);
+    let active = await activeCollectorJob(tx, creator.id, JOB_KEY, authorityNow);
     if (active?.status === "PAUSED" && typeof tx.$queryRawUnsafe === "function") {
       // Resume only the checkpoint observed after the row wait, never the
       // pre-lock copy that another admitted owner may have changed.
       const [locked] = await tx.$queryRawUnsafe('SELECT * FROM "JobInstance" WHERE "id"=$1 FOR UPDATE', active.id);
       active = locked && ["SCHEDULED", "PUBLISHING", "CLAIMED", "PAUSED"].includes(locked.status) ? locked : null;
     }
-    if (active?.status === "PUBLISHING") return { job: active, action: "publishing" };
+    const selected = deriveJobPhase(active, authorityNow);
+    if (selected.leaseExpired || selected.status === "PUBLISHING" || selected.reason === "completion_pending")
+      return collectorStartDecision(active, authorityNow);
 
     if (active) {
       const activeParams = object(active.params);
@@ -119,7 +117,7 @@ async function startManualNotificationScan({ db = prisma, creator, requestedByUs
       const activeCommandCurrent = hasCurrentNotificationCommand(active, activeMode);
       preserveForcedFull = activeCommandCurrent && activeParams.forceNotificationFullRebuild === true && forceFull !== true;
       if (preserveForcedFull) {
-        if (active.status !== "PAUSED") return { job: active, action: active.status === "CLAIMED" ? "already_running" : "already_queued" };
+        if (active.status !== "PAUSED") return collectorStartDecision(active, authorityNow);
         // START after STOP resumes the explicitly selected historical rebuild,
         // even when the prior baseline would normally select catch-up.
         desiredMode = activeMode;
@@ -132,12 +130,10 @@ async function startManualNotificationScan({ db = prisma, creator, requestedByUs
           lastProgressAt: active.lastProgressAt || null, startedAt: active.startedAt || null, resetAttempts: false,
           protectedStatuses: [],
         });
-        return { job: planned.job, action: planned.rescheduled ? "resumed"
-          : planned.job?.status === "CLAIMED" ? "already_running"
-            : planned.job?.status === "SCHEDULED" ? "already_queued" : "changed" };
+        return collectorStartDecision(planned.job, authorityNow, planned.rescheduled ? "resumed" : null);
       }
       if (active.status !== "PAUSED" && sameMode) {
-        return { job: active, action: active.status === "CLAIMED" ? "already_running" : "already_queued" };
+        return collectorStartDecision(active, authorityNow);
       }
 
       // A stale/manual command with the wrong mode is fenced before a replacement
@@ -165,8 +161,8 @@ async function startManualNotificationScan({ db = prisma, creator, requestedByUs
       });
       if (!cancelled.count) {
         const current = await tx.jobInstance.findUnique({ where: { id: active.id } });
-        if (current?.status === "CLAIMED") return { job: current, action: "already_running" };
-        if (current?.status === "SCHEDULED") return { job: current, action: "already_queued" };
+        if (["CLAIMED", "SCHEDULED", "PUBLISHING", "PAUSED"].includes(current?.status))
+          return collectorStartDecision(current, authorityNow);
       }
     }
 
@@ -200,7 +196,7 @@ async function startManualNotificationScan({ db = prisma, creator, requestedByUs
         collectorType: COLLECTOR_TYPES.NOTIFICATIONS, collectionMode: desiredMode, state: syncState, now: authorityNow,
       }),
     });
-    return { job: scheduled.job, action: scheduled.reason === "already_claimed" ? "already_running" : "created" };
+    return collectorStartDecision(scheduled.job, authorityNow, scheduled.created === false ? null : "created");
   }});
 }
 
@@ -304,8 +300,7 @@ function itemForClient(row) {
   };
 }
 
-async function countOnlineBindings(db, creator, now = null) {
-  const authorityNow = await dbAuthorityNow({ db, fallbackNow: now || new Date() });
+async function countOnlineBindings(db, creator, authorityNow) {
   const freshnessWindow = capabilityFreshnessWindow(authorityNow, 2 * 60 * 1000);
   return db.deviceCreatorBinding.count({
     where: {
@@ -320,7 +315,8 @@ async function countOnlineBindings(db, creator, now = null) {
 }
 
 async function readManualNotificationScan({ db = prisma, creator, outcome = "ALL", limit = 100, offset = 0 }) {
-  const job = await currentCollectorJob(db, creator.id, JOB_KEY);
+  const observedAt = await dbAuthorityNow({ db, fallbackNow: new Date() });
+  const job = await currentCollectorJob(db, creator.id, JOB_KEY, observedAt);
   const sync = await loadNotificationSyncState(db, creator.id);
   const scanRunId = clean(job?.params?.collectionGeneration, 120);
   const syncBelongsToJob = Boolean(job && sync?.sourceJobId === job.id
@@ -396,9 +392,9 @@ async function readManualNotificationScan({ db = prisma, creator, outcome = "ALL
   const accepted = job && db?.creatorNotificationScanItem ? counts.ACCEPTED : linkedSync ? integer(linkedSync.eventsAccepted) : 0;
   const rejected = job && db?.creatorNotificationScanItem ? counts.REJECTED : linkedSync ? integer(linkedSync.eventsRejected) : 0;
   const ignored = job && db?.creatorNotificationScanItem ? counts.IGNORED : linkedSync ? integer(linkedSync.ignoredEvents) : 0;
-  const onlineWorkers = await countOnlineBindings(db, creator);
+  const onlineWorkers = await countOnlineBindings(db, creator, observedAt);
   const params = object(job?.params);
-  const currentStatus = scanStatus(job, linkedSync);
+  const currentStatus = scanStatus(job, linkedSync, observedAt);
 
   const legacySummary = sync && !syncBelongsToJob ? {
     status: sync.status,
@@ -416,6 +412,7 @@ async function readManualNotificationScan({ db = prisma, creator, outcome = "ALL
   return {
     ok: true,
     creatorId: creator.id,
+    ...deriveJobPhase(job, observedAt),
     jobId: job?.id || null,
     scanRunId,
     status: currentStatus,
@@ -436,7 +433,7 @@ async function readManualNotificationScan({ db = prisma, creator, outcome = "ALL
     lastProgressAt: iso(job?.lastProgressAt || linkedSync?.updatedAt),
     lastErrorCode: currentStatus === "FAILED" ? (linkedSync?.lastErrorCode || "NOTIFICATION_SCAN_FAILED") : linkedSync?.lastErrorCode || null,
     lastErrorMessage: currentStatus === "FAILED" ? (linkedSync?.lastErrorMessage || job?.lastError || null) : linkedSync?.lastErrorMessage || null,
-    currentMessage: jobMessage(job),
+    currentMessage: currentStatus === "WAITING" ? null : jobMessage(job),
     sourceBoundaryReached: Boolean(linkedSync && ["COMPLETE", "PARTIAL"].includes(linkedSync.status) && !linkedSync.nextCursor && (
       (params.notificationMode === "full" && linkedSync.fullBackfillCompletedAt)
       || (params.notificationMode === "catchup" && linkedSync.lastCatchupCompletedAt)

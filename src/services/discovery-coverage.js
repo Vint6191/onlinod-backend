@@ -155,9 +155,12 @@ async function likesOutcome(db, job, now) {
 // Caller holds the Likes planning lock. The SQL projects only relevant fan
 // identities, not all active job payloads. A queued retry owns the unread tail
 // even if its former desktop has gone to sleep.
-async function occupiedLikes(db, owner, snapshotRunId, ids, exceptId = null) {
+async function occupiedLikes(db, owner, snapshotRunId, ids, exceptId = null, collect = null) {
   if (!ids.length) return new Set();
-  const hits = await db.$queryRawUnsafe(`SELECT DISTINCT f.fan->>'fanId' AS id
+  const hits = await db.$queryRawUnsafe(`SELECT DISTINCT f.fan->>'fanId' AS id,
+      j.id AS "jobId", j.status, j."leaseUntil", j."nextRunAt",
+      j.params->>'discoveryRunId' AS "runId", j.params->'batchIndex' AS "batchIndex",
+      jsonb_array_length(j.params->'fans') AS "batchSize"
     FROM "JobInstance" j
     CROSS JOIN LATERAL jsonb_array_elements(CASE WHEN jsonb_typeof(j.params->'fans')='array'
       THEN j.params->'fans' ELSE '[]'::jsonb END) WITH ORDINALITY AS f(fan,n)
@@ -169,6 +172,7 @@ async function occupiedLikes(db, owner, snapshotRunId, ids, exceptId = null) {
       AND f.n > CASE WHEN coalesce(j.continuation #>> '{jobContinuation,index}', j.continuation->>'index') ~ '^[0-9]{1,6}$'
              THEN coalesce(j.continuation #>> '{jobContinuation,index}', j.continuation->>'index')::int ELSE 0 END`,
     owner.agencyId, owner.creatorId, snapshotRunId, ids, exceptId);
+  if (collect) collect.push(...hits);
   return new Set(hits.map(x => x.id));
 }
 

@@ -2,6 +2,7 @@
 
 const prisma = require("../prisma");
 const { readOwner } = require("./vault-catalog-authority");
+const { dbAuthorityNow } = require("./db-time-authority-service");
 
 const DAILY_VAULT_INTELLIGENCE_INTERVAL_MS = 24 * 60 * 60 * 1000;
 const DAILY_VAULT_INTELLIGENCE_SOURCE = "daily_vault_intelligence";
@@ -109,6 +110,17 @@ function catalogAdmission(state, now, intervalMs) {
   return null;
 }
 
+// An independent wake is useful only for a known future boundary. PAUSED and
+// blocked lanes without a deadline still obey the usual owner and hourly gates.
+function nextCatalogBoundary(state, now, intervalMs) {
+  if (state.catalogControl.state === "PAUSED") return null;
+  const last = state.catalogControl.state === "CANCELLED"
+    ? Math.max(timestamp(state.catalogCompletedAt), timestamp(state.catalogControl.at))
+    : timestamp(state.catalogCompletedAt);
+  const due = new Date(last + intervalMs);
+  return due > now ? due.toISOString() : null;
+}
+
 async function revalidateDailyCatalog({ agencyId, creatorId, db, now, observation }) {
   if (!observation) return "catalog_decision_changed";
   const current = await loadDailyVaultIntelligenceState({ agencyId, creatorId, db });
@@ -119,7 +131,7 @@ async function revalidateDailyCatalog({ agencyId, creatorId, db, now, observatio
 async function ensureDailyVaultIntelligenceCycle({
   agencyId,
   creatorId,
-  now = new Date(),
+  now = null,
   db = prisma,
   intervalMs = DAILY_VAULT_INTELLIGENCE_INTERVAL_MS,
   forceDialogs = false,
@@ -127,6 +139,7 @@ async function ensureDailyVaultIntelligenceCycle({
   scheduleDialogs = null,
 } = {}) {
   if (!agencyId || !creatorId) return { ok: false, created: 0, reason: "missing_scope" };
+  now ??= await dbAuthorityNow({ db, fallbackNow: new Date() });
   const state = await loadDailyVaultIntelligenceState({ agencyId, creatorId, db });
 
   // Daily maintenance is deliberately incremental. It must never create the
@@ -143,6 +156,7 @@ async function ensureDailyVaultIntelligenceCycle({
   }
 
   const catalogDue = isDue(state.catalogCompletedAt, now, intervalMs);
+  const nextCatalogAt = nextCatalogBoundary(state, now, intervalMs);
   // Dialog history is maintained by realtime WS. Automatic discovery is only
   // allowed when a caller explicitly requests recovery (for example after every
   // device for the creator was offline for more than one hour).
@@ -152,6 +166,7 @@ async function ensureDailyVaultIntelligenceCycle({
       ok: true,
       created: 0,
       reason: "fresh",
+      nextCatalogAt,
       catalogCompletedAt: state.catalogCompletedAt.toISOString(),
       discoveryCompletedAt: state.discoveryCompletedAt.toISOString(),
       dialogMaintenance: "realtime_ws",
@@ -162,6 +177,7 @@ async function ensureDailyVaultIntelligenceCycle({
     ok: true,
     created: 0,
     reason: "daily_due",
+    nextCatalogAt,
     catalog: null,
     dialogs: null,
   };

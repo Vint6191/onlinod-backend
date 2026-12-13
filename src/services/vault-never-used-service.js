@@ -2,6 +2,8 @@
 const { mediaOffset, exactMediaCount, readMediaPage, readMediaSnapshot } = require("./media-read-page");
 
 const prisma = require("../prisma");
+const { dbAuthorityNow } = require("./db-time-authority-service");
+const { deriveJobPhase } = require("./job-phase");
 const { getVaultUnsortedState } = require("./vault-unsorted-service");
 const {
   DIALOG_INTELLIGENCE_JOB_KEY,
@@ -164,11 +166,11 @@ async function readDialogPlanStats(db, agencyId, creatorId, selection, generatio
   return result;
 }
 
-async function dialogPipelineState(db, agencyId, creatorId) {
-  return readMediaSnapshot(db, tx => readDialogPipelineState(tx, agencyId, creatorId));
+async function dialogPipelineState(db, agencyId, creatorId, now) {
+  return readMediaSnapshot(db, tx => readDialogPipelineState(tx, agencyId, creatorId, now));
 }
 
-async function readDialogPipelineState(db, agencyId, creatorId) {
+async function readDialogPipelineState(db, agencyId, creatorId, now) {
   const [discoveryRuns, activeRuns, activeJobs, latestRun] = await Promise.all([
     db.dialogScanRun.findMany({
       where: { agencyId, creatorId, dialogId: "__dialog_discovery__" },
@@ -294,7 +296,9 @@ async function readDialogPipelineState(db, agencyId, creatorId) {
   const historyControlRaw = object(object(latestInitialDiscoveryRun?.continuation).historyControl);
   const historyControlState = clean(historyControlRaw.state, 40).toUpperCase();
   const runDiscoveryStatus = jobStatus(latestInitialDiscoveryRun?.status);
-  const jobDiscoveryStatus = jobStatus(discoveryJob?.status);
+  const observedAt = now || await dbAuthorityNow({ db, fallbackNow: new Date() });
+  const expired = job => deriveJobPhase(job, observedAt).leaseExpired;
+  const jobDiscoveryStatus = expired(discoveryJob) ? "WAITING" : jobStatus(discoveryJob?.status);
   const terminalDiscoveryStatuses = new Set(["PAUSED", "FAILED", "COMPLETED", "CANCELLED", "CANCELED"]);
   const activeJobMatchesSelectedRun = Boolean(activeDiscoveryJob && latestInitialDiscoveryRun && (
     activeDiscoveryRun?.id === latestInitialDiscoveryRun.id
@@ -328,7 +332,7 @@ async function readDialogPipelineState(db, agencyId, creatorId) {
   const discoveryFailed = discoveryStatus === "FAILED";
   const discoveryPaused = discoveryStatus === "PAUSED";
   const discoveryCancelled = discoveryStatus === "CANCELLED";
-  const discoveryActive = ["SCHEDULED", "CLAIMED"].includes(discoveryStatus);
+  const discoveryActive = ["SCHEDULED", "CLAIMED", "WAITING"].includes(discoveryStatus);
   const discoveryRunning = discoveryStatus === "CLAIMED";
   const discoveryWaitKind = clean(discoveryProgress.waitKind, 80).toLowerCase();
   const discoveryRetrying = discoveryStatus === "SCHEDULED" && Boolean(discoveryJob?.lastError);
@@ -375,10 +379,12 @@ async function readDialogPipelineState(db, agencyId, creatorId) {
       && !waitingContextJobs.includes(job)
       && !retryingJobs.includes(job),
   );
-  const runningJobs = historyActiveJobs.filter((job) => job.status === "CLAIMED");
+  const runningJobs = historyActiveJobs.filter((job) => job.status === "CLAIMED" && !expired(job));
+  const recoveryJobs = historyActiveJobs.filter(expired);
   const runsById = new Map(activePlanRuns.map((run) => [run.id, run]));
   const historyJob = (jobs) => jobs[0] || null;
   const currentJob = historyJob(runningJobs)
+    || historyJob(recoveryJobs)
     || historyJob(waitingContextJobs)
     || historyJob(retryingJobs)
     || historyJob(queuedJobs)
@@ -470,7 +476,7 @@ async function readDialogPipelineState(db, agencyId, creatorId) {
     pagesCommitted,
     messagesCommitted,
     discoveryCompleted,
-    activeJobStatus: currentJob?.status || (currentBatchRun ? "CLAIMED" : null) || discoveryStatus || null,
+    activeJobStatus: expired(currentJob) ? "WAITING" : currentJob?.status || (currentBatchRun ? "CLAIMED" : null) || discoveryStatus || null,
     claimedByDeviceId: currentJob?.claimedByDeviceId || clean(currentBatchContinuation.claimedByDeviceId, 200) || discoveryJob?.claimedByDeviceId || null,
     leaseUntil: iso(currentJob?.leaseUntil || currentBatchContinuation.leaseUntil || discoveryJob?.leaseUntil),
     nextRunAt: iso(currentJob?.nextRunAt || discoveryJob?.nextRunAt),
@@ -532,7 +538,7 @@ async function readDialogPipelineState(db, agencyId, creatorId) {
     current: currentJob ? {
       dialogId: clean(currentParams.dialogId, 180) || currentRun?.dialogId || null,
       mode: clean(currentParams.mode, 40) || currentRun?.mode || null,
-      jobStatus: currentJob.status,
+      jobStatus: expired(currentJob) ? "WAITING" : currentJob.status,
       runStatus: currentRun?.status || null,
       page: number(currentProgress.pages ?? currentRun?.pagesProcessed),
       rawMessages: number(currentProgress.rawMessages),
@@ -545,7 +551,7 @@ async function readDialogPipelineState(db, agencyId, creatorId) {
       leaseUntil: iso(currentJob.leaseUntil),
       nextRunAt: iso(currentJob.nextRunAt),
       retries: number(currentJob.attempts),
-      waitKind: waitKindOf(currentJob) || null,
+      waitKind: expired(currentJob) ? "lease_expired" : waitKindOf(currentJob) || null,
       waitReason: clean(object(currentJob.progress).waitReason, 500) || null,
       lastError: currentError?.detail || null,
       error: currentError,
@@ -698,7 +704,8 @@ function jobStatus(value) {
 
 function stageFrom({ messages, dialogs, authoritative, stale }) {
   const scanStatus = jobStatus(messages?.snapshot?.scan?.status || "IDLE");
-  const messagesJob = jobStatus(messages?.activeJob?.status);
+  const messagePhase = jobStatus(messages?.activeJob?.status);
+  const messagesJob = jobStatus(messages?.activeJob?.rawStatus || messagePhase);
   const messagesWaitKind = clean(object(messages?.activeJob?.progress).waitKind, 80).toLowerCase();
   const dialogJob = jobStatus(dialogs.current?.jobStatus || dialogs.activeJobStatus);
   const dialogWaitKind = clean(dialogs.current?.waitKind, 80).toLowerCase();
@@ -710,11 +717,13 @@ function stageFrom({ messages, dialogs, authoritative, stale }) {
 
   if (historyControl === "CANCELLED" || historyControl === "CANCELED") return "CANCELLED";
   if (scanStatus === "PAUSED" || dialogs.paused || dialogs.discovery?.paused || historyControl === "PAUSED") return "PAUSED";
-  if (messagesJob === "CLAIMED") return "UPDATING_MESSAGES_CATALOG";
+  if (messagePhase === "WAITING" && messagesJob === "CLAIMED") return "WAITING_FOR_WORKER";
+  if (messagePhase === "RUNNING" || messagePhase === "PUBLISHING") return "UPDATING_MESSAGES_CATALOG";
 
   // Discovery is a strict first phase. No dialog-history state may mask it.
   if (!dialogs.discoveryCompleted) {
     if (dialogs.discovery?.cancelled) return "CANCELLED";
+    if (dialogs.discovery.status === "WAITING") return "WAITING_FOR_WORKER";
     if (dialogs.discovery.running) return "DISCOVERING_DIALOGS";
     if (dialogs.discovery.waitingContext) return "WAITING_FOR_CREATOR_CONTEXT";
     if (dialogs.discovery.retrying) return "RETRYING";
@@ -730,6 +739,7 @@ function stageFrom({ messages, dialogs, authoritative, stale }) {
   }
 
   if (dialogJob === "CLAIMED" || dialogs.queue.running > 0 || dialogs.historyActive) return "SCANNING_DIALOG_HISTORY";
+  if (dialogJob === "WAITING") return "WAITING_FOR_WORKER";
   if (messagesWaitingContext || dialogWaitingContext || dialogs.queue.waitingContext > 0) return "WAITING_FOR_CREATOR_CONTEXT";
   if (messagesRetrying || dialogRetrying || dialogs.queue.retrying > 0) return "RETRYING";
   if (messagesJob === "SCHEDULED" || dialogJob === "SCHEDULED" || dialogs.queue.queued > 0 || scanStatus === "QUEUED") return "WAITING_FOR_WORKER";
@@ -742,17 +752,18 @@ function stageFrom({ messages, dialogs, authoritative, stale }) {
   return "NOT_SCANNED";
 }
 
-async function loadPipelineSources({ agencyId, creatorId, db }) {
+async function loadPipelineSources({ agencyId, creatorId, db, now }) {
   await requireCreator(db, agencyId, creatorId);
   const [messages, dialogs, salesAt] = await Promise.all([
     getVaultUnsortedState({ agencyId, creatorId, db }),
-    dialogPipelineState(db, agencyId, creatorId),
+    dialogPipelineState(db, agencyId, creatorId, now),
     latestSalesUpdatedAt(db, agencyId, creatorId),
   ]);
   return { messages, dialogs, salesAt };
 }
 
-async function getNeverUsedPipelineState({ agencyId, creatorId, db = prisma, now = new Date(), staleAfter = null }) {
+async function getNeverUsedPipelineState({ agencyId, creatorId, db = prisma, now = null, staleAfter = null }) {
+  if (!now) now = await dbAuthorityNow({ db, fallbackNow: new Date() });
   // Recoverable OF discovery anomalies are internal continuation states. Status
   // polling revives the preserved durable checkpoint automatically; operators
   // never need to restart or rebuild thousands of already discovered dialogs.
@@ -778,7 +789,7 @@ async function getNeverUsedPipelineState({ agencyId, creatorId, db = prisma, now
   } catch {
     // Status remains readable even if best-effort recovery cannot be scheduled.
   }
-  const { messages, dialogs, salesAt } = await loadPipelineSources({ agencyId, creatorId, db });
+  const { messages, dialogs, salesAt } = await loadPipelineSources({ agencyId, creatorId, db, now });
   const messagesComplete = Boolean(messages.snapshot?.lastFullScanAt && messages.snapshot?.scan?.status === "COMPLETED");
   const dialogsDrained = Boolean(
     dialogs.discoveryCompleted

@@ -38,13 +38,7 @@ function iso(value) {
   const d = value instanceof Date ? value : new Date(value);
   return Number.isFinite(d.getTime()) ? d.toISOString() : null;
 }
-function statusClass(status) {
-  const value = String(status || "").toUpperCase();
-  if (value === "CLAIMED") return "RUNNING";
-  if (value === "SCHEDULED") return "QUEUED";
-  if (value === "DONE") return "COMPLETE";
-  return value || "IDLE";
-}
+const { deriveJobPhase } = require("./job-phase");
 
 const JOB_LABELS = Object.freeze({
   catchup_notifications_scan: "Activity history",
@@ -94,12 +88,17 @@ function progressSnapshot(progress) {
 }
 
 async function readCreatorCurrentTask({ db = prisma, creatorId }) {
-  const initialCollection = await require("./initial-collection-readiness-service").readInitialCollectionReadiness({ db, creatorId, now: await dbAuthorityNow({ db }) });
-  const claimed = await db.jobInstance.findFirst({
+  const now = await dbAuthorityNow({ db });
+  const initialCollection = await require("./initial-collection-readiness-service").readInitialCollectionReadiness({ db, creatorId, now });
+  const first = await db.jobInstance.findFirst({
     where: { creatorId, status: { in: ["CLAIMED", "PUBLISHING"] } },
     orderBy: [{ lastProgressAt: { sort: "desc", nulls: "last" } }, { priority: "desc" }, { claimedAt: { sort: "desc", nulls: "last" } }],
   });
-  const job = claimed || await db.jobInstance.findFirst({
+  const live = first && deriveJobPhase(first, now).leaseExpired ? await db.jobInstance.findFirst({
+    where: { creatorId, OR: [{ status: "CLAIMED", leaseUntil: { gt: now } }, { status: "PUBLISHING" }] },
+    orderBy: [{ lastProgressAt: { sort: "desc", nulls: "last" } }, { priority: "desc" }, { claimedAt: { sort: "desc", nulls: "last" } }],
+  }) : null;
+  const job = live || first || await db.jobInstance.findFirst({
     where: { creatorId, status: { in: ["PAUSED", "SCHEDULED"] } },
     orderBy: [{ priority: "desc" }, { nextRunAt: "asc" }, { createdAt: "asc" }],
   });
@@ -116,11 +115,9 @@ async function readCreatorCurrentTask({ db = prisma, creatorId }) {
   const progress = progressSnapshot(job.progress);
   return {
     initialCollection,
-    active: ["CLAIMED", "PUBLISHING", "PAUSED"].includes(job.status),
+    ...deriveJobPhase(job, now),
     id: job.id,
     jobKey: job.jobKey,
-    status: statusClass(job.status),
-    rawStatus: job.status,
     label: jobLabel(job.jobKey, params),
     mode: text(params.analyticsSyncKind || params.financialMode || params.campaignMode || params.notificationMode || params.mode, 80),
     stage: text(params.analyticsSyncStage, 80),
@@ -167,10 +164,11 @@ async function readCreatorTaskActivityDays({ db = prisma, creatorId, now = new D
 // of the selected rows. Do not send provider values or page snapshots to UI.
 async function activityEvidence(db, creatorId, rows) {
   const keys = new Set(["fan_data_point_refresh", "likes_content_discovery", "sfs_target_discovery", "fetch_earnings"]);
-  const ids = rows.filter(row => keys.has(row.jobKey)).map(row => row.jobId);
+  const ids = rows.filter(row => keys.has(row.jobKey) || ["CLAIMED", "SCHEDULED"].includes(row.status)).map(row => row.jobId);
   if (ids.length === 0 || typeof db.$queryRawUnsafe !== "function") return new Map();
   const found = await db.$queryRawUnsafe(`
-    SELECT id,"creatorId","agencyId","jobKey",status,"nextRunAt",
+    SELECT id,"creatorId","agencyId","jobKey",status,"nextRunAt","leaseUntil",
+      jsonb_build_object('driverPhase', continuation->>'driverPhase') AS continuation,
       CASE WHEN jsonb_typeof(params->'fanIds')='array' THEN jsonb_array_length(params->'fanIds') END AS "fanCount",
       jsonb_build_object('refreshFields',params->'refreshFields') AS params,
       jsonb_build_object('coverage',result->'coverage','complete',result->'complete','requested',result->'requested',
@@ -182,14 +180,15 @@ async function activityEvidence(db, creatorId, rows) {
   return new Map(found.map(row => [row.id, row]));
 }
 
-function activityOutcome(row, job) {
+function activityOutcome(row, job, now) {
   const same = job && job.jobKey === row.jobKey && job.agencyId === row.agencyId &&
     job.creatorId === row.creatorId && job.status === row.status;
   const result = object(same ? job.result : null);
   const fanData = row.jobKey === "fan_data_point_refresh";
   const proof = object(result.coverage);
   const isTerminal = ["DONE","PARTIAL","FAILED"].includes(row.status);
-  let status = statusClass(row.status);
+  const phase = deriveJobPhase(same ? { ...job, lastError: row.lastError } : row, now);
+  let status = phase.status === "DONE" ? "COMPLETE" : phase.status;
   const coverage = isTerminal && Object.keys(proof).length
     ? { requested: int(proof.requested ?? proof.total), confirmed: int(proof.confirmed),
         failed: int(proof.failed), unavailable: int(proof.unavailable), partial: int(proof.partial), quarantined: int(proof.quarantined) }
@@ -215,7 +214,7 @@ function activityOutcome(row, job) {
   }
   const retryAt = same && ["PUBLISHING", "SCHEDULED"].includes(row.status) && row.lastError
     ? iso(job.nextRunAt) : iso(proof.retryAt || result.retryAt);
-  return { status, coverage, retryAt };
+  return { ...phase, status, coverage, retryAt: phase.retryAt || retryAt };
 }
 
 async function readCreatorTaskActivity({ db = prisma, creatorId, now = new Date(), day = null, limit = 240, authorityResolved = false }) {
@@ -243,8 +242,7 @@ async function readCreatorTaskActivity({ db = prisma, creatorId, now = new Date(
       jobId: row.jobId,
       jobKey: row.jobKey,
       label: jobLabel(row.jobKey, params),
-      ...activityOutcome(row, evidence.get(row.jobId)),
-      rawStatus: row.status,
+      ...activityOutcome(row, evidence.get(row.jobId), now),
       mode: row.mode || null,
       stage: row.stage || null,
       detail: text(row.detail, 500),

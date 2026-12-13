@@ -2,6 +2,7 @@
 const { readCampaignRefreshDebt } = require("./campaign-refresh-debt-service");
 const { readWithAnalyticsViewer } = require("./analytics-viewer-read-service");
 const { valueFieldState } = require("./fan-value-field-authority");
+const { deriveJobPhase } = require("./job-phase");
 const { dbAuthorityNow } = require("./db-time-authority-service");
 const { readSubscriptionMoneyConflicts } = require("./subscription-money-authority-service");
 const { CAMPAIGN_COVERAGE_SELECT, evaluateCampaignCollectionState, coverageDto } = require("./campaign-freshness-service");
@@ -162,7 +163,7 @@ function rowFor(source, value = {}, rev = {}) {
 
 async function getTrafficOverview(input) {
   const { take, offset, after } = page(input);
-  return readSnapshot(input.db, input, async (db, creator, range) => {
+  return readSnapshot(input.db, input, async (db, creator, range, now) => {
     const conflicts = await moneyConflicts(db, creator, range);
     const sources = await db.trafficSource.findMany({ where: { agencyId: creator.agencyId, creatorId: creator.id, ...(after ? { id: { gt: after } } : {}) },
       orderBy: { id: "asc" }, take: take + 1, skip: offset });
@@ -179,8 +180,9 @@ async function getTrafficOverview(input) {
     const unknownSource = { id: UNKNOWN, sourceType: "paid_unknown", externalId: "unattributed", name: "Paid subscriptions · unknown source", costCents: 0, currency: "USD", isUnattributed: true };
     const unattributed = rowFor(unknownSource, {}, unknown);
     if (!after && !offset && (num(unknown.paidSubscriptions) || num(unknown.revenueConflictCount) || num(unknown.revenueReconciliationCount))) rows.unshift(unattributed);
-    const lastTrafficJob = await db.jobInstance.findFirst({ where: { agencyId: creator.agencyId, creatorId: creator.id, jobKey: "fetch_campaigns" },
-      orderBy: [{ createdAt: "desc" }, { id: "desc" }], select: { id: true, status: true, attempts: true, createdAt: true, completedAt: true, lastError: true, progress: true } });
+    const trafficJob = await db.jobInstance.findFirst({ where: { agencyId: creator.agencyId, creatorId: creator.id, jobKey: "fetch_campaigns" },
+      orderBy: [{ createdAt: "desc" }, { id: "desc" }], select: { id: true, status: true, leaseUntil: true, nextRunAt: true, attempts: true, createdAt: true, completedAt: true, lastError: true, progress: true } });
+    const lastTrafficJob = trafficJob ? { ...trafficJob, ...deriveJobPhase(trafficJob, now) } : null;
     return { range, totals: { ...seed(), ...total, ...costDto(total, currencies.total), revenueCents: revenueAmount(totalRevenue), knownRevenueCents: totalRevenue.knownRevenueCents, subscriptionRevenueCents: revenueAmount(totalRevenue),
       knownSubscriptionRevenueCents: totalRevenue.knownRevenueCents, revenueState: totalRevenue.revenueState,
       revenueConflictCount: num(totalRevenue.revenueConflictCount), revenueReconciliationCount: num(totalRevenue.revenueReconciliationCount), revenueUnavailableReason: totalRevenue.revenueUnavailableReason || null,

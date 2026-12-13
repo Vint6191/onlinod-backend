@@ -127,7 +127,7 @@ const SCHEDULER_OUTCOME = Object.freeze({
 // planning result returned to routes/health. Text-only degraded results cannot
 // authorize an unbounded retry of the recurring SQL planner.
 const { SCHEDULER_FAILURE_CAUSE, readSchedulerFailureCause } = require("./scheduler-failure-cause");
-const WAITING_REASON_PATTERN = /(?:waiting|not_ready|pending|deferred|already_in_flight|recently_done|idempotency_race|daily_limit|cooldown|lease_contended|legacy_executor_drain)/i;
+const WAITING_REASON_PATTERN = /(?:waiting|not_ready|pending|deferred|already_in_flight|already_running|retry_wait|recovery_in_progress|recently_done|idempotency_race|daily_limit|cooldown|lease_contended|legacy_executor_drain|catalog_paused|catalog_cancelled_recently)/i;
 let recurringSchedulerHealth = {
   status: "STARTING",
   consecutiveDegraded: 0,
@@ -237,6 +237,35 @@ function schedulerCreated(value) {
   return false;
 }
 
+function schedulerOutcome({ ok, created, waiting }) {
+  if (!ok) return SCHEDULER_OUTCOME.DEGRADED;
+  if (created) return SCHEDULER_OUTCOME.CREATED;
+  return waiting ? SCHEDULER_OUTCOME.WAITING : SCHEDULER_OUTCOME.NOOP;
+}
+
+// JobInstance insertions and delivery planning have different units. A
+// discovery response can represent many new jobs and also echo existing ones.
+// A fan refresh schedules at most one job per decision, not one per fan.
+function plannerCreations(work, decision) {
+  if (work === "subscriber_directory_scan" || work === "earnings_freshness") {
+    return { jobsCreated: Number(decision?.created || 0), plannerStepsCreated: 0 };
+  }
+  const discovery = decision?.discovery;
+  const discoveryJobs = Number.isSafeInteger(discovery?.createdCount) && discovery.createdCount >= 0
+    ? discovery.createdCount : Number(discovery?.created === true);
+  const refreshes = new Set();
+  const sources = Array.isArray(decision?.sources) ? decision.sources : [];
+  for (const source of [decision?.planning, decision?.planned, ...sources]) {
+    const refresh = source?.fanRefresh?.decision;
+    if (refresh?.created === true && refresh.jobId) refreshes.add(refresh.jobId);
+  }
+  const deliveries = discovery ? decision.planning : decision;
+  return {
+    jobsCreated: discoveryJobs + refreshes.size,
+    plannerStepsCreated: Number(schedulerCreated(deliveries?.created) || schedulerCreated(deliveries?.planned)),
+  };
+}
+
 function normalizeSchedulerDecision(decision, { requireOk = true, reason = null, createdWhen = null } = {}) {
   if (!decision || typeof decision !== "object" || Array.isArray(decision)) {
     return {
@@ -265,7 +294,8 @@ function normalizeSchedulerDecision(decision, { requireOk = true, reason = null,
     return { outcome: SCHEDULER_OUTCOME.DEGRADED, ok: false, created: didCreate, reason: why, failures };
   }
   if (didCreate) return { outcome: SCHEDULER_OUTCOME.CREATED, ok: true, created: true, reason: why, failures: [] };
-  const waiting = WAITING_REASON_PATTERN.test(why);
+  const waiting = WAITING_REASON_PATTERN.test(why) || nodes.some(({ value }) =>
+    WAITING_REASON_PATTERN.test(value.reason) || value.deferredCount > 0 || value.existingCount > 0);
   return {
     outcome: waiting ? SCHEDULER_OUTCOME.WAITING : SCHEDULER_OUTCOME.NOOP,
     ok: true,
@@ -289,7 +319,7 @@ function recordDerivedSchedulerOutcome({ created, skipped, degraded, outcomes = 
     if (failureCause) Object.defineProperty(failure, SCHEDULER_FAILURE_CAUSE, { value: failureCause });
     degraded.push(failure);
   }
-  if (Array.isArray(outcomes)) outcomes.push({ work, ...normalized });
+  if (Array.isArray(outcomes)) outcomes.push({ work, ...normalized, ...plannerCreations(work, decision) });
   return normalized;
 }
 
@@ -324,9 +354,7 @@ function schedulerPlanningResult(created, skipped, degraded, outcomes = []) {
   const ok = degraded.length === 0;
   return {
     ok,
-    outcome: ok
-      ? (created.length ? SCHEDULER_OUTCOME.CREATED : (outcomes.some((entry) => entry.outcome === SCHEDULER_OUTCOME.WAITING) ? SCHEDULER_OUTCOME.WAITING : SCHEDULER_OUTCOME.NOOP))
-      : SCHEDULER_OUTCOME.DEGRADED,
+    outcome: schedulerOutcome({ ok, created: created.length, waiting: outcomes.some(entry => entry.outcome === SCHEDULER_OUTCOME.WAITING) }),
     reason: ok ? null : degraded[0]?.reason || "derived_planning_degraded",
     created,
     skipped,
@@ -382,6 +410,7 @@ async function scheduleDerivedAutomationForCreator({ db, agencyId, creatorId, su
 
 async function scheduleInitialJobsForCreator({
   db = prisma,
+  now = new Date(),
   creatorId,
   agencyId,
   priority = 50,
@@ -402,7 +431,6 @@ async function scheduleInitialJobsForCreator({
   const skipped = [];
   const degraded = [];
   const outcomes = [];
-  const now = new Date();
 
   // Earnings collection is no longer display-range scheduling. A single
   // coverage/freshness planner owns exact provider windows.
@@ -1897,6 +1925,8 @@ async function runRecurringCreatorWork({
       creatorsScanned: 0,
       pages: 0,
       totalCreated: 0,
+      jobsCreated: 0,
+      plannerStepsCreated: 0,
       totalSkipped: 0,
       totalDegraded: 1,
       degradedCreators: [],
@@ -1919,6 +1949,8 @@ async function runRecurringCreatorWork({
       creatorsScanned: 0,
       pages: 0,
       totalCreated: 0,
+      jobsCreated: 0,
+      plannerStepsCreated: 0,
       totalSkipped: 0,
       totalDegraded: 1,
       degradedCreators: [],
@@ -1933,7 +1965,9 @@ async function runRecurringCreatorWork({
   }
 
   let creatorsScanned = 0;
-  let totalCreated = 0;
+  let jobsCreated = 0;
+  let plannerStepsCreated = 0;
+  let waiting = false;
   let totalSkipped = 0;
   let totalDegraded = claim.admissionError ? 1 : 0;
   const degradedCreators = [];
@@ -2022,11 +2056,16 @@ async function runRecurringCreatorWork({
     const creatorIssues = [];
     const creatorFailures = [];
     const recordedBlockers = [];
-    const baseNow = heartbeat.authorityNow || claim.authorityNow || now;
+    // A batch can span the daily boundary. Its start time must not authorize
+    // a creator decision whose cursor records a later heartbeat.
+    const baseNow = new Date(heartbeat.authorityNow || claim.authorityNow || now);
+    let nextDailyCatalogAt = item.progressCursor?.nextDailyCatalogAt
+      ? new Date(item.progressCursor.nextDailyCatalogAt) : null;
+    if (!Number.isFinite(nextDailyCatalogAt?.getTime())) nextDailyCatalogAt = null;
     const lastFullPlanningAt = new Date(item.progressCursor?.lastFullPlanningAt || 0);
     const fullPlanningDue = !Number.isFinite(lastFullPlanningAt.getTime())
-      || lastFullPlanningAt > new Date(baseNow)
-      || new Date(baseNow).getTime() - lastFullPlanningAt.getTime() >= RECURRING_INTERVAL_MS;
+      || lastFullPlanningAt > baseNow
+      || baseNow.getTime() - lastFullPlanningAt.getTime() >= RECURRING_INTERVAL_MS;
     const lastSubscriberDerivedGeneration = Math.max(0, Number(item.progressCursor?.lastSubscriberDerivedGeneration) || 0);
     let subscriberGeneration = lastSubscriberDerivedGeneration;
     let subscriberSnapshot = null;
@@ -2053,14 +2092,16 @@ async function runRecurringCreatorWork({
       // Capture-loss/reconnect events wake this exact creator immediately.
       // Collector retries remain owned by their scheduled job. Healthy creators
       // have no minute analytics polling; hourly generic planning is separate.
-      const analytics = await planRecurringCreatorAnalytics({ db, item, ownerToken: claim.ownerToken, now, includeCatchups: true });
-      totalCreated += Number(analytics.created || 0);
+      const analytics = await planRecurringCreatorAnalytics({ db, item, ownerToken: claim.ownerToken, now: baseNow, includeCatchups: true });
+      jobsCreated += Number(analytics.created || 0);
       totalSkipped += Number(analytics.skipped || 0);
       recordPlanningReasons(analytics.skipReasons);
       if (analytics.nextRetryAt) {
         const retry = new Date(analytics.nextRetryAt);
-        if (Number.isFinite(retry.getTime())) collectorRetryAt = new Date(Math.max(new Date(baseNow).getTime() + 1000, retry.getTime()));
+        if (Number.isFinite(retry.getTime())) collectorRetryAt = new Date(Math.max(baseNow.getTime() + 1000, retry.getTime()));
       }
+      if (collectorRetryAt || analytics.pendingRecoveryCount > 0 || analytics.initial?.ready === false ||
+        (Array.isArray(analytics.skipReasons) && analytics.skipReasons.some(reason => WAITING_REASON_PATTERN.test(reason)))) waiting = true;
       for (const blocked of Array.isArray(analytics.blocked) ? analytics.blocked.slice(0, 4) : []) {
         if (!["financial", "notifications", "campaigns", "subscribers"].includes(blocked.stream)) continue;
         blockedCollectors.add(blocked.stream);
@@ -2074,6 +2115,7 @@ async function runRecurringCreatorWork({
     if (fullPlanningDue || subscriberPlanningDue) try {
       planning = fullPlanningDue ? await scheduleInitialJobsForCreator({
         db,
+        now: baseNow,
         creatorId: creator.id,
         agencyId: creator.agencyId,
         creator,
@@ -2094,7 +2136,11 @@ async function runRecurringCreatorWork({
           [...(planning?.outcomes || []), ...derived.outcomes],
         );
       }
-      totalCreated += Number(planning?.created?.length || 0);
+      for (const outcome of planning?.outcomes || []) {
+        jobsCreated += outcome.jobsCreated || 0;
+        plannerStepsCreated += outcome.plannerStepsCreated || 0;
+        if (outcome.outcome === SCHEDULER_OUTCOME.WAITING) waiting = true;
+      }
       totalSkipped += Number(planning?.skipped?.length || 0);
       recordPlanningReasons(planning?.skipped);
       if (!planning || planning.ok === false || !Array.isArray(planning.degraded)) {
@@ -2109,15 +2155,19 @@ async function runRecurringCreatorWork({
       creatorIssues.push({ work: "creator_planning", reason: error?.code || "creator_planning_exception", error: String(error?.message || error) });
     }
 
-    if (fullPlanningDue) try {
+    if (fullPlanningDue || (nextDailyCatalogAt && nextDailyCatalogAt <= baseNow)) try {
       const { ensureDailyVaultIntelligenceCycle } = require("./vault-intelligence-daily-service");
       const daily = await ensureDailyVaultIntelligenceCycle({
         db,
         agencyId: creator.agencyId,
         creatorId: creator.id,
-        now,
+        now: baseNow,
       });
-      const dailyOutcome = normalizeSchedulerDecision(daily, { requireOk: true });
+      const dailyOutcome = normalizeSchedulerDecision(daily, { requireOk: true, createdWhen: schedulerCreated(daily?.created) });
+      nextDailyCatalogAt = daily?.nextCatalogAt ? new Date(daily.nextCatalogAt) : null;
+      if (!(nextDailyCatalogAt > baseNow)) nextDailyCatalogAt = null;
+      jobsCreated += Number(daily?.created || 0);
+      if (dailyOutcome.outcome === SCHEDULER_OUTCOME.WAITING) waiting = true;
       if (dailyOutcome.created) dailyCyclesStarted += 1;
       else dailyCyclesSkipped += 1;
       if (!dailyOutcome.ok) creatorIssues.push({ work: "daily_vault_intelligence", reason: dailyOutcome.reason, failures: dailyOutcome.failures });
@@ -2157,18 +2207,20 @@ async function runRecurringCreatorWork({
     const derivedAttemptCompleted = planning?.ok === true
       && SUBSCRIBER_DERIVED_PLANNERS.every(work => planning.outcomes?.some(outcome => outcome.work === work && outcome.ok));
     const derivedGeneration = derivedAttemptCompleted ? subscriberGeneration : lastSubscriberDerivedGeneration;
-    const hourlyRunAt = new Date((fullPlanningDue ? new Date(baseNow) : lastFullPlanningAt).getTime() + RECURRING_INTERVAL_MS);
+    const hourlyRunAt = new Date((fullPlanningDue ? baseNow : lastFullPlanningAt).getTime() + RECURRING_INTERVAL_MS);
     const nextRunAt = new Date(Math.min(hourlyRunAt.getTime(),
+      nextDailyCatalogAt?.getTime() ?? Infinity,
       collectorRetryAt ? collectorRetryAt.getTime() : Infinity,
-      subscriberPlanningDue && !derivedAttemptCompleted ? new Date(baseNow).getTime() + 60_000 : Infinity));
+      subscriberPlanningDue && !derivedAttemptCompleted ? baseNow.getTime() + 60_000 : Infinity));
     const released = await yieldDomainWorkClaim({
       db,
       item,
       ownerToken: claim.ownerToken,
       availableAt: nextRunAt,
       preserveProgressOnNewerRevision: true,
-      progressCursor: { ...(item.progressCursor || {}), lastPlanningCycleAt: new Date(baseNow).toISOString(), nextPlanningCycleAt: nextRunAt.toISOString(),
-        lastFullPlanningAt: (fullPlanningDue ? new Date(baseNow) : lastFullPlanningAt).toISOString(),
+      progressCursor: { ...(item.progressCursor || {}), lastPlanningCycleAt: baseNow.toISOString(), nextPlanningCycleAt: nextRunAt.toISOString(),
+        lastFullPlanningAt: (fullPlanningDue ? baseNow : lastFullPlanningAt).toISOString(),
+        nextDailyCatalogAt: nextDailyCatalogAt?.toISOString() || null,
         lastSubscriberDerivedGeneration: derivedGeneration },
       fallbackNow: now,
     }).catch(() => ({ yielded: false, lost: true }));
@@ -2177,13 +2229,18 @@ async function runRecurringCreatorWork({
   }
 
   const ok = totalDegraded === 0 && lostOwnership === 0;
+  // Keep the legacy work signal (including Automation); only jobsCreated is
+  // a count of inserted JobInstance rows.
+  const totalCreated = jobsCreated + plannerStepsCreated;
   return {
     ok,
-    outcome: ok ? (creatorsScanned ? SCHEDULER_OUTCOME.NOOP : SCHEDULER_OUTCOME.WAITING) : SCHEDULER_OUTCOME.DEGRADED,
+    outcome: schedulerOutcome({ ok, created: totalCreated, waiting: waiting || !creatorsScanned || yieldedForBudget > 0 }),
     reason: ok ? (claim?.skipped ? claim.reason : null) : (totalDegraded ? "derived_planning_degraded" : "domain_work_lease_lost"),
     creatorsScanned,
     pages: items.length ? 1 : 0,
     totalCreated,
+    jobsCreated,
+    plannerStepsCreated,
     totalSkipped,
     totalDegraded,
     planningReasons,
@@ -2265,6 +2322,8 @@ async function runRecurringSweepInternal() {
       creatorsScanned: 0,
       pages: 0,
       totalCreated: 0,
+      jobsCreated: 0,
+      plannerStepsCreated: 0,
       totalSkipped: 0,
       totalDegraded: 1,
       degradedCreators: [],
@@ -2275,7 +2334,8 @@ async function runRecurringSweepInternal() {
   const {
     creatorsScanned,
     pages: creatorPages,
-    totalCreated,
+    jobsCreated,
+    plannerStepsCreated,
     totalSkipped,
     totalDegraded,
     degradedCreators,
@@ -2321,7 +2381,7 @@ async function runRecurringSweepInternal() {
 
   const elapsed = Date.now() - startedAt;
   console.log(
-    `[scheduler] sweep done in ${elapsed}ms — creators=${creatorsScanned}, pages=${creatorPages}, jobs created=${totalCreated}, skipped=${totalSkipped}, degraded=${totalDegraded}, daily started=${dailyCyclesStarted}, daily skipped=${dailyCyclesSkipped}; skip reasons=${JSON.stringify(planningReasons)}; blocked collectors=${JSON.stringify(blockedCollectors)}`
+    `[scheduler] sweep done in ${elapsed}ms — creators=${creatorsScanned}, pages=${creatorPages}, jobs created=${jobsCreated}, delivery planner steps=${plannerStepsCreated}, skipped=${totalSkipped}, degraded=${totalDegraded}, daily started=${dailyCyclesStarted}, daily skipped=${dailyCyclesSkipped}; skip reasons=${JSON.stringify(planningReasons)}; blocked collectors=${JSON.stringify(blockedCollectors)}`
   );
 
   const components = { recurringCreatorWork, capacityProjection, retention, billingRenewals, billingExpiry };
@@ -2340,13 +2400,14 @@ async function runRecurringSweepInternal() {
 
   return {
     ok,
-    outcome: ok ? SCHEDULER_OUTCOME.NOOP : SCHEDULER_OUTCOME.DEGRADED,
+    outcome: ok ? recurringCreatorWork.outcome : SCHEDULER_OUTCOME.DEGRADED,
     reason: ok ? null : degradedComponents[0]?.reason || "recurring_sweep_degraded",
     degradedComponents,
     durationMs: elapsed,
     creatorsScanned,
     creatorPages,
-    jobsCreated: totalCreated,
+    jobsCreated,
+    plannerStepsCreated,
     jobsSkipped: totalSkipped,
     jobsDegraded: totalDegraded,
     degradedCreators,
@@ -2363,7 +2424,7 @@ async function runRecurringSweepInternal() {
 
 async function runRecurringSweep() {
   if (recurringSweepPromise) {
-    return { ok: true, skipped: true, reason: "local_overlap" };
+    return { ok: true, skipped: true, reason: "local_overlap", outcome: SCHEDULER_OUTCOME.WAITING, jobsCreated: 0, plannerStepsCreated: 0 };
   }
   recurringSchedulerHealth = { ...recurringSchedulerHealth, lastStartedAt: new Date().toISOString() };
   recurringSweepPromise = runRecurringSweepInternal();

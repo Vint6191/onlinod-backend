@@ -413,7 +413,7 @@ test("scanner read never equates Job DONE with a proven notification source boun
 });
 
 test("scanner read scopes every audit query to the current generation and hides the same job's retired sync", async () => {
-  const job = manualJob({ status: "CLAIMED", completedAt: null, progress: { current: 12 },
+  const job = manualJob({ status: "CLAIMED", leaseUntil: new Date(Date.now() + 60000), completedAt: null, progress: { current: 12 },
     params: { notificationMode: "full", ...notificationCommand("current-generation", "full") },
     continuation: { driverPhase: "execute", jobContinuation: { fromId: "current-cursor" } },
   });
@@ -485,7 +485,7 @@ test("manual START adopts an already running automatic initial FULL instead of c
   syncState = null;
   const automatic = manualJob({
     id: "automatic-initial-full",
-    status: "CLAIMED",
+    status: "CLAIMED", leaseUntil: new Date("2026-08-07T12:01:00.000Z"),
     params: { notificationMode: "full", analyticsSyncKind: "initial", analyticsSyncVersion: 1, ...notificationCommand("scan-run-auto-full", "full") },
   });
   const db = { jobInstance: { async findMany() { return [automatic]; } } };
@@ -516,7 +516,7 @@ test("manual START fences a legacy no-mode automatic FULL after verified baselin
   syncState = { normalizerVersion: "notification-source-v3", fullBackfillVerifiedAt: new Date("2026-08-01T00:00:00.000Z"), headNotificationId: "known-head" };
   const automatic = manualJob({
     id: "automatic-legacy-no-mode",
-    status: "CLAIMED",
+    status: "CLAIMED", leaseUntil: new Date("2026-08-07T12:01:00.000Z"),
     params: { reason: "legacy_pre_mode_build" },
   });
   let cancelled = null;

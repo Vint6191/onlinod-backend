@@ -144,12 +144,15 @@ test("A20.2 stale manual FAILED cannot override newer automatic COMPLETE coverag
   assert.equal(result.coverageMatchesManualGeneration, false);
 });
 
-test("A20.2 superseded manual generation exposes current automatic RUNNING generation", async () => {
+test("A20.2 superseded manual generation exposes current automatic RUNNING generation", async t => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-09-19T13:00:00Z") });
   const manual = manualJob({ status: "DONE", runId: "manual-run-old" });
   const state = coverageState("auto-run-queued", { fanValueCoverageSourceJobId: "auto-job-running" });
+  const current = automaticJob({ id: "auto-job-running", status: "CLAIMED", runId: "auto-run-queued" });
+  current.leaseUntil = new Date("2026-09-19T13:01:00Z");
   const db = dbForReader({
     manualJobs: [manual], states: [state, state],
-    jobsById: { "auto-job-running": automaticJob({ id: "auto-job-running", status: "CLAIMED", runId: "auto-run-queued" }) },
+    jobsById: { "auto-job-running": current },
   });
   const result = await readManualCampaignScan({ db, creator });
   assert.equal(result.status, "RUNNING");

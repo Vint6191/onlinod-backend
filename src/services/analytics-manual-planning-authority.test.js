@@ -73,6 +73,7 @@ test.beforeEach(() => { scheduled = []; repairs = []; });
 
 test("manual Financial start adopts an already active automatic collector job", async () => {
   const auto = activeAuto("financial_transactions_scan", "CLAIMED");
+  auto.leaseUntil = new Date("2026-09-08T21:01:00.000Z");
   const db = {
     jobInstance: { async findMany() { return [auto]; } },
   };
@@ -80,6 +81,12 @@ test("manual Financial start adopts an already active automatic collector job", 
   assert.equal(result.action, "already_running");
   assert.equal(result.job.id, auto.id);
   assert.equal(scheduled.length, 0, "manual start must not create a second provider traversal beside automatic work");
+  delete auto.leaseUntil;
+  const expired = await startManualFinancialTransactionScan({ db, creator, now: new Date("2026-09-08T21:00:00.000Z") });
+  assert.equal(expired.action, "awaiting_recovery");
+  assert.equal(expired.jobId, auto.id);
+  assert.equal(expired.active, false);
+  assert.equal(scheduled.length, 0, "a missing lease must preserve the same job without a second traversal");
 });
 
 test("manual Campaign start adopts an already queued automatic collector job", async () => {

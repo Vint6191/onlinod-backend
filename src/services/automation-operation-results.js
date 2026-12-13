@@ -69,9 +69,27 @@ function singleResult(p, value) {
     code: validCode(code) ? code : "no_eligible_candidates" };
 }
 
+function isDiscovery(p) {
+  return p?.family === "automation_plan" && ["likes_discover","sfs_discover"].includes(p.operation);
+}
+
+// One immutable row per affected job. Deferred targets have no job ID and
+// therefore their count is deliberately outside the job row totals.
+function discoveryRows(value) {
+  function row(job, created) {
+    return { id: job.id, jobId: job.id, runId:job.runId, batchIndex:job.batchIndex, batchSize:job.batchSize,
+      status:job.phase, retryAt:job.retryAt, code:created ? "scheduled" : job.reason || "already_running",
+      outcome:created ? "APPLIED" : "SKIPPED" };
+  }
+  const rows = [...value.jobs.map(job => row(job, true)), ...value.existingJobs.map(job => row(job, false))];
+  if (new Set(rows.map(job => job.id)).size !== rows.length) throw retryConflict();
+  return rows;
+}
+
 async function operationReference({ db, agencyId, creatorId, userId, commandId, p, value, base, window }) {
   const batch = p.operation === "retry_safe";
-  const rows = batch ? value.results : [singleResult(p, value)];
+  const discovery = isDiscovery(p);
+  const rows = discovery ? discoveryRows(value) : batch ? value.results : [singleResult(p, value)];
   const reasonCounts = Object.create(null);
   const counts = { applied: 0, skipped: 0, rejected: 0, unknown: 0 };
   for (const row of rows) {
@@ -87,14 +105,23 @@ async function operationReference({ db, agencyId, creatorId, userId, commandId, 
   if (p.operation === "cancel") outcome.canceled = counts.applied;
   if (p.operation === "release") outcome.released = counts.applied;
   if (batch) Object.assign(outcome, { moduleKey: p.input.moduleKey || null, remaining: value.remaining, hasMore: value.hasMore, nextCursor: value.hasMore ? token : null });
+  else if (discovery) {
+    Object.assign(outcome, { created:counts.applied > 0, createdCount:counts.applied, existingCount:counts.skipped,
+      delayedJobCount:value.delayedJobCount, delayedUntil:value.delayedUntil, deferredCount:value.deferredCount,
+      expiredJobCount:value.expiredJobCount,
+      reason:value.reason, retryAt:value.retryAt, runId:value.runId || null });
+    if (p.operation === "sfs_discover" && rows.length) outcome.job = {id:rows[0].id, status:rows[0].status};
+  }
   else Object.assign(outcome, { status: rows[0].status, duplicate: !!value.duplicate,
     ...(rows[0].deliveryId ? { deliveryId: rows[0].deliveryId } : {}) });
-  if (!tooLarge({ ...outcome, results: rows })) outcome.results = rows;
+  const list = discovery ? "jobs" : "results";
+  if (!tooLarge({ ...outcome, [list]:rows })) outcome[list] = rows;
   else outcome.detailsAvailable = true;
   if (tooLarge(outcome)) throw conflict("OPERATION_RECEIPT_LIMIT", "Operation summary exceeds limit", 413);
   const ref = { outcome };
   if (batch || outcome.detailsAvailable) {
     const series = window?.series || token;
+    if (discovery) ref.series = series;
     const common = { agencyId, userId, targetId: creatorId, fingerprint: series, status: "COMMITTED" };
     // Internal fragments have their own key namespace, distinct from a replayable
     // command. Each stores only an allowed row result, never a delivery payload.
@@ -119,11 +146,11 @@ async function readResults(db, agencyId, userId, { creatorId, commandId, offset 
   const outcome = receipt?.reference?.humanReference?.outcome;
   if (!receipt || receipt.agencyId !== agencyId || receipt.userId !== userId || receipt.targetId !== creatorId ||
       receipt.action !== "operation.control" || receipt.status !== "COMMITTED" || outcome?.commandId !== commandId ||
-      !["automation_candidate", "automation_delivery"].includes(outcome.family))
+      (!["automation_candidate", "automation_delivery"].includes(outcome.family) && !isDiscovery(outcome)))
     throw conflict("OPERATION_RESULTS_NOT_FOUND", "Results unavailable", 404);
   const total = outcome.requested;
   const end = Math.min(offset + limit, total);
-  let results = outcome.results?.slice(offset, end) || [];
+  let results = (isDiscovery(outcome) ? outcome.jobs : outcome.results)?.slice(offset, end) || [];
   if (outcome.detailsAvailable && offset < end) {
     const ids = Array.from({length: end - offset}, (_, i) => rowId(receipt.reference.humanReference.series, token, offset + i));
     const rows = await db.managementCommandReceipt.findMany({
@@ -137,4 +164,4 @@ async function readResults(db, agencyId, userId, { creatorId, commandId, offset 
   return { ok: true, commandId, results, offset, total, nextOffset: end < total ? end : null };
 }
 
-module.exports = { retryWindow, operationReference, readResults, singleResult };
+module.exports = { retryWindow, operationReference, readResults, singleResult, isDiscovery };

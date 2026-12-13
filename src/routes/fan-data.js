@@ -29,7 +29,9 @@ router.post("/current", async (req, res) => {
     const creator = await requireProductCreator(req, creatorId);
     const ids = boundedFanIds(req.body?.onlyFansUserIds ?? [], "FAN_DATA_CURRENT_REQUEST_TOO_LARGE");
     const items = await readFanCurrent(prisma, { agencyId: creator.agencyId, creatorId: creator.id, onlyFansUserIds: ids });
-    return res.json({ ok: true, creatorId: creator.id, items });
+    // Stamp this exact page after the read. Client wall time cannot date an observation.
+    const serverNow = await dbAuthorityNow({ db: prisma });
+    return res.json({ ok: true, creatorId: creator.id, serverNow: serverNow.toISOString(), items });
   } catch (error) {
     console.error("[fan-data/current] failed:", error);
     return res.status(Number(error?.status) || 500).json({ ok: false, code: error?.code || "FAN_DATA_CURRENT_FAILED", error: error?.message || "Fan data read failed" });
@@ -129,8 +131,10 @@ router.post("/refresh", async (req, res) => {
     return res.json({ ok: true, creatorId: creator.id, fanIds: ids, decision });
   } catch (error) {
     if (error?.code === "FAN_DATA_REFRESH_BACKLOG_FULL") {
+      // The relative delay remains binding if the optional display clock is unavailable.
+      const serverNow = await dbAuthorityNow({ db: prisma }).catch(() => null);
       res.set("Retry-After", "30");
-      return res.status(503).json({ ok: false, code: error.code, error: "Fan refresh queue is full; retry later", retryable: true, retryAfterMs: 30_000 });
+      return res.status(503).json({ ok: false, code: error.code, error: "Fan refresh queue is full; retry later", retryable: true, retryAfterMs: 30_000, serverNow: serverNow?.toISOString() ?? null });
     }
     console.error("[fan-data/refresh] failed:", error);
     return res.status(Number(error?.status) || 500).json({ ok: false, code: error?.code || "FAN_DATA_REFRESH_FAILED", error: error?.message || "Fan data refresh scheduling failed" });

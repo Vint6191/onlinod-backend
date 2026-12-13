@@ -59,6 +59,10 @@ function fakeDb(moneyState = { available: true, pending: false }) {
       return 1;
     },
     async $queryRawUnsafe(sql, ...params) {
+      if (sql === 'SELECT clock_timestamp() AS "authorityNow"') {
+        assert.equal(params.length, 0);
+        return [{ authorityNow: new Date("2026-12-13T12:00:00Z") }];
+      }
       if (sql.includes('FROM "VaultCatalogOwner"')) {
         assert.match(sql, /WHERE "agencyId"=\$1 AND "creatorId"=\$2/);
         assert.deepEqual(params, ["agency-1", "creator-1"]);

@@ -127,7 +127,7 @@ test("INT5.9A-10 explicit manual FULL immediately invalidates an active provider
   const now = new Date("2026-09-19T00:30:00.000Z");
   const active = {
     id: "reuse-active", creatorId: "creator-1", agencyId: "agency-1", jobKey: "fetch_campaigns",
-    status: "CLAIMED", priority: 50, createdAt: new Date("2026-09-19T00:00:00.000Z"),
+    status: "CLAIMED", leaseUntil: new Date(+now + 60000), priority: 50, createdAt: new Date("2026-09-19T00:00:00.000Z"),
     params: {
       campaignDirectoryReuseVersion: 1,
       campaignDirectoryReuseSourceValidationVersion: 1, campaignDirectoryReuseGeneration: "directory-g1",

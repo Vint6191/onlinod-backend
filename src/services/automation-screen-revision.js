@@ -66,58 +66,28 @@ async function readRetryPage(db, agencyId, creatorId, moduleKey, cursor, userId)
   }
 }
 
-const discoveryCount = value => Number.isSafeInteger(value) && value >= 0 ? value : 0;
-function confirmedDiscovery(job) {
-  const raw = job?.result?.coverage;
-  if (!raw || !["PARTIAL", "DONE", "FAILED"].includes(job.status)) return null;
-  return {
-    total: discoveryCount(raw.total), confirmed: discoveryCount(raw.confirmed),
-    partial: discoveryCount(raw.partial), failed: discoveryCount(raw.failed),
-    retryAt: raw.retryAt && Number.isFinite(Date.parse(raw.retryAt)) ? stamp(raw.retryAt) : null,
-    reason: /^[a-zA-Z_0-9]{1,80}$/.test(raw.reason || "") ? raw.reason : null,
-  };
-}
+const { dbAuthorityNow } = require("./db-time-authority-service");
+const { runView } = require("./discovery-run");
 
 async function discoveryJob(db, agencyId, creatorId, operation) {
-  // A target scan belongs to a running SFS episode, never to the directory
-  // search. One cannot mask the other's failed coverage or authorize its retry.
   const sfs = operation === "sfs_discover";
   const where = { agencyId, creatorId, jobKey: sfs ? SFS_DISCOVERY_JOB_KEY : LIKES_DISCOVERY_JOB_KEY };
-  const latest = await db.jobInstance.findFirst({
-    where, orderBy: [{ createdAt:"desc" }, {id:"desc"}],
-    select: { id:true, jobKey:true, status:true, progress:true, lastError:true, createdAt:true, completedAt:true,
-      updatedAt:true, params:true, result:true },
-  });
+  const select = { id:true, jobKey:true, status:true, nextRunAt:true, leaseUntil:true, leaseRevision:true,
+    createdAt:true, completedAt:true, updatedAt:true, params:true, result:true, continuation:true, lastError:true };
+  const latest = await db.jobInstance.findFirst({ where, orderBy: [{createdAt:"desc"},{id:"desc"}], select });
   if (!latest) return null;
-  const { params, result, ...view } = latest;
-  const runId = params?.discoveryRunId;
-  const coverage = confirmedDiscovery(latest);
-  // Keep the displayed part's execution status intact. Do not lose the
-  // incomplete outcome of another part in this exact search. Never use the
-  // number of jobs as proof of the number of fetched targets.
-  let otherIncomplete = null;
-  if (!sfs && runId && params.batchCount > 1) {
-    const jobs = await db.jobInstance.findMany({
-      where: { ...where, params: { path: ["discoveryRunId"], equals: runId },
-        status: {in:["PARTIAL","FAILED"]}, id:{not:latest.id} },
-      select: { id:true, result:true, status:true, updatedAt:true },
-      orderBy: {id:"asc"}, take:Math.min(500,params.batchCount),
-    });
-    const parts = jobs.filter(j => j.id !== latest.id).map(j => ({id:j.id, status:j.status, updatedAt:stamp(j.updatedAt), coverage:confirmedDiscovery(j)}));
-    if (parts.length) {
-      const sum = key => parts.reduce((n,part) => n + (part.coverage?.[key] || 0), 0);
-      const deadlines = parts.map(part => part.coverage?.retryAt).filter(Boolean).sort();
-      otherIncomplete = { confirmed:sum("confirmed"), total:sum("total"), failed:sum("failed"),
-        partial:sum("partial"), retryAt:deadlines[0] || null, revision:digest(parts) };
-    }
-  }
-  return { ...view, coverage, otherIncomplete };
+  const runId = latest.params?.discoveryRunId;
+  const rows = !sfs && runId ? await db.jobInstance.findMany({
+    where: { ...where, params: { path:["discoveryRunId"], equals:runId } },
+    select, orderBy:{id:"asc"}, take:501, // cap 500 targets, one extra detects overflow
+  }) : [latest];
+  return runView(latest, rows, sfs, await dbAuthorityNow({ db, fallbackNow:new Date() }));
 }
 function discoveryScreen(creatorId, operation, job) {
   return observed("automation_plan", creatorId, {
     operation, jobId: job?.id ?? null, status: job?.status ?? null, updatedAt: stamp(job?.updatedAt),
     ...(job?.coverage ? { coverage: digest(job.coverage) } : {}),
-    ...(job?.otherIncomplete ? { incomplete:job.otherIncomplete.revision } : {}),
+    ...(job?.runRevision ? { runRevision:job.runRevision } : {}),
   });
 }
 function publication(state) {

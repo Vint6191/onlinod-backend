@@ -24,14 +24,21 @@ test("device heartbeat stamps WorkerDevice and DeviceCreatorBinding freshness fr
 });
 
 test("Analytics manual worker availability never derives freshness from process Date.now", () => {
-  for (const rel of [
-    "services/financial-transaction-scan-control-service.js",
-    "services/campaign-scan-control-service.js",
-    "services/notification-scan-control-service.js",
+  for (const [rel, readName] of [
+    ["services/financial-transaction-scan-control-service.js","readManualFinancialTransactionScan"],
+    ["services/campaign-scan-control-service.js","readManualCampaignScan"],
+    ["services/notification-scan-control-service.js","readManualNotificationScan"],
   ]) {
     const source = read(rel);
+    const reader = functionSlice(source, readName);
+    // Lease and device freshness must be measured at the same database instant.
+    assert.match(reader, /const observedAt = await dbAuthorityNow\(\{ db[, }]/);
+    assert.match(reader, /await countOnlineBindings\(db, creator, observedAt\)/);
+    assert.match(reader, /deriveJobPhase\([^;]*?, observedAt\)/);
+    assert.doesNotMatch(reader, /Date\.now\(\)/);
     const block = functionSlice(source, "countOnlineBindings");
-    assert.match(block, /dbAuthorityNow/);
+    assert.match(block, /countOnlineBindings\(db, creator, authorityNow\)/);
+    assert.doesNotMatch(block, /dbAuthorityNow|new Date\(\)/);
     assert.match(block, /capabilityFreshnessWindow\(authorityNow, 2 \* 60 \* 1000\)/);
     assert.match(block, /lastSeenAt: freshnessWindow/);
     assert.doesNotMatch(block, /Date\.now\(\)/);
