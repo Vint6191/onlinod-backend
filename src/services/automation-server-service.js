@@ -406,6 +406,47 @@ function creatorTaskWhere({ agencyId, creatorId, id = null, clientId = null, typ
   return where;
 }
 
+// id and clientId each have a unique index, but neither index covers the
+// other namespace. Resolve both before checking kind or accepting a new row.
+function identityConflict() {
+  return automationTaskError("AUTOMATION_TASK_ID_CONFLICT", "Template identity conflicts with an existing task. Reload the list.");
+}
+
+async function resolveTaskIdentity(db, { agencyId, creatorId: canonicalAccountId, type, id, clientId, creating = false }) {
+  const keys = [...new Set([id, clientId].map(value => String(value ?? "").trim()).filter(Boolean))];
+  if (!keys.length) return null;
+  if (keys.some(key => key.length > 120)) throw identityConflict();
+  const aliases = keys.flatMap(key => [{ id: key }, { clientId: key }]);
+  const row = await db.automationTask.findFirst({ where: { agencyId, creatorId: canonicalAccountId, OR: aliases } });
+  if (!row) {
+    // A direct create cannot turn an existing foreign alias into a local key.
+    if (creating && canonicalAccountId && await db.automationTask.findFirst({ where: { agencyId, OR: aliases }, select: { id: true } }))
+      throw identityConflict();
+    return null;
+  }
+  if ((type && row.type !== type) || keys.some(key => key !== row.id && key !== row.clientId)) throw identityConflict();
+  // Check the reverse associations as well. An OR findFirst alone could
+  // arbitrarily choose an owner when a legacy clientId is someone else's id.
+  if (row.clientId !== row.id) {
+    const reverse = [{ clientId: row.id }];
+    if (row.clientId) reverse.push({ id: row.clientId });
+    if (await db.automationTask.findFirst({ where: { agencyId, OR: reverse }, select: { id: true } })) throw identityConflict();
+  }
+  return row;
+}
+
+function checkTemplateVersion(row, expected) {
+  if (expected === undefined) return;
+  if ((row?.id ?? null) !== expected.id || (row?.updatedAt?.toISOString() ?? null) !== expected.updatedAt)
+    throw automationTaskError("AUTOMATION_TEMPLATE_VERSION_CONFLICT", "Template changed. Reload before editing.");
+}
+
+function taskWriteWhere(row) {
+  const {agencyId} = row;
+  return { ...creatorTaskWhere({ agencyId, creatorId: row.creatorId, id: row.id, type: row.type }),
+    creatorId: row.creatorId ?? null, updatedAt: row.updatedAt };
+}
+
 // Direct product routes enter the same creator fence as human commands.
 // Inside an admitted human command db is already the transaction client.
 async function runTemplateWrite(db, agencyId, creatorId, write) {
@@ -415,8 +456,11 @@ async function runTemplateWrite(db, agencyId, creatorId, write) {
   }, { timeout: 30_000 });
 }
 
-async function updateTaskWithFence({ db = prisma, where, data, notFoundCode = "AUTOMATION_TASK_NOT_FOUND" }) {
-  const existing = await db.automationTask.findFirst({ where });
+async function updateTaskWithFence({ db = prisma, existing, data, notFoundCode = "AUTOMATION_TASK_NOT_FOUND" }) {
+  const where = taskWriteWhere(existing);
+  if (data.type !== undefined && data.type !== existing.type) throw identityConflict();
+  // Editing via the server id preserves the original public id.
+  if (data.clientId !== undefined) data.clientId = existing.clientId;
   const withdrawal = await require("./automation-withdrawal-service").withdrawTemplate(db, existing, data);
   // A second edit in the same millisecond must still invalidate the old CAS.
   if (existing?.updatedAt) data.updatedAt = new Date(Math.max(Date.now(), existing.updatedAt.getTime() + 1));
@@ -432,22 +476,25 @@ async function updateTaskWithFence({ db = prisma, where, data, notFoundCode = "A
   if (Number(result?.count || 0) !== 1) {
     throw automationTaskError(notFoundCode, "Automation task is outside the current creator boundary or no longer exists", 409);
   }
-  return { ok: true, item: await db.automationTask.findFirst({ where }), withdrawal };
+  const item = await db.automationTask.findFirst({ where: { ...where, updatedAt: data.updatedAt } });
+  if (!item) throw identityConflict();
+  return { ok: true, item, withdrawal };
 }
 
-async function upsertTask({ agencyId, userId, input = {}, expectedCreatorId = null, db = prisma }) {
+async function upsertTask({ agencyId, userId, input = {}, expectedCreatorId = null, expectedVersion, db = prisma }) {
   const requestedCreatorId = clean(input.creatorId || input.accountId, 100);
   const canonicalCreatorId = clean(expectedCreatorId || requestedCreatorId, 100);
   if (expectedCreatorId && requestedCreatorId && requestedCreatorId !== canonicalCreatorId) {
     throw automationTaskError("AUTOMATION_TASK_CREATOR_MISMATCH", "Automation task creator does not match the validated creator", 409);
   }
   if (canonicalCreatorId && typeof db.$transaction === "function") {
-    return runTemplateWrite(db, agencyId, canonicalCreatorId, tx => upsertTask({ agencyId, userId, input, expectedCreatorId, db: tx }));
+    return runTemplateWrite(db, agencyId, canonicalCreatorId, tx => upsertTask({ agencyId, userId, input, expectedCreatorId, expectedVersion, db: tx }));
   }
   if (canonicalCreatorId) await sharedRequireCreator(db, agencyId, canonicalCreatorId);
 
-  const rawId = clean(input.id || input.taskId, 120);
-  const clientId = clean(input.clientId || input.id, 120);
+  const existing = await resolveTaskIdentity(db, { agencyId, creatorId: canonicalCreatorId || null,
+    type: normalizeTaskType(input.type), id: input.id || input.taskId, clientId: input.clientId, creating: true });
+  checkTemplateVersion(existing, expectedVersion);
   const canonicalInput = canonicalCreatorId
     ? { ...input, creatorId: canonicalCreatorId, accountId: canonicalCreatorId, clientId: input.clientId || input.id }
     : { ...input, clientId: input.clientId || input.id };
@@ -458,33 +505,8 @@ async function upsertTask({ agencyId, userId, input = {}, expectedCreatorId = nu
   delete update.agencyId;
   delete update.createdByUserId;
 
-  if (rawId && !rawId.startsWith("bump_") && !rawId.startsWith("local") && !rawId.startsWith("tmp")) {
-    const existingById = await db.automationTask.findFirst({ where: { id: rawId, agencyId }, select: { id: true, creatorId: true } });
-    if (existingById) {
-      if (canonicalCreatorId && String(existingById.creatorId || "") !== canonicalCreatorId) {
-        throw automationTaskError("AUTOMATION_TASK_CREATOR_MISMATCH", "Automation task id belongs to another creator", 409);
-      }
-      const where = creatorTaskWhere({ agencyId, creatorId: canonicalCreatorId || existingById.creatorId, id: existingById.id });
-      return updateTaskWithFence({ db, where, data: update, notFoundCode: "AUTOMATION_TASK_CREATOR_MISMATCH" });
-    }
-  }
-
-  if (clientId) {
-    const scopedWhere = creatorTaskWhere({ agencyId, creatorId: canonicalCreatorId, clientId });
-    const existingScoped = await db.automationTask.findFirst({ where: scopedWhere, select: { id: true, creatorId: true } });
-    if (existingScoped) {
-      const where = creatorTaskWhere({ agencyId, creatorId: canonicalCreatorId || existingScoped.creatorId, id: existingScoped.id });
-      return updateTaskWithFence({ db, where, data: update, notFoundCode: "AUTOMATION_TASK_CREATOR_MISMATCH" });
-    } else {
-      const existingAgencyClient = await db.automationTask.findFirst({ where: { agencyId, clientId }, select: { id: true, creatorId: true } });
-      if (existingAgencyClient) {
-        if (canonicalCreatorId && String(existingAgencyClient.creatorId || "") !== canonicalCreatorId) {
-          throw automationTaskError("AUTOMATION_TASK_ID_CONFLICT", "Automation task clientId already belongs to another creator", 409);
-        }
-        const where = creatorTaskWhere({ agencyId, creatorId: canonicalCreatorId || existingAgencyClient.creatorId, id: existingAgencyClient.id });
-        return updateTaskWithFence({ db, where, data: update, notFoundCode: "AUTOMATION_TASK_ID_CONFLICT" });
-      }
-    }
+  if (existing) {
+    return updateTaskWithFence({ db, existing, data: update, notFoundCode: "AUTOMATION_TEMPLATE_VERSION_CONFLICT" });
   }
 
   try {
@@ -504,16 +526,19 @@ async function upsertTask({ agencyId, userId, input = {}, expectedCreatorId = nu
 }
 
 async function patchTask({ agencyId, userId, taskId, patch = {}, creatorId = null, db = prisma }) {
-  const id = clean(taskId, 120);
+  const id = taskId;
   const cid = clean(creatorId, 100);
   if (cid && typeof db.$transaction === "function") {
     return runTemplateWrite(db, agencyId, cid, tx => patchTask({ agencyId, userId, taskId, patch, creatorId, db: tx }));
   }
-  const existing = await db.automationTask.findFirst({ where: { id, agencyId } });
+  const existing = await resolveTaskIdentity(db, { agencyId, creatorId: cid || null, id });
   if (!existing) throw automationTaskError("AUTOMATION_TASK_NOT_FOUND", "Automation task not found", 404);
   if (existing.creatorId && (!cid || String(existing.creatorId) !== cid)) {
     throw automationTaskError("AUTOMATION_TASK_CREATOR_MISMATCH", "Creator-owned task requires its canonical creator boundary", 409);
   }
+  if ((patch.type !== undefined && normalizeTaskType(patch.type) !== existing.type) ||
+      [patch.id, patch.clientId].some(key => key !== undefined && key !== existing.id && key !== existing.clientId))
+    throw identityConflict();
   const data = normalizeTaskInput(patch, { agencyId, userId, patch: true, existingType: existing.type });
   if (data.enabled === true || data.status === "active") normalizeConfiguredMoney(data.config ?? existing.config);
   delete data.agencyId;
@@ -525,23 +550,23 @@ async function patchTask({ agencyId, userId, taskId, patch = {}, creatorId = nul
     if (requested) await requireCreator(agencyId, requested);
     data.creatorId = requested || null;
   }
-  const where = creatorTaskWhere({ agencyId, creatorId: existing.creatorId || null, id: existing.id });
-  return updateTaskWithFence({ db, where, data, notFoundCode: "AUTOMATION_TASK_CREATOR_MISMATCH" });
+  return updateTaskWithFence({ db, existing, data, notFoundCode: "AUTOMATION_TASK_CREATOR_MISMATCH" });
 }
 
-async function trashTask({ agencyId, userId, taskId, creatorId = null, permanent = false, db = prisma }) {
-  const id = clean(taskId, 120);
+async function trashTask({ agencyId, userId, taskId, creatorId = null, permanent = false, expectedVersion, db = prisma }) {
+  const id = taskId;
   const cid = clean(creatorId, 100);
   if (cid && typeof db.$transaction === "function") {
-    return runTemplateWrite(db, agencyId, cid, tx => trashTask({ agencyId, userId, taskId, creatorId, permanent, db: tx }));
+    return runTemplateWrite(db, agencyId, cid, tx => trashTask({ agencyId, userId, taskId, creatorId, permanent, expectedVersion, db: tx }));
   }
-  const existing = await db.automationTask.findFirst({ where: { id, agencyId } });
+  const existing = await resolveTaskIdentity(db, { agencyId, creatorId: cid || null, id });
+  checkTemplateVersion(existing, expectedVersion);
   if (!existing) throw automationTaskError("AUTOMATION_TASK_NOT_FOUND", "Automation task not found", 404);
   if (existing.creatorId && (!cid || String(existing.creatorId) !== cid)) {
     throw automationTaskError("AUTOMATION_TASK_CREATOR_MISMATCH", "Creator-owned task is outside the requested creator boundary", 409);
   }
-  const where = creatorTaskWhere({ agencyId, creatorId: existing.creatorId || null, id: existing.id });
   if (permanent) {
+    const where = taskWriteWhere(existing);
     const deleted = await db.automationTask.deleteMany({ where });
     if (Number(deleted?.count || 0) !== 1) throw automationTaskError("AUTOMATION_TASK_CREATOR_MISMATCH", "Automation task delete lost creator authority", 409);
     const withdrawal = await require("./automation-withdrawal-service").withdrawTemplate(db, existing, null);
@@ -550,7 +575,7 @@ async function trashTask({ agencyId, userId, taskId, creatorId = null, permanent
   const deletedAt = new Date();
   const meta = toPlainObject(existing.metadata);
   return updateTaskWithFence({ db,
-    where,
+    existing,
     notFoundCode: "AUTOMATION_TASK_CREATOR_MISMATCH",
     data: {
       status: "deleted",
@@ -567,13 +592,14 @@ async function trashTask({ agencyId, userId, taskId, creatorId = null, permanent
   });
 }
 
-async function restoreTask({ agencyId, userId, taskId, creatorId = null, db = prisma }) {
-  const id = clean(taskId, 120);
+async function restoreTask({ agencyId, userId, taskId, creatorId = null, expectedVersion, db = prisma }) {
+  const id = taskId;
   const cid = clean(creatorId, 100);
   if (cid && typeof db.$transaction === "function") {
-    return runTemplateWrite(db, agencyId, cid, tx => restoreTask({ agencyId, userId, taskId, creatorId, db: tx }));
+    return runTemplateWrite(db, agencyId, cid, tx => restoreTask({ agencyId, userId, taskId, creatorId, expectedVersion, db: tx }));
   }
-  const existing = await db.automationTask.findFirst({ where: { id, agencyId } });
+  const existing = await resolveTaskIdentity(db, { agencyId, creatorId: cid || null, id });
+  checkTemplateVersion(existing, expectedVersion);
   if (!existing) throw automationTaskError("AUTOMATION_TASK_NOT_FOUND", "Automation task not found", 404);
   normalizeConfiguredMoney(existing.config);
   if (existing.creatorId && (!cid || String(existing.creatorId) !== cid)) {
@@ -583,9 +609,8 @@ async function restoreTask({ agencyId, userId, taskId, creatorId = null, db = pr
   delete meta.trashedAt;
   delete meta.purgeAfter;
   delete meta.trashRetentionDays;
-  const where = creatorTaskWhere({ agencyId, creatorId: existing.creatorId || null, id: existing.id });
   return updateTaskWithFence({ db,
-    where,
+    existing,
     notFoundCode: "AUTOMATION_TASK_CREATOR_MISMATCH",
     data: { enabled: false, status: "active", deletedAt: null, metadata: cleanJsonForPrisma(meta), updatedByUserId: userId || null },
   });
@@ -622,14 +647,16 @@ async function saveBump({ agencyId, userId, accountId, input = {} }) {
   const canonicalAccountId = clean(accountId, 100);
   const taskInput = normalizeBumpToTask({ ...(input || {}), creatorId: canonicalAccountId, accountId: canonicalAccountId }, canonicalAccountId);
   await assertReusableBumpMediaAllowed({ agencyId, creatorId: canonicalAccountId, media: taskInput.config?.media, db: prisma });
-  const result = await upsertTask({ agencyId, userId, input: taskInput, expectedCreatorId: canonicalAccountId });
+  const result = await upsertTask({ agencyId, userId,
+    input: { ...taskInput, id: input.id || taskInput.id, clientId: input.clientId || taskInput.clientId },
+    expectedCreatorId: canonicalAccountId });
   return { ok: true, accountId: String(accountId || taskInput.creatorId || ""), withdrawal: result.withdrawal, item: taskToBump(result.item), task: result.item };
 }
 
 async function trashBump({ agencyId, userId, accountId, bumpId, permanent = false, restore = false }) {
-  const id = clean(bumpId, 120);
+  const id = bumpId;
   const canonicalAccountId = clean(accountId, 100);
-  let task = await prisma.automationTask.findFirst({ where: { agencyId, creatorId: canonicalAccountId, OR: [{ id }, { clientId: id }], type: "bump_online" } });
+  const task = await resolveTaskIdentity(prisma, { agencyId, creatorId: canonicalAccountId, id, type: "bump_online" });
   if (!task) {
     const err = new Error("Bump template not found");
     err.status = 404;
@@ -640,9 +667,10 @@ async function trashBump({ agencyId, userId, accountId, bumpId, permanent = fals
     const cfg = toPlainObject(task.config);
     await assertReusableBumpMediaAllowed({ agencyId, creatorId: canonicalAccountId, media: cfg.media || cfg.mediaFiles, db: prisma });
   }
+  const expectedVersion = { id: task.id, updatedAt: task.updatedAt.toISOString() };
   const result = restore
-    ? await restoreTask({ agencyId, userId, taskId: task.id, creatorId: canonicalAccountId })
-    : await trashTask({ agencyId, userId, taskId: task.id, creatorId: canonicalAccountId, permanent });
+    ? await restoreTask({ agencyId, userId, taskId: task.id, creatorId: canonicalAccountId, expectedVersion })
+    : await trashTask({ agencyId, userId, taskId: task.id, creatorId: canonicalAccountId, permanent, expectedVersion });
   const items = accountId ? (await listBumps({ agencyId, creatorId: accountId, query: { includeTrash: true } })).items : [];
   return { ok: true, accountId: String(accountId || task.creatorId || ""), withdrawal: result.withdrawal, item: result.item ? taskToBump(result.item) : null, items };
 }
@@ -725,14 +753,16 @@ async function listSfsComments({ agencyId, creatorId, query = {} }) {
 async function saveSfsComment({ agencyId, userId, accountId, input = {} }) {
   const canonicalAccountId = clean(accountId, 100);
   const taskInput = normalizeSfsCommentToTask({ ...(input || {}), creatorId: canonicalAccountId, accountId: canonicalAccountId }, canonicalAccountId);
-  const result = await upsertTask({ agencyId, userId, input: taskInput, expectedCreatorId: canonicalAccountId });
+  const result = await upsertTask({ agencyId, userId,
+    input: { ...taskInput, id: input.id || taskInput.id, clientId: input.clientId || taskInput.clientId },
+    expectedCreatorId: canonicalAccountId });
   return { ok: true, accountId: String(accountId || taskInput.creatorId || ""), withdrawal: result.withdrawal, item: taskToSfsComment(result.item), task: result.item };
 }
 
 async function trashSfsComment({ agencyId, userId, accountId, templateId, permanent = false, restore = false }) {
-  const id = clean(templateId, 120);
+  const id = templateId;
   const canonicalAccountId = clean(accountId, 100);
-  let task = await prisma.automationTask.findFirst({ where: { agencyId, creatorId: canonicalAccountId, OR: [{ id }, { clientId: id }], type: "sfs_comment" } });
+  const task = await resolveTaskIdentity(prisma, { agencyId, creatorId: canonicalAccountId, id, type: "sfs_comment" });
   if (!task) {
     const err = new Error("SFS comment template not found");
     err.status = 404;
@@ -743,9 +773,10 @@ async function trashSfsComment({ agencyId, userId, accountId, templateId, perman
     const cfg = toPlainObject(task.config);
     await assertReusableBumpMediaAllowed({ agencyId, creatorId: canonicalAccountId, media: cfg.media || cfg.mediaFiles, db: prisma });
   }
+  const expectedVersion = { id: task.id, updatedAt: task.updatedAt.toISOString() };
   const result = restore
-    ? await restoreTask({ agencyId, userId, taskId: task.id, creatorId: canonicalAccountId })
-    : await trashTask({ agencyId, userId, taskId: task.id, creatorId: canonicalAccountId, permanent });
+    ? await restoreTask({ agencyId, userId, taskId: task.id, creatorId: canonicalAccountId, expectedVersion })
+    : await trashTask({ agencyId, userId, taskId: task.id, creatorId: canonicalAccountId, permanent, expectedVersion });
   const items = accountId ? (await listSfsComments({ agencyId, creatorId: accountId, query: { includeTrash: true } })).items : [];
   return { ok: true, accountId: String(accountId || task.creatorId || ""), withdrawal: result.withdrawal, item: result.item ? taskToSfsComment(result.item) : null, items };
 }
@@ -1034,6 +1065,7 @@ async function listEvents({ agencyId, query = {} }) {
 }
 
 module.exports = {
+  resolveTaskIdentity, checkTemplateVersion,
   listTasks,
   upsertTask,
   patchTask,

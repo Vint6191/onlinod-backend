@@ -146,6 +146,19 @@ test("Closure4 real FollowBack and Follow Automation planning paths survive a qu
   const fx = driverContractFake();
   const db = {
     ...fx.db,
+    async $queryRawUnsafe(sql, ...args) {
+      const authorityNow = new Date();
+      const periodStart = new Date(authorityNow);
+      periodStart.setUTCHours(0, 0, 0, 0);
+      if (sql.includes('clock_timestamp() AS "authorityNow"')) return [{ authorityNow }];
+      if (sql.startsWith('SELECT * FROM "AutomationDailyQuotaCalendar"')) {
+        assert.equal(args[0], "agency-1");
+        return [{ agencyId: args[0], timezone: "UTC", periodStart, windowStart: periodStart,
+          periodEnd: new Date(periodStart.getTime() + 86_400_000) }];
+      }
+      if (sql.startsWith("SELECT (date_trunc('month'")) return [{ start: new Date(periodStart.setUTCDate(1)) }];
+      return fx.db.$queryRawUnsafe(sql, ...args);
+    },
     $transaction: fn => fn({ ...db, $transaction: undefined }),
     subscriberDirectoryState: { findFirst: async () => ({ currentRunId: "snapshot-1" }) },
     subscriberScanItem: { findMany: async () => [] },

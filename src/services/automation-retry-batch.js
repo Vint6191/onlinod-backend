@@ -24,6 +24,8 @@ function rowResult(row, outcome, code, reason = code, status = row.status) {
 function classifyRetry(row, value) {
   const d = value?.delivery;
   if (d?.id !== row.id || !value.ok) throw retryConflict();
+  if (["fan_daily_limit", "daily_limit"].includes(value.skippedReason) && d.status === row.status)
+    return rowResult(row, "SKIPPED", value.skippedReason);
   if (!value.duplicate && d.status === "QUEUED") {
     return rowResult(row, "APPLIED", "queued", "queued", d.status);
   }
@@ -34,10 +36,8 @@ function classifyRetry(row, value) {
   throw retryConflict();
 }
 
-// The normal Follow Back retry owner does not check the candidate until claim.
-// Do not let an earlier failed episode occupy a newer owner's active-target
-// slot just because its updatedAt/id sorted first. A single legacy delivery
-// can still be requeued without an imported candidate, as before NOD_258.
+// The batch owns only cross-row ambiguity. The single-row path rechecks
+// ownership and a possible NOD_257 handoff under the same creator fence.
 async function followBackDecisions(db, agencyId, creatorId, rows) {
   const byFan = new Map();
   const decisions = new Map();
@@ -61,8 +61,11 @@ async function followBackDecisions(db, agencyId, creatorId, rows) {
     const candidate = owners.get(fanId);
     const generation = candidate?.generation ?? Math.max(...group.map(r => r.generation));
     const ambiguous = !candidate?.latestDeliveryId && group.filter(r => r.generation === generation).length > 1;
+    // A predecessor selected for retry in this very page cannot also be
+    // treated as closed for a NOD_257 handoff. Decide before the first write.
+    const retryingOwner = group.some(row => row.id === candidate?.latestDeliveryId && row.generation === generation);
     for (const row of group) {
-      const stale = generation !== row.generation || (candidate?.latestDeliveryId && candidate.latestDeliveryId !== row.id);
+      const stale = generation !== row.generation || (retryingOwner && row.id !== candidate.latestDeliveryId);
       const reason = stale ? "stale_candidate" : candidate?.blocked ? "blocked" : candidate?.ignored ? "ignored"
         : ambiguous ? "ambiguous_target" : null;
       if (reason) decisions.set(row.id, rowResult(row, "REJECTED", "DELIVERY_UNSAFE_RETRY", reason));

@@ -2,6 +2,8 @@
 const { inheritSchedulerFailureCauses } = require("./scheduler-failure-cause");
 
 const prisma = require("../prisma");
+const { readAutomationDay, followDailyFilter, followBudgetWait } = require("./automation-daily-quota-service");
+const { dbAuthorityNow } = require("./db-time-authority-service");
 const { readSubscriberConsumerPage } = require("./fan-consumer-cursor-service");
 const { assertAutomationDeliveryAdoption } = require("./automation-delivery-adoption-guard");
 const {
@@ -36,8 +38,6 @@ const { followCandidateScope, followCandidateOwnerWhere, ownsFollowCandidate, lo
 
 function object(value) { return value && typeof value === "object" && !Array.isArray(value) ? value : {}; }
 function clean(value, max = 500) { const text = String(value ?? "").trim(); return text ? text.slice(0, max) : null; }
-function dayStart(date = new Date()) { const out = new Date(date); out.setHours(0, 0, 0, 0); return out; }
-function monthStart(date = new Date()) { return new Date(date.getFullYear(), date.getMonth(), 1); }
 function randomBetween(min, max) {
   const lo = Math.max(0, Math.floor(Number(min) || 0));
   const hi = Math.max(lo, Math.floor(Number(max) || lo));
@@ -234,11 +234,10 @@ async function planFollowAutomationLocked({ db, agencyId, creatorId, userId, fan
   if (!settings.refollowEnabled) return { ok: true, creatorId, source, summary: { scanned: 0, created: 0, existing: 0, skipped: { refollow_disabled: 1 } } };
   const directory = await db.subscriberDirectoryState.findFirst({ where: { agencyId, creatorId, status: "READY" } });
   if (!directory?.currentRunId) throw Object.assign(new Error("Subscriber snapshot is not ready"), { code: "snapshot_not_ready", status: 409 });
-  const now = new Date();
+  const day = await readAutomationDay({db, agencyId});
+  const { now } = day;
   const [completedToday, activeCycles] = await Promise.all([
-    db.automationDelivery.count({
-      where: { agencyId, creatorId, moduleKey: FOLLOW_AUTOMATION_MODULE_KEY, actionType: FOLLOW_FAN_ACTION_TYPE, status: "COMPLETED", finishedAt: { gte: dayStart(now) } },
-    }),
+    db.automationDelivery.count({where: followDailyFilter({agencyId,creatorId,moduleKey:"follow",day})}),
     db.followAutomationCandidate.count({
       where: { agencyId, creatorId, phase: { in: ["UNFOLLOW", "FOLLOW", "RECOVERY"] } },
     }),
@@ -318,7 +317,9 @@ async function planFollowAutomationLocked({ db, agencyId, creatorId, userId, fan
         });
         continue;
       }
+      const pacing = {};
       const notBefore = await nextAutomationWriteSlot({
+        pacing,
         db, agencyId, creatorId, actionType: UNFOLLOW_FAN_ACTION_TYPE,
         workspaceSettings: control.workspace.settings, actionSettings: settings, now,
       });
@@ -329,6 +330,7 @@ async function planFollowAutomationLocked({ db, agencyId, creatorId, userId, fan
             targetId: candidate.fanId, fanId: candidate.fanId, dialogId: candidate.dialogId,
             idempotencyKey, generation, priority: fanId ? Math.max(100, priority) : priority,
             payload: {
+              pacing,
               fanId: candidate.fanId, username: candidate.username, displayName: candidate.displayName,
               snapshotRunId: candidate.snapshotRunId, source, recovery: false, refollowGeneration: generation,
             },
@@ -457,13 +459,8 @@ async function validateFollowAutomationDelivery({ delivery, control, now = new D
       } : {}),
     };
   }
-  const completedToday = await db.automationDelivery.count({
-    where: {
-      agencyId: delivery.agencyId, creatorId: delivery.creatorId, moduleKey: FOLLOW_AUTOMATION_MODULE_KEY,
-      actionType: FOLLOW_FAN_ACTION_TYPE, status: "COMPLETED", finishedAt: { gte: dayStart(now) }, id: { not: delivery.id },
-    },
-  });
-  if (completedToday >= settings.dailyLimit) return { ok: false, terminal: false, code: "daily_limit", retryAt: future(24 * 60 * 60_000, dayStart(now)) };
+  const wait = await followBudgetWait({ db, delivery, settings });
+  if (wait) return wait;
   return {
     ok: true,
     candidate,
@@ -478,6 +475,7 @@ async function finalizeFollowAutomationSuccess({ delivery, outcomeCode, result =
   const fanId = delivery.targetId || delivery.fanId;
   const candidate = await lockFollowCandidate(db, followCandidateScope(delivery));
   if (!ownsFollowCandidate(candidate, delivery)) return { projectionApplied: false, reason: "stale_owner" };
+  now = await dbAuthorityNow({db, fallbackNow:now});
   const confirmed = await db.automationDelivery.findUnique({ where: { id: delivery.id } });
   if (!confirmed || confirmed.status !== "COMPLETED" || !ownsFollowCandidate(candidate, confirmed)) {
     return { projectionApplied: false, reason: "source_not_confirmed" };
@@ -485,12 +483,13 @@ async function finalizeFollowAutomationSuccess({ delivery, outcomeCode, result =
   if (delivery.actionType === UNFOLLOW_FAN_ACTION_TYPE) {
     const control = await getAutomationControlSnapshot({ agencyId: delivery.agencyId, creatorId: delivery.creatorId, db });
     const settings = normalizeFollowAutomationSettings(control.modules.follow.settings);
-    const baseSlot = await nextAutomationWriteSlot({
-      db, agencyId: delivery.agencyId, creatorId: delivery.creatorId, actionType: FOLLOW_FAN_ACTION_TYPE,
-      workspaceSettings: control.workspace.settings, actionSettings: settings, now,
-    });
+    const pacing = {};
     const pauseMs = randomBetween(settings.refollowPauseMinMs, settings.refollowPauseMaxMs);
-    const notBefore = new Date(Math.max(baseSlot.getTime(), now.getTime() + pauseMs));
+    const notBefore = await nextAutomationWriteSlot({
+      db, agencyId: delivery.agencyId, creatorId: delivery.creatorId, actionType: FOLLOW_FAN_ACTION_TYPE,
+      workspaceSettings: control.workspace.settings, actionSettings: settings, now, pacing, recovery: true,
+      minAt: new Date(now.getTime() + pauseMs),
+    });
     const idempotencyKey = refollowFollowKey({ creatorId: delivery.creatorId, fanId, generation: delivery.generation });
     let follow;
     try {
@@ -515,7 +514,7 @@ async function finalizeFollowAutomationSuccess({ delivery, outcomeCode, result =
           actionType: FOLLOW_FAN_ACTION_TYPE, targetId: fanId, fanId, dialogId: delivery.dialogId,
           idempotencyKey, generation: delivery.generation, priority: Math.max(110, delivery.priority),
           payload: {
-            fanId, sourceDeliveryId: delivery.id, source: object(delivery.payload).source || "refollow_saga",
+            pacing, fanId, sourceDeliveryId: delivery.id, source: object(delivery.payload).source || "refollow_saga",
             recovery: true, refollowGeneration: delivery.generation, snapshotRunId: candidate.snapshotRunId,
           },
           status: "QUEUED", scheduledAt: now, notBefore,
@@ -688,7 +687,8 @@ async function listFollowAutomation({ agencyId, creatorId, search = "", state = 
       { displayName: { contains: text, mode: "insensitive" } },
     ] } : {}),
   };
-  const now = new Date();
+  const day = await readAutomationDay({ db, agencyId });
+  const { now } = day;
   const [items, count, readyDevices, metrics] = await Promise.all([
     db.followAutomationCandidate.findMany({ where, orderBy: [{ updatedAt: "desc" }, { discoveredAt: "desc" }], skip, take }),
     db.followAutomationCandidate.count({ where }),
@@ -703,8 +703,8 @@ async function listFollowAutomation({ agencyId, creatorId, search = "", state = 
       db.followAutomationCandidate.count({ where: { agencyId, creatorId, state: "RETURNED" } }),
       db.followAutomationCandidate.count({ where: { agencyId, creatorId, state: "RECOVERY_REQUIRED" } }),
       db.automationDelivery.count({ where: { agencyId, creatorId, moduleKey: FOLLOW_AUTOMATION_MODULE_KEY, status: "FAILED" } }),
-      db.automationDelivery.count({ where: { agencyId, creatorId, moduleKey: FOLLOW_AUTOMATION_MODULE_KEY, actionType: FOLLOW_FAN_ACTION_TYPE, status: "COMPLETED", finishedAt: { gte: dayStart(now) } } }),
-      db.automationDelivery.count({ where: { agencyId, creatorId, moduleKey: FOLLOW_AUTOMATION_MODULE_KEY, actionType: FOLLOW_FAN_ACTION_TYPE, status: "COMPLETED", finishedAt: { gte: monthStart(now) } } }),
+      db.automationDelivery.count({ where: followDailyFilter({ agencyId, creatorId, moduleKey: "follow", day }) }),
+      db.automationDelivery.count({ where: followDailyFilter({ agencyId, creatorId, moduleKey: "follow", day, month: true }) }),
     ]),
   ]);
   const currentRows = await readFanCurrent(db, {

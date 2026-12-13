@@ -278,6 +278,6 @@ test("INT4.3B SFS exact field fence and refresh are wired through claim/validate
   assert.match(source, /scheduleValidationFanRefresh\(delivery, validation, "validate"\)/);
   assert.match(source, /scheduleValidationFanRefresh\(delivery, validation, "retry", db\)/);
   assert.match(prepare, /validationActionError\(delivery, validation, "SFS_VALIDATION_FAILED"/);
-  assert.match(prepare, /\["already_followed", "sfs_comments_disabled", "sfs_comment_likes_disabled", "template_disabled", "template_unavailable"\]\.includes\(validation\.code\)\) error\.sfsTerminal/);
+  assert.match(prepare, /\["already_followed", "sfs_comments_disabled", "sfs_comment_likes_disabled", "template_disabled", "template_unavailable",\s+"template_repeat_forbidden", "template_predecessor_pending"\]\.includes\(validation\.code\)\) error\.sfsTerminal/);
   assert.match(prepare, /applySfsValidationTransition\(error\.sfsTerminal\.delivery/);
 });

@@ -2,6 +2,7 @@
 const { inheritSchedulerFailureCauses } = require("./scheduler-failure-cause");
 
 const prisma = require("../prisma");
+const { readAutomationDay, followDailyFilter } = require("./automation-daily-quota-service");
 const { readPublishedSubscriberDirectory } = require("./published-subscriber-summary");
 const { readSubscriberConsumerPage } = require("./fan-consumer-cursor-service");
 const { assertAutomationDeliveryAdoption } = require("./automation-delivery-adoption-guard");
@@ -27,11 +28,10 @@ const {
 } = require("./fan-current-consumer-service");
 
 const FOLLOW_BACK_ACTION_TYPE = "FOLLOW_BACK";
+const followBackTarget = require("./follow-back-target-service");
 const ACTIVE_DELIVERY_STATUSES = [...ACTIVE_WRITE_WORKFLOW_STATUSES];
 
 function clean(value, max = 500) { const text = String(value ?? "").trim(); return text ? text.slice(0, max) : null; }
-function dayStart(date = new Date()) { const out = new Date(date); out.setHours(0, 0, 0, 0); return out; }
-function monthStart(date = new Date()) { return new Date(date.getFullYear(), date.getMonth(), 1); }
 
 async function projectFollowBackProjectionChunk({ db = prisma, agencyId, creatorId, runId, itemIds = [], now = new Date() }) {
   const ids = [...new Set((Array.isArray(itemIds) ? itemIds : []).map((value) => clean(value, 180)).filter(Boolean))].slice(0, 500);
@@ -203,14 +203,10 @@ async function planFollowBackLocked({ db, agencyId, creatorId, userId, fanId = n
   const state = await db.subscriberDirectoryState.findFirst({ where: { agencyId, creatorId, status: "READY" } });
   if (!state?.currentRunId) throw Object.assign(new Error("Subscriber snapshot is not ready"), { code: "snapshot_not_ready", status: 409 });
 
-  const today = dayStart();
+  const day = await readAutomationDay({db, agencyId});
+  const { now } = day;
   const [completedToday, activeCount] = await Promise.all([
-    db.automationDelivery.count({
-      where: {
-        agencyId, creatorId, moduleKey: FOLLOW_BACK_MODULE_KEY, actionType: FOLLOW_BACK_ACTION_TYPE,
-        status: "COMPLETED", finishedAt: { gte: today },
-      },
-    }),
+    db.automationDelivery.count({where: followDailyFilter({agencyId,creatorId,moduleKey:"follow_back",day})}),
     db.automationDelivery.count({
       where: { agencyId, creatorId, moduleKey: FOLLOW_BACK_MODULE_KEY, actionType: FOLLOW_BACK_ACTION_TYPE, status: { in: ACTIVE_DELIVERY_STATUSES } },
     }),
@@ -226,7 +222,7 @@ async function planFollowBackLocked({ db, agencyId, creatorId, userId, fanId = n
       ignored: false,
       state: { not: "STALE" },
       generation: { lte: 1 },
-      OR: [{ cooldownUntil: null }, { cooldownUntil: { lte: new Date() } }],
+      OR: [{ cooldownUntil: null }, { cooldownUntil: { lte: now } }],
     }),
   };
 
@@ -264,7 +260,7 @@ async function planFollowBackLocked({ db, agencyId, creatorId, userId, fanId = n
 
     for (const candidate of candidates) {
       const current = currentByFan.get(String(candidate.fanId || "")) || null;
-      const eligibility = evaluateFollowBackCurrent(candidate, current, settings);
+      const eligibility = evaluateFollowBackCurrent(candidate, current, settings, now);
       if (!eligibility.eligible) {
         skip(eligibility.code);
         if (eligibility.refreshRequired === true && candidate.fanId && refreshFanIds.size < 500) refreshFanIds.add(String(candidate.fanId));
@@ -285,27 +281,27 @@ async function planFollowBackLocked({ db, agencyId, creatorId, userId, fanId = n
         continue;
       }
       if (capacity <= 0) { skip("daily_limit"); continue; }
-      const active = await db.automationDelivery.findFirst({
-        where: {
-          agencyId, creatorId, moduleKey: FOLLOW_BACK_MODULE_KEY, actionType: FOLLOW_BACK_ACTION_TYPE,
-          targetId: candidate.fanId, status: { in: ACTIVE_DELIVERY_STATUSES },
-        },
-        select: { id: true },
-      });
+      const active = await followBackTarget.otherTarget(db, { agencyId, creatorId, targetId: candidate.fanId });
       if (active) { summary.existing += 1; skip("active_delivery"); continue; }
 
       const idempotencyKey = `follow_back:${creatorId}:${candidate.fanId}:${candidate.generation}`;
       const existing = assertAutomationDeliveryAdoption(await db.automationDelivery.findUnique({ where: { idempotencyKey } }), { agencyId, creatorId, moduleKey: FOLLOW_BACK_MODULE_KEY, actionType: FOLLOW_BACK_ACTION_TYPE });
       if (existing) {
         summary.existing += 1;
-        await db.followBackCandidate.update({
-          where: { id: candidate.id },
+        const denied = await followBackTarget.ownerReason(db,existing,candidate);
+        if (denied) { skip(denied); continue; }
+        const changed = await db.followBackCandidate.updateMany({
+          where: { id: candidate.id, generation:candidate.generation, latestDeliveryId:candidate.latestDeliveryId,
+            blocked:false, ignored:false, snapshotRunId:candidate.snapshotRunId },
           data: { latestDeliveryId: existing.id, latestActionType: existing.actionType, latestStatus: existing.status, latestError: existing.failureCode },
         });
+        if (!changed.count) skip("stale_candidate");
         continue;
       }
 
+      const pacing = {};
       const notBefore = await nextAutomationWriteSlot({
+        pacing, now,
         db,
         agencyId,
         creatorId,
@@ -328,6 +324,7 @@ async function planFollowBackLocked({ db, agencyId, creatorId, userId, fanId = n
             generation: candidate.generation,
             priority: fanId ? Math.max(100, priority) : priority,
             payload: {
+              pacing,
               fanId: candidate.fanId,
               username: candidate.username,
               displayName: candidate.displayName,
@@ -336,11 +333,11 @@ async function planFollowBackLocked({ db, agencyId, creatorId, userId, fanId = n
               source,
             },
             status: "QUEUED",
-            scheduledAt: new Date(),
+            scheduledAt: now,
             notBefore,
             maxAttempts: settings.maxAttempts,
             createdByUserId: userId || null,
-            result: { plannedBy: source, plannedAt: new Date().toISOString() },
+            result: { plannedBy: source, plannedAt: now.toISOString() },
           },
         });
         await db.followBackCandidate.update({
@@ -583,7 +580,8 @@ async function listFollowBack({ agencyId, creatorId, search = "", state = null, 
       { displayName: { contains: query, mode: "insensitive" } },
     ] } : {}),
   };
-  const now = new Date();
+  const day = await readAutomationDay({ db: prisma, agencyId });
+  const { now } = day;
   const control = await getAutomationControlSnapshot({ agencyId, creatorId });
   const settings = normalizeFollowBackSettings(control.modules.follow_back.settings);
   const [items, count, deliveriesByStatus, completedToday, completedMonth, workerCount, lastRun, allCandidates, totalEligible, alreadyFollowed] = await Promise.all([
@@ -595,10 +593,10 @@ async function listFollowBack({ agencyId, creatorId, search = "", state = null, 
       _count: { _all: true },
     }),
     prisma.automationDelivery.count({
-      where: { agencyId, creatorId, moduleKey: FOLLOW_BACK_MODULE_KEY, actionType: FOLLOW_BACK_ACTION_TYPE, status: "COMPLETED", finishedAt: { gte: dayStart(now) } },
+      where: followDailyFilter({ agencyId, creatorId, moduleKey: "follow_back", day }),
     }),
     prisma.automationDelivery.count({
-      where: { agencyId, creatorId, moduleKey: FOLLOW_BACK_MODULE_KEY, actionType: FOLLOW_BACK_ACTION_TYPE, status: "COMPLETED", finishedAt: { gte: monthStart(now) } },
+      where: followDailyFilter({ agencyId, creatorId, moduleKey: "follow_back", day, month: true }),
     }),
     sessionWriteWorkerCount({ agencyId, creatorId }),
     prisma.automationDelivery.findFirst({

@@ -1,5 +1,8 @@
 "use strict";
 const { activeTypeSql } = require("./follow-back-rules");
+const { readAutomationDay } = require("./automation-daily-quota-service");
+const { dbAuthorityNow } = require("./db-time-authority-service");
+const { likeDailyBalance, checkLikeDailyAdmission } = require("./likes-daily-admission");
 const { freshLikeWhere } = require("./automation-result-filters");
 
 const crypto = require("node:crypto");
@@ -47,8 +50,6 @@ function likeAgeCutoff(settings, now) {
 function likeContentTooOld(candidate, settings, now) {
   return !!candidate.publishedAt && candidate.publishedAt < likeAgeCutoff(settings, now);
 }
-function dayStart(date = new Date()) { const out = new Date(date); out.setHours(0, 0, 0, 0); return out; }
-function monthStart(date = new Date()) { return new Date(date.getFullYear(), date.getMonth(), 1); }
 function stableHash(value) { return crypto.createHash("sha256").update(JSON.stringify(value)).digest("hex").slice(0, 24); }
 function chunks(items, size) { const out = []; for (let i = 0; i < items.length; i += size) out.push(items.slice(i, i + size)); return out; }
 function shuffled(items) {
@@ -71,8 +72,8 @@ function roundRobin(groups) {
   }
   return out;
 }
-async function sessionWriteWorkerCount({ agencyId, creatorId, db = prisma }) {
-  const freshAfter = new Date(Date.now() - 2 * 60_000);
+async function sessionWriteWorkerCount({ agencyId, creatorId, now, db = prisma }) {
+  const freshAfter = new Date(now.getTime() - 2 * 60_000);
   return db.deviceCreatorBinding.count({
     where: { agencyId, creatorId, status: "ACTIVE", sessionWriteReady: true, lastSeenAt: { gte: freshAfter }, device: { lastSeenAt: { gte: freshAfter } } },
   });
@@ -119,8 +120,7 @@ async function currentSnapshot({ agencyId, creatorId, db = prisma }) {
   });
 }
 
-async function eligibleDiscoveryFans({ agencyId, creatorId, settings, snapshotRunId, fanIds = [], force = false, maxFans = 500, db = prisma }) {
-  const now = new Date();
+async function eligibleDiscoveryFans({ agencyId, creatorId, settings, now, snapshotRunId, fanIds = [], force = false, maxFans = 500, db = prisma }) {
   const freshnessCutoff = new Date(now.getTime() - settings.discoveryFreshnessHours * 60 * 60_000);
   const requested = [...new Set((Array.isArray(fanIds) ? fanIds : []).map((value) => clean(value, 160)).filter(Boolean))];
   const rows = await readSubscriberConsumerPage({ db, agencyId, creatorId, runId: snapshotRunId,
@@ -164,10 +164,11 @@ async function scheduleLikesDiscoveryLocked({ agencyId, creatorId, userId = null
   const settings = normalizeLikesSettings(control.modules.likes.settings);
   const snapshot = await currentSnapshot({ agencyId, creatorId, db });
   if (!snapshot?.currentRunId) return { ok: false, created: false, reason: "snapshot_not_ready", jobs: [] };
-  const fans = await eligibleDiscoveryFans({ agencyId, creatorId, settings, snapshotRunId: snapshot.currentRunId, fanIds, force, maxFans, db });
+  const now = await dbAuthorityNow({ db, fallbackNow: new Date() });
+  const fans = await eligibleDiscoveryFans({ agencyId, creatorId, settings, now, snapshotRunId: snapshot.currentRunId, fanIds, force, maxFans, db });
   if (!fans.length) return { ok: true, created: false, reason: "discovery_fresh_or_no_fans", jobs: [] };
   const batches = chunks(fans, settings.discoveryBatchSize);
-  const bucket = Math.floor(Date.now() / (15 * 60_000));
+  const bucket = Math.floor(now.getTime() / (15 * 60_000));
   const jobs = [];
   for (let index = 0; index < batches.length; index += 1) {
     const batch = batches[index];
@@ -181,7 +182,7 @@ async function scheduleLikesDiscoveryLocked({ agencyId, creatorId, userId = null
       batchIndex: index,
       batchCount: batches.length,
     };
-    const idempotencyKey = `likes_discovery:${creatorId}:${snapshot.currentRunId}:${stableHash(batch.map((fan) => fan.fanId))}:${force ? Date.now() : bucket}`;
+    const idempotencyKey = `likes_discovery:${creatorId}:${snapshot.currentRunId}:${stableHash(batch.map((fan) => fan.fanId))}:${force ? now.getTime() : bucket}`;
     const planned = await ensurePlannedJob({
       db,
       jobKey: LIKES_DISCOVERY_JOB_KEY,
@@ -191,8 +192,8 @@ async function scheduleLikesDiscoveryLocked({ agencyId, creatorId, userId = null
       idempotencyKey,
       params,
       priority,
-      scheduledAt: new Date(),
-      nextRunAt: new Date(),
+      scheduledAt: now,
+      nextRunAt: now,
       shouldResetExisting: (existing) => !["CLAIMED", "SCHEDULED"].includes(existing.status),
       protectedStatuses: ["CLAIMED"],
     });
@@ -214,7 +215,7 @@ async function applyLikesDiscoveryChunk({ db = prisma, job, chunkResult }) {
     const payload = object(chunkResult);
     const fan = object(payload.fan);
     const fanId = clean(fan.fanId, 160);
-    const now = dateOrNull(payload.observedAt) || new Date();
+    const now = await dbAuthorityNow({ db: tx, fallbackNow: new Date() });
     const snapshotRunId = clean(payload.snapshotRunId || object(job.params).snapshotRunId, 160);
     const snapshot = await currentSnapshot({ agencyId: job.agencyId, creatorId: job.creatorId, db: tx });
     if (snapshotRunId && snapshot?.currentRunId !== snapshotRunId) {
@@ -349,7 +350,7 @@ async function applyLikesDiscoveryCompletion({ job, result, db = prisma }) {
 async function recordLikesDiscoveryFailure({ job, error, db = prisma }) {
   if (!job?.creatorId || !job?.agencyId) return null;
   return withCreatorLock(db, job.agencyId, job.creatorId, async (tx) => {
-    const now = new Date();
+    const now = await dbAuthorityNow({ db: tx, fallbackNow: new Date() });
     const message = clean(error?.message || error, 2000) || "likes_discovery_failed";
     const failureCode = clean(error?.code, 120) || "likes_discovery_failed";
     const snapshotRunId = clean(object(job.params).snapshotRunId, 160);
@@ -399,16 +400,15 @@ async function planLikesLocked({ db, agencyId, creatorId, userId = null, candida
   const settings = normalizeLikesSettings(control.modules.likes.settings);
   const snapshot = await currentSnapshot({ agencyId, creatorId, db });
   if (!snapshot?.currentRunId) return { ok: false, created: false, reason: "snapshot_not_ready", planned: 0, skipped: {} };
-  const now = new Date();
-  const completedToday = await db.automationDelivery.count({
-    where: { agencyId, creatorId, moduleKey: LIKES_MODULE_KEY, ...freshLikeWhere(), finishedAt: { gte: dayStart(now) } },
-  });
-  const activeCount = await db.automationDelivery.count({
-    where: { agencyId, creatorId, moduleKey: LIKES_MODULE_KEY, actionType: LIKE_POST_ACTION_TYPE, status: { in: ACTIVE_DELIVERY_STATUSES } },
-  });
-  let capacity = Math.max(0, settings.dailyLimit - completedToday - activeCount);
-  if (!capacity) return { ok: true, created: false, reason: "daily_limit", planned: 0, skipped: { daily_limit: 1 } };
+  const day = await readAutomationDay({ db, agencyId });
+  const { now } = day;
+  const balance = await likeDailyBalance({ db, agencyId, creatorId, settings, day });
   const ids = [...new Set((Array.isArray(candidateIds) ? candidateIds : []).map((value) => clean(value, 160)).filter(Boolean))];
+  if (ids.length > 500) {
+    throw Object.assign(new Error("Можно выбрать до 500 публикаций"), { code: "LIKE_SELECTION_TOO_LARGE", status: 400 });
+  }
+  const { capacity } = balance;
+  if (!capacity && !ids.length) return { ok: true, created: false, reason: "daily_limit", planned: 0, skipped: { daily_limit: 1 } };
   const take = Math.min(500, Math.max(capacity * 4, 100));
   const findPage = ({ afterKey, take: pageSize }) => db.automationContentCandidate.findMany({
     where: {
@@ -418,7 +418,7 @@ async function planLikesLocked({ db, agencyId, creatorId, userId = null, candida
     },
     orderBy: { contentId: "asc" }, take: pageSize,
   });
-  const page = ids.length ? await findPage({ take }) : await readFanConsumerPage({ db, agencyId, creatorId,
+  const page = ids.length ? await findPage({ take: ids.length }) : await readFanConsumerPage({ db, agencyId, creatorId,
     runId: snapshot.currentRunId, consumerKey: "likes:planning", limit: take, findPage, keyOf: (row) => row.contentId, stableAcrossPublications: true });
   // Filter after bounded indexed enumeration, so an ineligible prefix cannot
   // force an unbounded scan or hide the rest of the current publication.
@@ -454,26 +454,40 @@ async function planLikesLocked({ db, agencyId, creatorId, userId = null, candida
     }
     currentEligible.push(candidate);
   }
-  let selected;
-  if (ids.length) {
-    selected = currentEligible.slice(0, capacity);
-  } else {
+  await balance.load(currentEligible.map(candidate => candidate.ownerFanId));
+  const targets = new Map();
+  let selected = currentEligible;
+  if (!ids.length) {
     const byFan = new Map();
     for (const candidate of currentEligible) {
+      const reason = balance.reason(candidate.ownerFanId);
+      if (reason) {
+        skipped[reason] = (skipped[reason] || 0) + 1;
+        continue;
+      }
       const list = byFan.get(candidate.ownerFanId) || [];
-      if (list.length < settings.postsPerFanMax) list.push(candidate);
+      list.push(candidate);
       byFan.set(candidate.ownerFanId, list);
     }
-    const minimum = Math.max(1, Math.min(settings.postsPerFanMin, settings.postsPerFanMax));
-    const maximum = Math.max(minimum, settings.postsPerFanMax);
-    const groups = [...byFan.values()].map((list) => {
-      const target = Math.min(list.length, crypto.randomInt(minimum, maximum + 1));
-      return shuffled(list).slice(0, target);
+    const groups = [...byFan.entries()].map(([fanId, list]) => {
+      const target = crypto.randomInt(settings.postsPerFanMin, settings.postsPerFanMax + 1);
+      targets.set(fanId, Math.min(target, balance.remaining(fanId)));
+      // Keep the previous first-choice order, then try the rest only if a
+      // selected post cannot be adopted (old owner, canceled or already done).
+      return shuffled(list.slice(0, settings.postsPerFanMax)).concat(list.slice(settings.postsPerFanMax));
     });
-    selected = roundRobin(groups).slice(0, capacity);
+    selected = roundRobin(groups);
   }
   let planned = 0;
   for (const candidate of selected) {
+    if (!ids.length && (!balance.capacity || !targets.get(candidate.ownerFanId))) continue;
+    // Explicit selections can include many posts by the same author. Only
+    // successful reservations reduce either balance inside this transaction.
+    const reason = balance.reason(candidate.ownerFanId);
+    if (reason) {
+      skipped[reason] = (skipped[reason] || 0) + 1;
+      continue;
+    }
     const idempotencyKey = likeDeliveryIdempotencyKey({ creatorId, contentId: candidate.contentId });
     const active = await db.automationDelivery.findFirst({
       where: { agencyId, creatorId, moduleKey: LIKES_MODULE_KEY, actionType: LIKE_POST_ACTION_TYPE, targetId: candidate.contentId, status: { in: ACTIVE_DELIVERY_STATUSES } },
@@ -483,6 +497,7 @@ async function planLikesLocked({ db, agencyId, creatorId, userId = null, candida
     if (!idempotencyKey) { skipped.invalid_target = (skipped.invalid_target || 0) + 1; continue; }
     const existing = assertAutomationDeliveryAdoption(await db.automationDelivery.findUnique({ where: { idempotencyKey } }), { agencyId, creatorId, moduleKey: LIKES_MODULE_KEY, actionType: LIKE_POST_ACTION_TYPE });
     if (existing && (deliveryRequiresReconciliation(existing) ||
+      existing.failureCode === "outcome_unresolved_do_not_retry" || existing.result?.outcomeState === "UNRESOLVED_DO_NOT_RETRY" ||
       (existing.status === "CANCELED" && existing.generation === candidate.generation && existing.failureCode === "canceled"))) {
       skipped.protected_delivery = (skipped.protected_delivery || 0) + 1;
       continue;
@@ -495,9 +510,10 @@ async function planLikesLocked({ db, agencyId, creatorId, userId = null, candida
       skipped.already_liked = (skipped.already_liked || 0) + 1;
       continue;
     }
+    const pacing = {};
     const notBefore = await nextAutomationWriteSlot({
       agencyId, creatorId, actionType: LIKE_POST_ACTION_TYPE, workspaceSettings: control.workspace.settings,
-      actionSettings: settings, now, db,
+      actionSettings: settings, now, db, pacing,
     });
     let delivery;
     if (existing && ["FAILED", "SKIPPED", "CANCELED"].includes(existing.status)) {
@@ -508,7 +524,8 @@ async function planLikesLocked({ db, agencyId, creatorId, userId = null, candida
           status: "QUEUED", priority, generation: candidate.generation, notBefore, failureCode: null, lastError: null, finishedAt: null,
           claimedByDeviceId: null, claimedAt: null, claimUntil: null, leaseTokenHash: null, leaseRevision: { increment: 1 },
           maxAttempts: settings.maxAttempts,
-          payload: { ...object(existing.payload), candidateId: candidate.id, postId: candidate.contentId, authorId: candidate.ownerFanId, source },
+          fanId: candidate.ownerFanId,
+          payload: { ...object(existing.payload), pacing, candidateId: candidate.id, postId: candidate.contentId, authorId: candidate.ownerFanId, source },
         },
       });
       if (!adopted.count) { skipped.stale_delivery = (skipped.stale_delivery || 0) + 1; continue; }
@@ -517,7 +534,7 @@ async function planLikesLocked({ db, agencyId, creatorId, userId = null, candida
       delivery = await db.automationDelivery.create({ data: {
         agencyId, creatorId, originKind: "AUTOMATION", moduleKey: LIKES_MODULE_KEY, actionType: LIKE_POST_ACTION_TYPE,
         targetId: candidate.contentId, fanId: candidate.ownerFanId, idempotencyKey, generation: candidate.generation,
-        priority, payload: { candidateId: candidate.id, postId: candidate.contentId, authorId: candidate.ownerFanId, source, manual },
+        priority, payload: { pacing, candidateId: candidate.id, postId: candidate.contentId, authorId: candidate.ownerFanId, source, manual },
         status: "QUEUED", scheduledAt: now, notBefore, maxAttempts: settings.maxAttempts, createdByUserId: userId,
       } });
     } else {
@@ -531,13 +548,16 @@ async function planLikesLocked({ db, agencyId, creatorId, userId = null, candida
     } });
     if (!changed.count) throw decisionChanged();
     planned += 1;
-    capacity -= 1;
-    if (!capacity) break;
+    balance.reserve(candidate.ownerFanId);
+    if (!ids.length) targets.set(candidate.ownerFanId, targets.get(candidate.ownerFanId) - 1);
   }
   return {
     ok: true,
     created: planned > 0,
-    reason: planned ? "planned" : "no_eligible_candidates",
+    // The module can already be full when a selection no longer resolves.
+    // Keep its reason without inventing a per-row skip for a missing post.
+    reason: planned ? "planned" : skipped.fan_daily_limit ? "fan_daily_limit"
+      : (skipped.daily_limit || !capacity) ? "daily_limit" : "no_eligible_candidates",
     planned,
     skipped,
     refreshFanIds: [...refreshFanIds].slice(0, 500),
@@ -617,8 +637,9 @@ async function ensureAutomaticLikes({ agencyId, creatorId, source = "automatic",
   return resolveAutomaticLikesResult({ discovery, planning });
 }
 
-async function validateLikeDelivery({ delivery, control, now = new Date(), db = prisma, forClaim = false, lockCandidate = false }) {
+async function validateLikeDelivery({ delivery, control, now, db = prisma, forClaim = false, lockCandidate = false }) {
   if (!delivery || delivery.moduleKey !== LIKES_MODULE_KEY || delivery.actionType !== LIKE_POST_ACTION_TYPE) return { ok: true };
+  now ??= await dbAuthorityNow({ db, fallbackNow: new Date() });
   if (lockCandidate) {
     await db.$queryRawUnsafe(`SELECT id FROM "AutomationContentCandidate"
       WHERE "agencyId"=$1 AND "creatorId"=$2 AND "contentType"='post' AND "contentId"=$3 FOR UPDATE`,
@@ -678,13 +699,11 @@ async function validateLikeCandidate({ delivery, candidate, observation, control
       } : {}),
     };
   }
-  const completedToday = await db.automationDelivery.count({
-    where: { agencyId: delivery.agencyId, creatorId: delivery.creatorId, moduleKey: LIKES_MODULE_KEY, ...freshLikeWhere(), finishedAt: { gte: dayStart(now) }, id: { not: delivery.id } },
+  const admission = await checkLikeDailyAdmission({
+    db, delivery, settings, fanId: candidate.ownerFanId,
+    retry: ["FAILED", "SKIPPED", "CANCELED", "PAUSED"].includes(delivery.status),
   });
-  if (completedToday >= settings.dailyLimit) {
-    const retryAt = new Date(dayStart(now)); retryAt.setDate(retryAt.getDate() + 1);
-    return { ok: false, terminal: false, code: "daily_limit", retryAt };
-  }
+  if (!admission.ok) return admission;
   return {
     ok: true,
     candidate,
@@ -777,7 +796,7 @@ async function listLikes({ agencyId, creatorId, search = "", state = null, offse
       { ownerFanId: { contains: query, mode: "insensitive" } },
     ] } : {}),
   };
-  const now = new Date();
+  const {now, start, end, monthStart} = await readAutomationDay({ db, agencyId });
   const [items, count, metrics, worker, lastJob] = await Promise.all([
     db.automationContentCandidate.findMany({ where, orderBy: [{ publishedAt: "desc" }, { discoveredAt: "desc" }], skip: offset, take: limit }),
     db.automationContentCandidate.count({ where }),
@@ -787,12 +806,12 @@ async function listLikes({ agencyId, creatorId, search = "", state = null, offse
       db.automationDelivery.count({ where: { agencyId, creatorId, moduleKey: LIKES_MODULE_KEY, status: "QUEUED" } }),
       db.automationDelivery.count({ where: { agencyId, creatorId, moduleKey: LIKES_MODULE_KEY, status: "CLAIMED" } }),
       db.automationDelivery.count({ where: { agencyId, creatorId, moduleKey: LIKES_MODULE_KEY, status: { in: ["RUNNING", "COMMITTING", "RECONCILE_REQUIRED"] } } }),
-      db.automationDelivery.count({ where: { agencyId, creatorId, moduleKey: LIKES_MODULE_KEY, ...freshLikeWhere(), finishedAt: { gte: dayStart(now) } } }),
-      db.automationDelivery.count({ where: { agencyId, creatorId, moduleKey: LIKES_MODULE_KEY, ...freshLikeWhere(), finishedAt: { gte: monthStart(now) } } }),
+      db.automationDelivery.count({ where: { agencyId, creatorId, moduleKey: LIKES_MODULE_KEY, originKind: "AUTOMATION", ...freshLikeWhere(), finishedAt: { gte: start, lt: end } } }),
+      db.automationDelivery.count({ where: { agencyId, creatorId, moduleKey: LIKES_MODULE_KEY, originKind: "AUTOMATION", ...freshLikeWhere(), finishedAt: { gte: monthStart, lt: end } } }),
       db.automationDelivery.count({ where: { agencyId, creatorId, moduleKey: LIKES_MODULE_KEY, status: "FAILED" } }),
       db.automationDelivery.count({ where: { agencyId, creatorId, moduleKey: LIKES_MODULE_KEY, status: "SKIPPED" } }),
     ]),
-    sessionWriteWorkerCount({ agencyId, creatorId, db }),
+    sessionWriteWorkerCount({ agencyId, creatorId, now, db }),
     db.jobInstance.findFirst({ where: { agencyId, creatorId, jobKey: LIKES_DISCOVERY_JOB_KEY }, orderBy: { createdAt: "desc" }, select: { id: true, status: true, progress: true, lastError: true, createdAt: true, completedAt: true } }),
   ]);
   const currentByFan = await readFanCurrentMap(db, {
@@ -896,6 +915,7 @@ module.exports = {
   scheduleLikesCurrentRefresh,
   ensureAutomaticLikes,
   validateLikeDelivery,
+  checkLikeDailyAdmission,
   likeContentTooOld,
   finalizeLikeSuccess,
   finalizeLikeFailure,

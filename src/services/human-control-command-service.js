@@ -118,19 +118,18 @@ async function apply(tx, agencyId, userId, member, c, context, deviceId) {
   }
   if (c.action === "automation.template") {
     const type = p.kind === "bump" ? "bump_online" : "sfs_comment";
-    const row = p.templateId
-      ? await tx.automationTask.findFirst({
-          where: { agencyId, creatorId: c.targetId, type, OR: [{ id: p.templateId }, { clientId: p.templateId }] },
-        })
-      : null;
-    if (
-      p.expectedTaskId
-        ? !row || row.id !== p.expectedTaskId || iso(row.updatedAt) !== p.expectedUpdatedAt
-        : Boolean(row) || p.expectedUpdatedAt !== null || p.operation !== "save"
-    )
-      throw fail("AUTOMATION_TEMPLATE_VERSION_CONFLICT", "Template changed; reload before editing");
     const templateId = p.templateId || `bump_${c.commandId}`;
+    const row = await templates.resolveTaskIdentity(tx, {
+      agencyId, creatorId: c.targetId, id: templateId, type, creating: p.operation === "save",
+    });
+    const expectedVersion = { id: p.expectedTaskId, updatedAt: p.expectedUpdatedAt };
+    templates.checkTemplateVersion(row, expectedVersion);
+    if (!row && p.operation !== "save")
+      throw fail("AUTOMATION_TEMPLATE_VERSION_CONFLICT", "Template changed. Reload before editing.");
     if (p.operation === "save") {
+      if (p.templateId && [p.input?.id, p.input?.clientId].some(id =>
+        id != null && id !== templateId && id !== row?.id && id !== row?.clientId))
+        throw fail("AUTOMATION_TASK_ID_CONFLICT", "Template references do not identify a single task.");
       const raw = {
         ...p.input,
         id: templateId,
@@ -150,7 +149,7 @@ async function apply(tx, agencyId, userId, member, c, context, deviceId) {
         media: input.config?.media,
         db: tx,
       });
-      value = await templates.upsertTask({ agencyId, userId, input, expectedCreatorId: c.targetId, db: tx });
+      value = await templates.upsertTask({ agencyId, userId, input, expectedCreatorId: c.targetId, expectedVersion, db: tx });
     } else {
       if (p.operation === "restore")
         await templates.assertReusableBumpMediaAllowed({
@@ -163,6 +162,7 @@ async function apply(tx, agencyId, userId, member, c, context, deviceId) {
         agencyId,
         userId,
         taskId: row.id,
+        expectedVersion,
         creatorId: c.targetId,
         permanent: p.operation === "delete",
         db: tx,
@@ -315,7 +315,7 @@ async function current(tx, agencyId, member, c, ref) {
     if (ref.humanReference.deleted)
       return { ok: true, accountId: c.targetId, creatorId: c.targetId, deleted: true, item: null, withdrawal };
     const row = await tx.automationTask.findFirst({
-      where: { agencyId, creatorId: c.targetId, id: ref.humanReference.taskId },
+      where: { agencyId, creatorId: c.targetId, id: ref.humanReference.taskId, type: p.kind === "bump" ? "bump_online" : "sfs_comment" },
     });
     return row
       ? {

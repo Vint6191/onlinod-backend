@@ -43,6 +43,8 @@ function singleResult(p, value) {
   if (["retry", "cancel", "release"].includes(operation)) {
     const d = value.delivery;
     if (!d?.id || !d.status || (i.deliveryId && i.deliveryId !== d.id)) throw retryConflict();
+    if (operation === "retry" && ["fan_daily_limit","daily_limit"].includes(value.skippedReason))
+      return { ...candidate, deliveryId:d.id, status:d.status, outcome:"SKIPPED", code:value.skippedReason };
     const next = operation === "cancel" ? "CANCELED" : "QUEUED";
     if (!value.duplicate && next !== d.status) throw retryConflict();
     const code = value.duplicate

@@ -14,7 +14,8 @@ const { readDailyQuota } = require("./automation-daily-quota-service");
 const { ensureBumpPotentialEffect, resolveBumpPotentialEffect, bumpPotentialEffectDeadline } = require("./bump-potential-effect-service");
 const { assertSubscriberPublicationIdle, validateSubscriberPublicationIdle } = require("./subscriber-publication-fence-service");
 const { PRECOMMIT_MUTABLE_STATUSES, ACTIVE_WRITE_WORKFLOW_STATUSES } = require("./automation-delivery-statuses");
-const { nextAutomationWriteSlot } = require("./automation-pacing-service");
+const { createAutomationWriteTimeline } = require("./automation-pacing-service");
+const { automationJobNumber } = require("./automation-settings-contract");
 const { classifyProgrammaticCustomMediaProvenance } = require("./custom-content-delivery-service");
 const {
   stableFingerprint,
@@ -75,7 +76,6 @@ function storedDuration(key, value, fallback) {
   return Number.isFinite(n) ? Math.max(rule.min, Math.min(rule.max, Math.floor(n))) : fallback ?? rule.default;
 }
 function date(value) { const d = value instanceof Date ? value : new Date(value || 0); return Number.isFinite(d.getTime()) ? d : null; }
-function dayStart(input = new Date()) { const out = new Date(input); out.setHours(0, 0, 0, 0); return out; }
 function sourceKey(value) { const key = clean(value, 80) || "manual"; return SOURCE_KEYS.has(key) ? key : "manual"; }
 function randomBetween(min, max) { if (max <= min) return min; return min + Math.floor(Math.random() * (max - min + 1)); }
 function sourcePriority(source, manual = false) {
@@ -293,9 +293,10 @@ async function planBumps({ agencyId, creatorId, userId = null, source = "manual"
     const quota = await readDailyQuota({ db: tx, agencyId, creatorId,
       quotaKind: "BUMPS_SEND", limit: settings.dailyLimit });
     let remaining = quota.planningRemaining;
-    let slot = await nextAutomationWriteSlot({
+    const now = new Date(quota.serverNow);
+    const timeline = await createAutomationWriteTimeline({
       agencyId, creatorId, actionType: SEND_ACTION,
-      workspaceSettings: control.workspace.settings, actionSettings: settings, now: new Date(), db: tx,
+      workspaceSettings: control.workspace.settings, actionSettings: settings, now, db: tx,
     });
     const planned = [];
     const skipped = [];
@@ -305,7 +306,7 @@ async function planBumps({ agencyId, creatorId, userId = null, source = "manual"
     for (const candidate of candidates) {
       if (remaining <= 0) { skipped.push({ fanId: candidate.fanId, code: "daily_limit" }); continue; }
       const current = currentByFan.get(String(candidate.fanId || "")) || null;
-      const currentDecision = validateBumpCurrentRelationship({ candidate, current, source: normalizedSource, now: new Date() });
+      const currentDecision = validateBumpCurrentRelationship({ candidate, current, source: normalizedSource, now });
       if (!currentDecision.ok) {
         skipped.push({ fanId: candidate.fanId, code: currentDecision.code });
         if (currentDecision.refreshRequired === true && candidate.fanId) {
@@ -317,7 +318,7 @@ async function planBumps({ agencyId, creatorId, userId = null, source = "manual"
       const canonicalCandidate = currentDecision.candidate;
       const fanState = await tx.automationBumpFanState.findUnique({ where: { creatorId_fanId: { creatorId, fanId: candidate.fanId } } });
       if (fanState) fanState.cooldownUntil = await persistPolicyDeadline(tx, fanState, settings);
-      const skip = eligibility({ candidate: canonicalCandidate, fanState, settings, source: normalizedSource, now: new Date() });
+      const skip = eligibility({ candidate: canonicalCandidate, fanState, settings, source: normalizedSource, now });
       if (skip) { skipped.push({ fanId: candidate.fanId, code: skip }); continue; }
       const active = await tx.automationDelivery.findFirst({
         where: { agencyId, creatorId, moduleKey: BUMPS_MODULE_KEY, actionType: SEND_ACTION, targetId: candidate.fanId, status: { in: ACTIVE_ACTION_STATUSES } },
@@ -330,7 +331,7 @@ async function planBumps({ agencyId, creatorId, userId = null, source = "manual"
       let template = choices[planned.length % choices.length] || templates[0];
       let timing = templateTiming(template, settings, normalizedSource);
       const templateDeadline = await persistTemplateDeadline(tx, fanState, template.id, timing);
-      if (templateDeadline && templateDeadline > new Date()) {
+      if (templateDeadline && templateDeadline > now) {
         const alternate = templates.find((t) => t.id !== template.id);
         if (!alternate) { skipped.push({ fanId: candidate.fanId, code: "template_cooldown" }); continue; }
         template = alternate;
@@ -338,13 +339,26 @@ async function planBumps({ agencyId, creatorId, userId = null, source = "manual"
       }
       const uncertainUntil = await bumpPotentialEffectDeadline({ db: tx, agencyId, creatorId,
         fanId: candidate.fanId, templateId: template.id, settings });
-      if (uncertainUntil && uncertainUntil > new Date()) {
+      if (uncertainUntil && uncertainUntil > now) {
         skipped.push({ fanId: candidate.fanId, code: "bump_effect_unknown", retryAt: uncertainUntil }); continue;
       }
       const generation = Math.max(0, Number(fanState?.sendGeneration || 0)) + 1;
-      const plannedAt = new Date();
+      // Draw once from the selected template. A delay and the two pacing
+      // constraints run concurrently, so the latest absolute deadline wins.
+      const plannedAt = now;
+      const rules = object(template.rules);
+      const delaySec = randomBetween(
+        automationJobNumber("bumpTemplate", "randomDelayMinSec", rules.randomDelayMinSec),
+        automationJobNumber("bumpTemplate", "randomDelayMaxSec", rules.randomDelayMaxSec),
+      );
+      const minAt = new Date(+plannedAt + delaySec * 1000);
+      const pacing = {};
+      const slot = timeline.next({ pacing, minAt });
       const payload = {
         schemaVersion: 1,
+        pacing,
+        templateNotBefore: minAt.toISOString(),
+        verifyRecentMessagesLimit: settings.verifyRecentMessagesLimit,
         source: normalizedSource,
         sourceRevision: sourceRevision(control.modules.bumps, normalizedSource),
         templateRevision: template.revision,
@@ -387,10 +401,7 @@ async function planBumps({ agencyId, creatorId, userId = null, source = "manual"
         });
         planned.push(delivery);
         remaining -= 1;
-        const gap = (settings.randomJitter || control.workspace.settings.randomJitter)
-          ? randomBetween(Math.max(settings.minimumIntervalMs, control.workspace.settings.globalWriteMinIntervalMs), Math.max(settings.maximumIntervalMs, control.workspace.settings.globalWriteMaxIntervalMs))
-          : Math.max(settings.minimumIntervalMs, control.workspace.settings.globalWriteMinIntervalMs);
-        slot = new Date(slot.getTime() + gap);
+        timeline.reserve(slot, { templateAt: minAt, pacing });
       } catch (error) {
         if (error?.code === "P2002") skipped.push({ fanId: candidate.fanId, code: "active_delivery" });
         else throw error;
@@ -1072,7 +1083,7 @@ async function prepareBumpRetryInTransaction({ delivery, db = prisma }) {
 
 async function triggerPendingReplyScan({ agencyId, creatorId, limit = 100, db = prisma }) {
   await assertAutomationEnabled({ agencyId, creatorId, moduleKey: BUMPS_MODULE_KEY, db });
-  const now = new Date();
+  const now = await dbAuthorityNow({ db, fallbackNow: new Date() });
   const rows = await db.automationDelivery.findMany({
     where: {
       agencyId, creatorId, moduleKey: BUMPS_MODULE_KEY, actionType: DELETE_ACTION,
@@ -1318,9 +1329,9 @@ async function planConfiguredBumpsNow({ agencyId, creatorId, userId = null, sour
 
 async function getBumpOverview({ agencyId, creatorId, db = prisma }) {
   const control = await getAutomationControlSnapshot({ agencyId, creatorId, db });
-  const now = new Date();
   const settings = control.modules.bumps.settings;
   const quota = await readDailyQuota({ db, agencyId, creatorId, quotaKind: "BUMPS_SEND", limit: settings.dailyLimit });
+  const now = new Date(quota.serverNow);
   const dayRange = { gte: new Date(quota.periodStart), lt: new Date(quota.periodEnd) };
   const snapshot = await currentSubscriberRun({ agencyId, creatorId, db });
   const snapshotSources = configuredSnapshotSources(settings);

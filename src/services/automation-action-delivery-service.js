@@ -1,5 +1,6 @@
 "use strict";
 const { safeRetryGuard, retryConflict } = require("./automation-safe-retry");
+const followBackTarget = require("./follow-back-target-service");
 const { likeProjectionWhere, likeSnapshotWhere } = require("./like-decision");
 const { observeCandidateClaim, lockPreviousOwner, claimIdentityWhere, CandidateClaimConflict } = require("./automation-candidate-claim");
 const { followCandidateOwnerWhere } = require("./follow-automation-ownership");
@@ -39,8 +40,8 @@ const { isMessageDelivery, preserveMessageSettlement, mintActionMessageSettlemen
 const { isCommentDelivery, preserveCommentSettlement, mintActionCommentSettlement } = require("./automation-comment-settlement-service");
 const { CREATOR_WRITE_LANE_STATUSES } = require("./automation-delivery-statuses");
 const { deliveryRequiresReconciliation, unresolvedDeliveryWhere, deliveryOutcomeSnapshotWhere } = require("./automation-outcome-contract");
-const { claimPacingRetryAt } = require("./automation-pacing-service");
-const { DAILY_QUOTA_PROTOCOL, reserveDailyQuota, releaseUnusedDailyQuota,
+const { claimPacingRetryAt, preservePlannedWriteFloor } = require("./automation-pacing-service");
+const { DAILY_QUOTA_PROTOCOL, followBudgetWait, readDailyQuota, reserveDailyQuota, releaseUnusedDailyQuota,
   findProvablyUnusedDailyQuotaGrants } = require("./automation-daily-quota-service");
 const {
   FAILURE_CATEGORIES, SAFE_RETRY_CATEGORIES, normalizeFailureCategory, classifyAutomationFailure, automationActionWriteSemantics,
@@ -54,7 +55,7 @@ const {
   prepareBumpRetry,
 } = require("./bump-service");
 const {
-  validateLikeDelivery,
+  checkLikeDailyAdmission, validateLikeDelivery,
   likeContentTooOld,
   finalizeLikeSuccess,
   finalizeLikeFailure,
@@ -189,8 +190,6 @@ function validDate(value, fallback = null) {
   const parsed = value instanceof Date ? value : new Date(value);
   return Number.isFinite(parsed.getTime()) ? parsed : fallback;
 }
-function dayStart(date = new Date()) { const out = new Date(date); out.setHours(0, 0, 0, 0); return out; }
-function nextDayStart(date = new Date()) { const out = dayStart(date); out.setDate(out.getDate() + 1); return out; }
 
 function deliveryPacingSettings(delivery, control) {
   return control.modules[delivery.moduleKey]?.settings || {
@@ -307,7 +306,9 @@ async function sweepExpiredAutomationLeases(input = new Date()) {
   // The original identity and proof remain; claiming this row grants only the
   // existing reconciliation path. CAS makes the bounded repair restart-safe.
   const strandedControls = await client.automationDelivery.findMany({
-    where: { ...scopeWhere, status: { in: ["PAUSED", "CANCELED", "FAILED"] }, ...unresolvedDeliveryWhere() },
+    where: { ...scopeWhere, status: { in: ["PAUSED", "CANCELED", "FAILED"] }, ...unresolvedDeliveryWhere(),
+      AND:[{OR:[{failureCode:null},{failureCode:{not:followBackTarget.WAIT}},
+        {moduleKey:{not:"follow_back"}},{status:{not:"PAUSED"}}]}] },
     orderBy: { id: "asc" }, take: 100,
   });
   let changed = unusedQuotaRecovery.recovered;
@@ -315,6 +316,11 @@ async function sweepExpiredAutomationLeases(input = new Date()) {
     if (!deliveryRequiresReconciliation(row)) continue;
     const repaired = await runDbTransaction(client, async (tx) => {
       await lockCleanupMutation(tx, row);
+      if (followBackTarget.isFollowBack(row)) {
+        await lockAutomationWriteCommitFence({ db:tx,agencyId:row.agencyId,creatorId:row.creatorId });
+        if (await tx.automationDelivery.findFirst({where:{ agencyId:row.agencyId,creatorId:row.creatorId,
+          status:{in:["CLAIMED","RUNNING","COMMITTING","RECONCILE_REQUIRED"]} },select:{id:true}})) return false;
+      }
       const applied = await tx.automationDelivery.updateMany({
         where: { id: row.id, status: row.status, leaseRevision: row.leaseRevision, ...unresolvedDeliveryWhere() },
         data: { status: "RECONCILE_REQUIRED", failureCategory: FAILURE_CATEGORIES.OUTCOME_UNKNOWN_RECONCILE,
@@ -350,6 +356,7 @@ async function sweepExpiredAutomationLeases(input = new Date()) {
     const result = { ...object(row.result), outcomeState: "UNRESOLVED_DO_NOT_RETRY", unresolvedClosedAt: now.toISOString(), unresolvedCloseReason: "MAINTENANCE_RECONCILIATION_WINDOW_EXPIRED" };
     const updated = await runDbTransaction(client, async (tx) => {
       await lockCleanupMutation(tx,row);
+      if (followBackTarget.isFollowBack(row)) await lockAutomationWriteCommitFence({ db:tx,agencyId:row.agencyId,creatorId:row.creatorId });
       const changedRow = await tx.automationDelivery.updateMany({ where, data: {
         status: "FAILED", failureCode, failureCategory: FAILURE_CATEGORIES.TERMINAL,
         lastError: "Reconciliation evidence remained insufficient beyond the bounded verification window; logical commit closed permanently without retry",
@@ -364,6 +371,7 @@ async function sweepExpiredAutomationLeases(input = new Date()) {
       const current = await tx.automationDelivery.findUnique({ where: { id: row.id } });
       await updateModuleCandidateProgress(current, "FAILED", failureCode, tx);
       await updateCandidateFromTerminal(current, "FAILED", failureCode, tx);
+      await followBackTarget.settleWaiting(tx,current,"FAILED",failureCode,true);
       if (current?.moduleKey === "bumps") await finalizeBumpFailure({ delivery: current, failureCode, retryable: false, db: tx });
       if (current?.moduleKey === "likes") await finalizeLikeFailure({ delivery: current, failureCode, retryable: false, result, db: tx });
       if (current?.moduleKey === FOLLOW_AUTOMATION_MODULE_KEY) await finalizeFollowAutomationFailure({ delivery: current, failureCode, retryable: false, db: tx });
@@ -628,18 +636,8 @@ async function lockLikeObservation(tx, delivery, observed) {
     ? current[key]?.getTime() === before[key]?.getTime() : current[key] === before[key]);
 }
 
-async function followBackCompletedToday(db, delivery, now) {
-  return db.automationDelivery.count({
-    where: {
-      agencyId: delivery.agencyId, creatorId: delivery.creatorId, moduleKey: "follow_back",
-      actionType: "FOLLOW_BACK", status: "COMPLETED", finishedAt: { gte: dayStart(now) },
-    },
-  });
-}
-
-async function followBackBudgetWait(db, delivery, control, now) {
-  if (await followBackCompletedToday(db, delivery, now) < control.modules.follow_back.settings.dailyLimit) return null;
-  return { ok: false, terminal: false, code: "daily_limit", retryAt: nextDayStart(now) };
+function followBackBudgetWait(db, delivery, control) {
+  return followBudgetWait({ db, delivery, settings: control.modules.follow_back.settings });
 }
 
 async function deferOrSkipFollowBackClaim(delivery, control, now, observed) {
@@ -655,7 +653,7 @@ async function deferOrSkipFollowBackClaim(delivery, control, now, observed) {
 
   const dailyLimit = control.modules.follow_back.settings.dailyLimit;
   if (!code) {
-    if (!await followBackBudgetWait(prisma, delivery, control, now)) return false;
+    if (!await followBackBudgetWait(prisma, delivery, control)) return false;
     code = "daily_limit";
     status = "RETRY_SCHEDULED";
   }
@@ -666,8 +664,8 @@ async function deferOrSkipFollowBackClaim(delivery, control, now, observed) {
     const current = await getAutomationControlSnapshot({db:tx, agencyId, creatorId});
     if (!current.effective.followBackEnabled || !await lockFollowBackObservation(tx, delivery, observed)) return true;
     const defer = status === "RETRY_SCHEDULED";
-    if (defer && (current.modules.follow_back.settings.dailyLimit !== dailyLimit
-        || await followBackCompletedToday(tx, delivery, now) < dailyLimit)) return true;
+    const budget = defer ? await followBackBudgetWait(tx, delivery, current) : null;
+    if (defer && (current.modules.follow_back.settings.dailyLimit !== dailyLimit || !budget)) return true;
 
     const changed = await tx.automationDelivery.updateMany({
       where: {
@@ -677,7 +675,7 @@ async function deferOrSkipFollowBackClaim(delivery, control, now, observed) {
       },
       data: {
         status, failureCode: code, leaseRevision: { increment: 1 },
-        ...(defer ? { lastError: "Follow Back daily limit reached", notBefore: nextDayStart(now) }
+        ...(defer ? { lastError: "Follow Back daily limit reached", notBefore: budget.retryAt }
           : { lastError: code, finishedAt: now, claimUntil: null, leaseTokenHash: null }),
       },
     });
@@ -728,6 +726,10 @@ async function applyBumpValidationTransition(delivery, validation, now = new Dat
   });
 }
 
+function isLimitWait(result) {
+  return result?.ok === false && !result.terminal && ["fan_daily_limit","daily_limit"].includes(result.code);
+}
+
 async function applyLikeValidationTransition(delivery, validation, now = new Date(), executionAccess = null, db = prisma) {
   if (!delivery || delivery.moduleKey !== "likes" || validation?.ok !== false) return false;
   const terminal = validation.terminal === true;
@@ -736,6 +738,15 @@ async function applyLikeValidationTransition(delivery, validation, now = new Dat
     if (executionAccess?.userId) await lockDeliveryExecutionAccess({ db: tx, delivery, userId: executionAccess.userId });
     const observed = validation.claimObservation;
     if (observed && !await lockLikeObservation(tx, delivery, observed)) return false;
+    if (isLimitWait(validation) && ["CLAIMED","RUNNING"].includes(delivery.status)) {
+      await lockAutomationWriteCommitFence({db:tx,agencyId:delivery.agencyId,creatorId:delivery.creatorId});
+      const control = await assertDeliveryControl(delivery,{db:tx});
+      const live = delivery.moduleKey === "likes"
+        ? await checkLikeDailyAdmission({db:tx,delivery,settings:control.modules.likes.settings})
+        : await followBudgetWait({db:tx,delivery,settings:control.modules.follow.settings});
+      if (!isLimitWait(live)) return false;
+      return deferDailyQuotaDelivery({db:tx,delivery,admission:{serverNow:now,...live}});
+    }
     const changed = await tx.automationDelivery.updateMany({
       where: { id: delivery.id, status: { in: PRECOMMIT_EXECUTABLE_STATUSES }, leaseRevision: delivery.leaseRevision,
         ...(observed ? { ...claimIdentityWhere(delivery), generation: delivery.generation,
@@ -773,6 +784,15 @@ async function applyFollowAutomationValidationTransition(delivery, validation, n
   const status = terminal ? (validation.status || "SKIPPED") : "RETRY_SCHEDULED";
   return runDbTransaction(prisma, async (tx) => {
     if (executionAccess?.userId) await lockDeliveryExecutionAccess({ db: tx, delivery, userId: executionAccess.userId });
+    if (isLimitWait(validation) && ["CLAIMED","RUNNING"].includes(delivery.status)) {
+      await lockAutomationWriteCommitFence({db:tx,agencyId:delivery.agencyId,creatorId:delivery.creatorId});
+      const control = await assertDeliveryControl(delivery,{db:tx});
+      const live = delivery.moduleKey === "likes"
+        ? await checkLikeDailyAdmission({db:tx,delivery,settings:control.modules.likes.settings})
+        : await followBudgetWait({db:tx,delivery,settings:control.modules.follow.settings});
+      if (!isLimitWait(live)) return false;
+      return deferDailyQuotaDelivery({db:tx,delivery,admission:{serverNow:now,...live}});
+    }
     const changed = await tx.automationDelivery.updateMany({
       where: { id: delivery.id, status: { in: PRECOMMIT_EXECUTABLE_STATUSES }, leaseRevision: delivery.leaseRevision },
       data: {
@@ -826,6 +846,9 @@ async function applySfsValidationTransition(delivery, validation, now = new Date
     const status = validation.terminal === true ? (validation.code === "already_unfollowed" ? "COMPLETED" : "SKIPPED") : "RETRY_SCHEDULED";
     const retryAt = validation.retryAt || new Date(now.getTime() + 30_000);
     if (executionAccess?.userId) await lockDeliveryExecutionAccess({ db: tx, delivery, userId: executionAccess.userId });
+    if (validation.code === "template_predecessor_pending" && ["CLAIMED","RUNNING"].includes(current.status)) {
+      return deferDailyQuotaDelivery({db:tx, delivery:current, admission:{serverNow:now,...validation}});
+    }
     const changed = await tx.automationDelivery.updateMany({
       where: { id: delivery.id, status: { in: PRECOMMIT_EXECUTABLE_STATUSES }, leaseRevision: delivery.leaseRevision },
       data: {
@@ -976,7 +999,7 @@ async function claimActionDelivery({ userId, deviceId, leaseMs, actionTypes = ["
           }
           if (followBackObservation) {
             const settings = liveControl.modules.follow_back.settings;
-            const wait = await followBackBudgetWait(tx, candidate, liveControl, claimAt);
+            const wait = await followBackBudgetWait(tx, candidate, liveControl);
             const decision = wait || await validateFollowBackDeliveryCurrent({
               db: tx, delivery: candidate, settings, now: claimAt, forClaim: true,
             });
@@ -1013,6 +1036,10 @@ async function claimActionDelivery({ userId, deviceId, leaseMs, actionTypes = ["
           if (unresolved) return null;
         }
 
+        if (followBackTarget.isFollowBack(candidate)) {
+          if (reconciliationClaim) await followBackTarget.admitReconciliation(tx,candidate);
+          else if (await followBackTarget.otherTarget(tx,candidate,false)) return null;
+        }
         const updated = await tx.automationDelivery.updateMany({
           where: {
             id: candidate.id, status: candidate.status, notBefore: { lte: now }, claimUntil: null,
@@ -1028,6 +1055,7 @@ async function claimActionDelivery({ userId, deviceId, leaseMs, actionTypes = ["
             ...(reconciliationClaim ? { result: { ...object(candidate.result), reconciliationClaimedAt: now.toISOString(), outcomeState: "RECONCILE_REQUIRED", reconciliationStartedAt: object(candidate.result).reconciliationStartedAt || candidate.writeCommitAt?.toISOString?.() || now.toISOString() } } : {}),
           },
         });
+        if (!updated.count && reconciliationClaim && followBackTarget.isFollowBack(candidate)) throw new CandidateClaimConflict();
         if (!updated.count) return null;
         const current = await tx.automationDelivery.findUnique({ where: { id: candidate.id } });
         if (!current) throw new CandidateClaimConflict();
@@ -1317,15 +1345,16 @@ async function validateActionDelivery(input) {
   const delivery = await requireLease(input);
   if (deliveryRequiresReconciliation(delivery)) return { ok: true, id: delivery.id, status: delivery.status, leaseRevision: delivery.leaseRevision, reconciliationRequired: true };
   const control = await assertDeliveryControl(delivery);
+  const checkedAt = await dbAuthorityNow({db: prisma, fallbackNow: new Date()});
   if (delivery.moduleKey === "follow_back") {
     const validation = await validateFollowBackDeliveryCurrent({
       db: prisma,
       delivery,
       settings: normalizeFollowBackSettings(control.modules.follow_back.settings),
-      now: new Date(),
+      now: checkedAt,
     });
     if (validation.ok && ["CLAIMED","RUNNING"].includes(delivery.status)) {
-      const wait = await followBackBudgetWait(prisma, delivery, control, await dbAuthorityNow({ db: prisma }));
+      const wait = await followBackBudgetWait(prisma, delivery, control);
       if (wait) {
         const deferred = await runDbTransaction(prisma, async tx => {
           await lockAutomationWriteCommitFence({ db: tx, agencyId: delivery.agencyId, creatorId: delivery.creatorId });
@@ -1333,7 +1362,7 @@ async function validateActionDelivery(input) {
           if (!["CLAIMED", "RUNNING"].includes(current.status) || deliveryRequiresReconciliation(current)) return null;
           const liveControl = await assertDeliveryControl(current, { db: tx });
           const serverNow = await dbAuthorityNow({ db: tx });
-          const liveWait = await followBackBudgetWait(tx, current, liveControl, serverNow);
+          const liveWait = await followBackBudgetWait(tx, current, liveControl);
           if (!liveWait) return null;
           await deferDailyQuotaDelivery({ db: tx, delivery: current, admission: { ...liveWait, serverNow } });
           return liveWait;
@@ -1356,26 +1385,26 @@ async function validateActionDelivery(input) {
     }
   }
   if (delivery.moduleKey === "likes") {
-    const validation = await validateLikeDelivery({ delivery, control, now: new Date() });
+    const validation = await validateLikeDelivery({ delivery, control, now: checkedAt });
     if (validation.ok === false) {
       if (validation.refreshRequired === true) await scheduleValidationFanRefresh(delivery, validation, "validate");
-      await applyLikeValidationTransition(delivery, validation, new Date(), { userId: input.userId });
+      await applyLikeValidationTransition(delivery, validation, checkedAt, { userId: input.userId });
       throw validationActionError(delivery, validation, "LIKE_VALIDATION_FAILED", "Like delivery validation failed");
     }
   }
   if (delivery.moduleKey === FOLLOW_AUTOMATION_MODULE_KEY) {
-    const validation = await validateFollowAutomationDelivery({ delivery, control, now: new Date() });
+    const validation = await validateFollowAutomationDelivery({ delivery, control, now: checkedAt });
     if (validation.ok === false) {
       if (validation.refreshRequired === true) await scheduleValidationFanRefresh(delivery, validation, "validate");
-      await applyFollowAutomationValidationTransition(delivery, validation, new Date(), { userId: input.userId });
+      await applyFollowAutomationValidationTransition(delivery, validation, checkedAt, { userId: input.userId });
       throw validationActionError(delivery, validation, "FOLLOW_AUTOMATION_VALIDATION_FAILED", "Follow Automation delivery validation failed");
     }
   }
   if (delivery.moduleKey === SFS_MODULE_KEY) {
-    const validation = await validateSfsDelivery({ delivery, control, now: new Date() });
+    const validation = await validateSfsDelivery({ delivery, control, now: checkedAt });
     if (validation.ok === false) {
       if (validation.refreshRequired === true) await scheduleValidationFanRefresh(delivery, validation, "validate");
-      await applySfsValidationTransition(delivery, validation, new Date(), { userId: input.userId });
+      await applySfsValidationTransition(delivery, validation, checkedAt, { userId: input.userId });
       throw validationActionError(delivery, validation, "SFS_VALIDATION_FAILED", "SFS delivery validation failed");
     }
   }
@@ -1410,6 +1439,7 @@ async function dailyQuotaDefinition({ db, delivery, control }) {
 }
 
 async function deferDailyQuotaDelivery({ db, delivery, admission }) {
+  const code = admission.code || "daily_limit";
   const now = new Date(admission.quota?.serverNow ?? admission.serverNow);
   const retryAt = new Date(admission.retryAt || admission.quota.nextResetAt);
   const changed = await db.automationDelivery.updateMany({
@@ -1417,17 +1447,17 @@ async function deferDailyQuotaDelivery({ db, delivery, admission }) {
       writeCommitRevision: delivery.writeCommitRevision, claimedByDeviceId: delivery.claimedByDeviceId,
       leaseTokenHash: delivery.leaseTokenHash },
     data: { status: "RETRY_SCHEDULED", notBefore: retryAt, lastCheckedAt: now, finishedAt: null,
-      failureCode: "daily_limit", failureCategory: null, reportedFailureCategory: null, lastError: null,
+      failureCode: code, failureCategory: null, reportedFailureCategory: null, lastError: null,
       claimedByDeviceId: null, claimedAt: null, claimUntil: null, leaseTokenHash: null,
       leaseRevision: { increment: 1 }, attempts: Math.max(0, delivery.attempts - 1),
       result: { ...object(delivery.result), ...(admission.quota ? { dailyQuota: admission.quota } : {}),
-        quotaWait: { code: "daily_limit", retryAt: retryAt.toISOString() } } },
+        quotaWait: { code, retryAt: retryAt.toISOString() } } },
   });
   if (!changed.count) throw new ActionDeliveryError("DELIVERY_LEASE_STALE", "Delivery changed before its daily quota deferral");
   if (typeof db.fanObservationReadLease?.deleteMany === "function") await db.fanObservationReadLease.deleteMany({ where: { deliveryId: delivery.id } });
   const current = await db.automationDelivery.findUnique({ where: { id: delivery.id } });
-  await updateModuleCandidateProgress(current, "RETRY_SCHEDULED", "daily_limit", db);
-  return { ok: true, decision: "WAITING", code: "daily_limit",
+  await updateModuleCandidateProgress(current, "RETRY_SCHEDULED", code, db);
+  return { ok: true, decision: "WAITING", code,
     id: delivery.id, deliveryStatus: "RETRY_SCHEDULED", retryAt,
     ...(admission.quota ? { protocol: DAILY_QUOTA_PROTOCOL, quota: admission.quota } : {}) };
 }
@@ -1567,6 +1597,7 @@ async function prepareWriteActionDelivery(input) {
     }
     if (delivery.moduleKey === "likes") {
       const validation = await validateLikeDelivery({ delivery, control, now, db: tx, lockCandidate: true });
+      if (isLimitWait(validation)) return deferDailyQuotaDelivery({db:tx, delivery, admission:{serverNow:now, ...validation}});
       if (validation.code === "content_too_old") {
         await applyLikeValidationTransition(delivery, validation, now, null, tx);
         return { likeDenied: validation, delivery };
@@ -1577,6 +1608,7 @@ async function prepareWriteActionDelivery(input) {
     }
     if (delivery.moduleKey === FOLLOW_AUTOMATION_MODULE_KEY) {
       const validation = await validateFollowAutomationDelivery({ delivery, control, now, db: tx });
+      if (isLimitWait(validation)) return deferDailyQuotaDelivery({db:tx, delivery, admission:{serverNow:now, ...validation}});
       if (validation.ok === false) throw validationActionError(delivery, validation, "FOLLOW_AUTOMATION_VALIDATION_FAILED", "Follow Automation delivery validation failed");
       fanCurrentFence = validation.fanCurrentFence || fanCurrentFence;
     }
@@ -1584,7 +1616,8 @@ async function prepareWriteActionDelivery(input) {
       const validation = await validateSfsDelivery({ delivery, control, now, db: tx });
       if (validation.ok === false) {
         const error = validationActionError(delivery, validation, "SFS_VALIDATION_FAILED", "SFS delivery validation failed");
-        if (["already_followed", "sfs_comments_disabled", "sfs_comment_likes_disabled", "template_disabled", "template_unavailable"].includes(validation.code)) error.sfsTerminal = { delivery, validation };
+        if (["already_followed", "sfs_comments_disabled", "sfs_comment_likes_disabled", "template_disabled", "template_unavailable",
+          "template_repeat_forbidden", "template_predecessor_pending"].includes(validation.code)) error.sfsTerminal = { delivery, validation };
         throw error;
       }
       fanCurrentFence = validation.fanCurrentFence || fanCurrentFence;
@@ -1602,8 +1635,12 @@ async function prepareWriteActionDelivery(input) {
     // share lock acquired before membership prevents a concurrent hold/refund.
     now = (await assertBillingWriteAdmission({ db: tx, agencyId: delivery.agencyId, creatorId: delivery.creatorId })).now;
     if (delivery.moduleKey === "follow_back") {
-      const wait = await followBackBudgetWait(tx, delivery, control, now);
+      const wait = await followBackBudgetWait(tx, delivery, control);
       if (wait) return deferDailyQuotaDelivery({ db: tx, delivery, admission: { ...wait, serverNow: now } });
+    }
+    if (delivery.moduleKey === FOLLOW_AUTOMATION_MODULE_KEY) {
+      const wait = await followBudgetWait({db:tx,delivery,settings:control.modules.follow.settings});
+      if (wait) return deferDailyQuotaDelivery({db:tx,delivery,admission:wait});
     }
     if (likeCandidate && likeContentTooOld(likeCandidate, control.modules.likes.settings, now)) {
       const validation = { ok: false, terminal: true, status: "SKIPPED", code: "content_too_old" };
@@ -1615,9 +1652,11 @@ async function prepareWriteActionDelivery(input) {
     const retryAt = await claimPacingRetryAt({ delivery, workspaceSettings: control.workspace.settings,
       actionSettings: deliveryPacingSettings(delivery, control), now, db: tx });
     if (retryAt) {
-      const error = new ActionDeliveryError("write_pacing", `Next automation write may start after ${retryAt.toISOString()}`);
-      error.retryable = true; error.retryAt = retryAt; error.retryAfterMs = retryAt.getTime() - now.getTime();
-      throw error;
+      // A WAITING reply must match the desktop's quota protocol even though
+      // the timing fence, not the daily budget, caused this deferral.
+      const quota = quotaDefinition ? await readDailyQuota({db:tx,agencyId:delivery.agencyId,
+        creatorId:delivery.creatorId, ...quotaDefinition}) : null;
+      return deferDailyQuotaDelivery({db:tx, delivery, admission:{code:"write_pacing", retryAt, serverNow:now, quota}});
     }
     // Transaction-local proof for the DB release fence. Set only after current
     // consumer/access/field validation; old replicas cannot mint a new permit.
@@ -1756,7 +1795,7 @@ async function completeActionDelivery(input) {
     await ensureRelationshipEffectFanRefresh(delivery);
     return { ok: true, duplicate: true, delivery };
   }
-  const now = new Date();
+  const now = await dbAuthorityNow({db: prisma, fallbackNow: new Date()});
   const clientResult = preserveBumpPotentialEffect(delivery, object(input.result));
   const effectTime = buildAutomationEffectTimeEvidence(delivery, clientResult, now);
   const result = preserveCommentSettlement(delivery, preserveMessageSettlement(delivery, sanitizeAutomationSettlementResult(clientResult, effectTime)));
@@ -1795,6 +1834,7 @@ async function completeActionDelivery(input) {
   }
   const finalDelivery = await runDbTransaction(prisma, async (tx) => {
     await lockCleanupMutation(tx,delivery);
+    if (followBackTarget.isFollowBack(delivery)) await lockAutomationWriteCommitFence({db:tx,agencyId:delivery.agencyId,creatorId:delivery.creatorId});
     await lockDeliveryExecutionAccess({ db: tx, delivery, userId: input.userId });
     const changed = await tx.automationDelivery.updateMany({
       where: {
@@ -1857,6 +1897,7 @@ async function completeActionDelivery(input) {
     }
     const latest = await tx.automationDelivery.findUnique({ where: { id: delivery.id } });
     await updateCandidateFromTerminal(latest, terminalStatus, outcomeCode, tx);
+    await followBackTarget.settleWaiting(tx,latest,terminalStatus,outcomeCode);
     return latest;
   }, { timeout: 30_000 });
   await ensureRelationshipEffectFanRefresh(finalDelivery);
@@ -1900,6 +1941,7 @@ async function failActionDelivery(input) {
   }));
   const updated = await runDbTransaction(prisma, async (tx) => {
     await lockCleanupMutation(tx,delivery);
+    if (followBackTarget.isFollowBack(delivery)) await lockAutomationWriteCommitFence({db:tx,agencyId:delivery.agencyId,creatorId:delivery.creatorId});
     await lockDeliveryExecutionAccess({ db: tx, delivery, userId: input.userId });
     const changed = await tx.automationDelivery.updateMany({
       where: { id: delivery.id, status: delivery.status, writeCommitRevision: delivery.writeCommitRevision, claimedByDeviceId: input.deviceId, leaseTokenHash: hashToken(input.leaseToken), leaseRevision: input.leaseRevision },
@@ -1920,12 +1962,14 @@ async function failActionDelivery(input) {
       await ensureBumpPotentialEffect({ db: tx, delivery: current });
       await updateModuleCandidateProgress(current, "RECONCILE_REQUIRED", failureCode, tx);
     } else if (retryable) {
+      await followBackTarget.settleWaiting(tx,current,"RETRY_SCHEDULED",failureCode);
       await updateModuleCandidateProgress(current, "RETRY_SCHEDULED", failureCode, tx);
       if (current?.moduleKey === "likes") await finalizeLikeFailure({ delivery: current, failureCode, retryable: true, result, db: tx });
       if (current?.moduleKey === FOLLOW_AUTOMATION_MODULE_KEY) await finalizeFollowAutomationFailure({ delivery: current, failureCode, retryable: true, db: tx });
       if (current?.moduleKey === SFS_MODULE_KEY) await finalizeSfsFailure({ delivery: current, failureCode, retryable: true, db: tx });
     } else {
       await updateCandidateFromTerminal(current, "FAILED", failureCode, tx);
+      await followBackTarget.settleWaiting(tx,current,"FAILED",failureCode);
       if (current?.moduleKey === "bumps") await finalizeBumpFailure({ delivery: current, failureCode, retryable: false, db: tx });
       if (current?.moduleKey === "likes") await finalizeLikeFailure({ delivery: current, failureCode, retryable: false, result, db: tx });
       if (current?.moduleKey === FOLLOW_AUTOMATION_MODULE_KEY) await finalizeFollowAutomationFailure({ delivery: current, failureCode, retryable: false, db: tx });
@@ -2047,7 +2091,7 @@ async function retryActionDelivery({ agencyId, actorUserId, deliveryId, db = pri
     throw new ActionDeliveryError("DELIVERY_RECONCILIATION_REQUIRED", "Unknown provider outcome must be reconciled before retry");
   }
   const control = await assertDeliveryControl(delivery, {db});
-  let retryAt = new Date();
+  let retryAt = await dbAuthorityNow({db, fallbackNow:new Date()});
   // A SQL savepoint cannot undo a deferred JOB_AVAILABLE callback. In a
   // batch only register it after the owner has accepted both writes.
   let deferredRefresh;
@@ -2095,7 +2139,7 @@ async function retryActionDelivery({ agencyId, actorUserId, deliveryId, db = pri
       });
       return { ok: true, duplicate: true, delivery: latest };
     }
-    if (validation.ok === false && validation.retryAt) retryAt = validation.retryAt;
+    if (validation.ok === false && !isLimitWait(validation) && validation.retryAt) retryAt = validation.retryAt;
   }
   if (delivery.moduleKey === FOLLOW_AUTOMATION_MODULE_KEY) {
     const validation = await validateFollowAutomationDelivery({ delivery, control, now: retryAt, db });
@@ -2136,10 +2180,38 @@ async function retryActionDelivery({ agencyId, actorUserId, deliveryId, db = pri
   const updated = await runDbTransaction(db, async (tx) => {
     await lockCleanupMutation(tx,delivery);
     await requireLiveAutomationManagementActor({ db: tx, agencyId, actorUserId, creatorId: delivery.creatorId });
+    if (delivery.moduleKey === "likes") {
+      await lockAutomationWriteCommitFence({db:tx,agencyId:delivery.agencyId,creatorId:delivery.creatorId});
+      const liveControl = await assertDeliveryControl(delivery,{db:tx});
+      const limit = await checkLikeDailyAdmission({db:tx, delivery, settings:liveControl.modules.likes.settings, retry:true});
+      if (limit?.terminal) throw unsafeRetry(limit.code, "Like candidate changed");
+      if (isLimitWait(limit)) {
+        const current = await tx.automationDelivery.findUnique({ where:{id:delivery.id} });
+        if (!current || current.status !== delivery.status || current.leaseRevision !== delivery.leaseRevision ||
+            current.generation !== delivery.generation || current.writeCommitRevision !== delivery.writeCommitRevision) throw retryConflict();
+        return { skippedReason:limit.code, delivery:current };
+      }
+    }
+    retryAt = preservePlannedWriteFloor(delivery, retryAt);
     if (delivery.moduleKey === "bumps" || delivery.moduleKey === SFS_MODULE_KEY) {
       const liveControl = await assertDeliveryControl(delivery, { db: tx });
       const withdrawal = await require("./automation-withdrawal-service").validateWithdrawal({ delivery, control: liveControl, db: tx });
       if (withdrawal) throw unsafeRetry(withdrawal.code, "Action withdrawn: " + withdrawal.code);
+      if (delivery.actionType === "SFS_COMMENT_POST") {
+        const check = await validateSfsDelivery({delivery,control:liveControl,db:tx,now:await dbAuthorityNow({db:tx})});
+        if (check.terminal) throw unsafeRetry(check.code, "Comment no longer eligible");
+        if (check.retryAt && check.retryAt > retryAt) retryAt = check.retryAt;
+      }
+    }
+    if (followBackTarget.isFollowBack(delivery)) {
+      await lockAutomationWriteCommitFence({db:tx,agencyId,creatorId:delivery.creatorId});
+      await assertDeliveryControl(delivery,{db:tx});
+      if (delivery.failureCode === followBackTarget.UNKNOWN) {
+        throw unsafeRetry(followBackTarget.UNKNOWN, "Исход предыдущей подписки не подтверждён");
+      }
+      const reason = await followBackTarget.retryDecision(tx,delivery);
+      if (reason === "active_delivery") throw new ActionDeliveryError("DELIVERY_TARGET_ACTIVE", "У этой цели уже есть активное действие или сверка");
+      if (reason) throw unsafeRetry(reason, "Повтор Follow Back недоступен: " + reason);
     }
     // Mirror AutomationDelivery_active_target_unique across every origin.
     // A concurrent insert after this read is still guarded by that index.
@@ -2180,6 +2252,7 @@ async function retryActionDelivery({ agencyId, actorUserId, deliveryId, db = pri
     if (deferredRefresh) await scheduleValidationFanRefresh(delivery, deferredRefresh, "retry", tx);
     return latest;
   });
+  if (updated.skippedReason) return {ok:true, ...updated};
   return { ok: true, delivery: updated };
 }
 

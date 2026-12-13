@@ -135,6 +135,8 @@ function compact(value, depth = 0) {
     "retried",
     "resolved",
     "skipped",
+    "fan_daily_limit",
+    "daily_limit",
     "duplicate",
     "requiresQueueRetry",
     "deliveryId",

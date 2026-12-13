@@ -78,6 +78,7 @@ function candidateDb() {
     get rows() { return rows.map((row) => ({ ...row })); },
     $queryRawUnsafe: async (sql, id, agencyId) => {
       if (/pg_advisory_xact_lock/.test(String(sql))) throw new Error("void deserialization");
+      if (sql.includes('clock_timestamp() AS "authorityNow"')) return [{ authorityNow: new Date(Date.now()) }];
       if (/FROM "Agency"/.test(sql)) return [{ id, deletedAt: null, status: "ACTIVE" }];
       if (/FROM "CreatorAccount"/.test(sql)) return [{ id, agencyId, deletedAt: null }];
       return [];

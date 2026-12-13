@@ -1,15 +1,17 @@
 "use strict";
 
 const crypto = require("node:crypto");
+const sequence = require("./sfs-comment-sequence");
 const prisma = require("../prisma");
 const { attachSchedulerFailureCause, inheritSchedulerFailureCauses } = require("./scheduler-failure-cause");
 const { readFanConsumerPage } = require("./fan-consumer-cursor-service");
 const { assertAutomationDeliveryAdoption } = require("./automation-delivery-adoption-guard");
-const { nextAutomationWriteSlot } = require("./automation-pacing-service");
+const { createAutomationWriteTimeline, nextAutomationWriteSlot } = require("./automation-pacing-service");
 const { ensurePlannedJob, createPlannedJobIfAbsent } = require("./job-planning-repository");
 const { runDbTransaction, withDbAdvisoryXactLock } = require("./db-transaction-service");
 const { lockSfsScope, sfsCandidateWhere, readSfsProjectionAuthority } = require("./sfs-mutation-authority-service");
-const { readDailyQuota, readDailyQuotaBatch } = require("./automation-daily-quota-service");
+const { readAutomationDay, readDailyQuota, readDailyQuotaBatch } = require("./automation-daily-quota-service");
+const { dbAuthorityNow } = require("./db-time-authority-service");
 const { projectFanObservationBatch, scheduleFanDataPointRefresh, scheduleDurableFanDataRefreshDebt } = require("./fan-data-authority-service");
 const { consumeFanObservationToken } = require("./fan-observation-token-service");
 const { PRECOMMIT_MUTABLE_STATUSES } = require("./automation-delivery-statuses");
@@ -50,8 +52,6 @@ function clean(value, max = 500) { const text = String(value ?? "").trim(); retu
 function dateOrNull(value) { if (!value) return null; const date = value instanceof Date ? value : new Date(value); return Number.isFinite(date.getTime()) ? date : null; }
 function int(value, fallback = 0) { const n = Number(value); return Number.isFinite(n) ? Math.floor(n) : fallback; }
 function randomBetween(min, max) { const lo = Math.max(0, int(min)); const hi = Math.max(lo, int(max, lo)); return crypto.randomInt(lo, hi + 1); }
-function dayStart(date = new Date()) { const out = new Date(date); out.setHours(0, 0, 0, 0); return out; }
-function monthStart(date = new Date()) { return new Date(date.getFullYear(), date.getMonth(), 1); }
 
 function currentSfsCleanupOwnership(delivery, candidate) {
   const payload = object(delivery?.payload);
@@ -101,7 +101,8 @@ async function scheduleSfsDiscovery({ agencyId, creatorId, userId = null, force 
   const settings = normalizeSfsSettings(control.modules.sfs.settings);
   if (!settings.huntingEnabled) return { ok: false, created: false, reason: "hunting_disabled" };
   const bucketMs = settings.discoveryFreshnessHours * 60 * 60_000;
-  const bucket = force ? Date.now() : Math.floor(Date.now() / bucketMs);
+  const now = await dbAuthorityNow({ db, fallbackNow: new Date() });
+  const bucket = force ? +now : Math.floor(+now / bucketMs);
   const idempotencyKey = `sfs_discovery:${creatorId}:${bucket}`;
   const params = { source, force, requestedByUserId: userId, wallScanPosts: settings.wallScanPosts, observationTokenVersion: 1, observationReadLeaseVersion: 1 };
   const planned = await ensurePlannedJob({
@@ -113,8 +114,8 @@ async function scheduleSfsDiscovery({ agencyId, creatorId, userId = null, force 
     idempotencyKey,
     params,
     priority,
-    scheduledAt: new Date(),
-    nextRunAt: new Date(),
+    scheduledAt: now,
+    nextRunAt: now,
     shouldResetExisting: (existing) => force && !["SCHEDULED", "CLAIMED", "RUNNING"].includes(existing.status),
     protectedStatuses: ["CLAIMED", "RUNNING"],
   });
@@ -300,14 +301,13 @@ async function loadTemplates({ agencyId, creatorId, db = prisma }) {
       id: task.id, text: typeof text === "string" && text.length <= fields.message.max && text.trim() ? text : null,
       weight: existing(fields.weight, rules.weight),
       dailyUseLimit: existing(fields.dailyUseLimit, rules.dailyUseLimit),
-      forbidSameTemplateBackToBack: rules.forbidSameTemplateBackToBack ?? fields.forbidSameTemplateBackToBack.default,
+      forbidSameTemplateBackToBack: sequence.forbidRepeat(rules),
     };
   }).filter((row) => row.text);
 }
 
 function pickTemplate(templates, lastTemplateId = null) {
-  let rows = templates.filter((row) => !(row.forbidSameTemplateBackToBack && row.id === lastTemplateId));
-  if (!rows.length) rows = templates.slice();
+  const rows = templates.filter((row) => sequence.canFollow(row, lastTemplateId));
   const total = rows.reduce((sum, row) => sum + row.weight, 0);
   if (!total) return rows[0] || null;
   let draw = crypto.randomInt(0, total);
@@ -342,7 +342,7 @@ async function planSfsTargets({ agencyId, creatorId, userId = null, candidateId 
     });
     const episodeBlocks = await readSfsEpisodeBlocks(tx, { agencyId, creatorId, candidates });
     const created = []; const skipped = []; const refreshFanIds = new Set(); const refreshFields = new Set();
-    const now = new Date();
+    const now = new Date(quota.serverNow);
     for (const candidate of candidates) {
       if (!remaining) break;
       const episode = episodeBlocks.get(candidate.id);
@@ -378,8 +378,9 @@ async function planSfsTargets({ agencyId, creatorId, userId = null, candidateId 
       if (!candidate.targetUserId) { skipped.push({ id: candidate.id, reason: "invalid_target" }); continue; }
       const generation = candidate.generation + 1;
       const idempotencyKey = `${sfsTargetGenerationKey(creatorId, candidate.targetUserId, generation)}:follow`;
+      const pacing = {};
       const notBefore = await nextAutomationWriteSlot({
-        agencyId, creatorId, actionType: SFS_FOLLOW_TARGET_ACTION_TYPE,
+        agencyId, creatorId, actionType: SFS_FOLLOW_TARGET_ACTION_TYPE, pacing, now,
         workspaceSettings: control.workspace.settings, actionSettings: settings, db: tx,
       });
       let delivery;
@@ -387,8 +388,8 @@ async function planSfsTargets({ agencyId, creatorId, userId = null, candidateId 
         delivery = await tx.automationDelivery.create({ data: {
           agencyId, creatorId, originKind: "AUTOMATION", moduleKey: SFS_MODULE_KEY, actionType: SFS_FOLLOW_TARGET_ACTION_TYPE,
           targetId: candidate.targetUserId, fanId: candidate.targetUserId, idempotencyKey, generation, priority,
-          payload: { candidateId: candidate.id, sfsActionOrdinal: 0, username: candidate.username, source, requestedByUserId: userId, originalFollowing: eligibility.current?.relationship?.creatorFollowsFan === true },
-          status: "QUEUED", scheduledAt: new Date(), notBefore, maxAttempts: settings.maxAttempts, createdByUserId: userId,
+          payload: { pacing, candidateId: candidate.id, sfsActionOrdinal: 0, username: candidate.username, source, requestedByUserId: userId, originalFollowing: eligibility.current?.relationship?.creatorFollowsFan === true },
+          status: "QUEUED", scheduledAt: now, notBefore, maxAttempts: settings.maxAttempts, createdByUserId: userId,
         } });
       } catch (error) {
         if (error?.code !== "P2002") throw error;
@@ -489,10 +490,9 @@ async function applySfsTargetScanCompletion({ job, result, db = prisma }) {
     const templates = await loadTemplates({ agencyId: job.agencyId, creatorId: job.creatorId, db: tx });
     const { sourceRevision } = require("./automation-withdrawal-service");
     const posts = Array.isArray(payload.posts) ? payload.posts : [];
-    const now = new Date();
     let commentCount = 0;
     let likeCount = 0;
-    let lastTemplateId = clean(object(candidate.metadata).lastTemplateId, 160);
+    let { lastTemplateId } = await sequence.readHistory(tx, candidate);
     const [likeQuota, ...templateQuotas] = await readDailyQuotaBatch({ db: tx,
       agencyId: job.agencyId, creatorId: job.creatorId, specs: [
         { quotaKind: "SFS_COMMENT_LIKE", limit: settings.commentLikesDailyCap,
@@ -510,6 +510,11 @@ async function applySfsTargetScanCompletion({ job, result, db = prisma }) {
       return count;
     }
 
+    const now = new Date(likeQuota.serverNow);
+    const timeline = await createAutomationWriteTimeline({
+      agencyId: job.agencyId, creatorId: job.creatorId, actionType: SFS_COMMENT_POST_ACTION_TYPE,
+      workspaceSettings: control.workspace.settings, actionSettings: settings, now, db: tx,
+    });
     let cursor = now;
     let actionOrdinal = 0;
     for (const rawPost of posts.slice(0, settings.maxPinnedPosts)) {
@@ -524,17 +529,19 @@ async function applySfsTargetScanCompletion({ job, result, db = prisma }) {
         const template = pickTemplate(availableTemplates, lastTemplateId);
         if (template) {
           const idempotencyKey = sfsCommentKey(job.creatorId, candidate.targetUserId, postId, candidateGeneration);
-          const delay = randomBetween(settings.minimumIntervalMs, settings.maximumIntervalMs);
-          cursor = new Date(cursor.getTime() + delay);
+          const pacing = {};
+          const notBefore = timeline.next({ pacing, after: cursor });
           try {
             await tx.automationDelivery.create({ data: {
               agencyId: job.agencyId, creatorId: job.creatorId, originKind: "AUTOMATION", moduleKey: SFS_MODULE_KEY,
               actionType: SFS_COMMENT_POST_ACTION_TYPE, targetId: postId, fanId: candidate.targetUserId,
               idempotencyKey, generation: candidateGeneration, priority: 75,
-              payload: { candidateId: candidate.id, sfsActionOrdinal: ++actionOrdinal, targetUserId: candidate.targetUserId, postId, templateId: template.id, text: template.text,
+              payload: { pacing, candidateId: candidate.id, sfsActionOrdinal: ++actionOrdinal, targetUserId: candidate.targetUserId, postId, templateId: template.id, text: template.text,
                 sourceRevision: sourceRevision(control.modules.sfs, "comments"), templateRevision: template.revision },
-              status: "QUEUED", scheduledAt: now, notBefore: cursor, maxAttempts: settings.maxAttempts,
+              status: "QUEUED", scheduledAt: now, notBefore, maxAttempts: settings.maxAttempts,
             } });
+            cursor = notBefore;
+            timeline.reserve(notBefore);
             commentCount += 1;
             lastTemplateId = template.id;
             templateUses.set(template.id, (templateUses.get(template.id) || 0) + 1);
@@ -550,17 +557,19 @@ async function applySfsTargetScanCompletion({ job, result, db = prisma }) {
           const commentId = clean(comment.commentId, 160);
           if (!commentId) continue;
           const idempotencyKey = sfsCommentLikeKey(job.creatorId, candidate.targetUserId, commentId, candidateGeneration);
-          const delay = randomBetween(settings.minimumIntervalMs, settings.maximumIntervalMs);
-          cursor = new Date(cursor.getTime() + delay);
+          const pacing = {};
+          const notBefore = timeline.next({ pacing, after: cursor });
           try {
             await tx.automationDelivery.create({ data: {
               agencyId: job.agencyId, creatorId: job.creatorId, originKind: "AUTOMATION", moduleKey: SFS_MODULE_KEY,
               actionType: SFS_LIKE_COMMENT_ACTION_TYPE, targetId: commentId, fanId: candidate.targetUserId,
               idempotencyKey, generation: candidateGeneration, priority: 65,
-              payload: { candidateId: candidate.id, sfsActionOrdinal: ++actionOrdinal, targetUserId: candidate.targetUserId, postId, commentId, authorId: clean(comment.authorId, 160),
+              payload: { pacing, candidateId: candidate.id, sfsActionOrdinal: ++actionOrdinal, targetUserId: candidate.targetUserId, postId, commentId, authorId: clean(comment.authorId, 160),
                 sourceRevision: sourceRevision(control.modules.sfs, "comment_likes") },
-              status: "QUEUED", scheduledAt: now, notBefore: cursor, maxAttempts: settings.maxAttempts,
+              status: "QUEUED", scheduledAt: now, notBefore, maxAttempts: settings.maxAttempts,
             } });
+            cursor = notBefore;
+            timeline.reserve(notBefore);
             likeCount += 1;
             if (Number.isFinite(remainingLikeCapacity)) remainingLikeCapacity -= 1;
           } catch (error) {
@@ -571,16 +580,19 @@ async function applySfsTargetScanCompletion({ job, result, db = prisma }) {
     }
 
     const positive = commentCount > 0 || likeCount > 0 || posts.some((post) => object(post).ownComment === true);
-    const cleanupDelay = positive
-      ? randomBetween(settings.unfollowMinMinutes * 60_000, settings.unfollowMaxMinutes * 60_000)
-      : randomBetween(settings.quickUnfollowMinMs, settings.quickUnfollowMaxMs);
-    const unfollowAt = new Date(Math.max(cursor.getTime(), now.getTime()) + cleanupDelay);
+    // Once the scan has completed, the displayed window applies even when
+    // no action was scheduled. An uncompleted scan still has its safety job.
+    const cleanupDelay = randomBetween(settings.unfollowMinMinutes * 60_000, settings.unfollowMaxMinutes * 60_000);
+    const cleanupPacing = {};
+    const unfollowAt = timeline.next({
+      pacing: cleanupPacing, after: cursor, minAt: new Date(+cursor + cleanupDelay),
+    });
     if (candidate.safetyUnfollowDeliveryId) await tx.automationDelivery.updateMany({
       where: { id: candidate.safetyUnfollowDeliveryId, status: { in: ["QUEUED", "RETRY_SCHEDULED", "PAUSED"] } },
       data: {
         notBefore: unfollowAt, status: "QUEUED", failureCode: null, lastError: null,
         payload: {
-          candidateId: candidate.id, sfsActionOrdinal: 2147483647, safetyCleanup: true, originalFollowing: false, plannedAfterScan: true,
+          pacing: cleanupPacing, candidateId: candidate.id, sfsActionOrdinal: 2147483647, safetyCleanup: true, originalFollowing: false, plannedAfterScan: true,
           ...(object(candidate.metadata).followEffectOwnership === "OWNED" ? {
             effectOwnership: "OWNED",
             followDeliveryId: clean(object(candidate.metadata).followEffectDeliveryId, 160),
@@ -592,7 +604,7 @@ async function applySfsTargetScanCompletion({ job, result, db = prisma }) {
     await tx.sfsTargetCandidate.update({ where: { id: candidate.id }, data: {
       state: positive ? "ACTING" : "UNFOLLOW_DUE", phase: positive ? "ACTIONS" : "UNFOLLOW",
       commentsPlanned: commentCount, likesPlanned: likeCount, unfollowAt, latestError: null,
-      metadata: { ...object(candidate.metadata), lastTemplateId, pinnedCount: posts.length, scanCompletedAt: now.toISOString(), positive },
+      metadata: { ...object(candidate.metadata), pinnedCount: posts.length, scanCompletedAt: now.toISOString(), positive },
     } });
     return { type: "sfs_target_scan", applied: true, commentsPlanned: commentCount, likesPlanned: likeCount, unfollowAt };
   }, { timeout: 30_000 });
@@ -618,6 +630,10 @@ async function validateSfsDelivery({ delivery, control, now = new Date(), db = p
   if (candidate.ignored) return { ok: false, terminal: true, code: "ignored" };
   const denied = await require("./automation-withdrawal-service").validateWithdrawal({ delivery, control, db });
   if (denied) return denied;
+  if (delivery.actionType === SFS_COMMENT_POST_ACTION_TYPE) {
+    const denied = await sequence.validateSequence({ db, candidate, delivery, now });
+    if (denied) return denied;
+  }
   if (delivery.notBefore && delivery.notBefore.getTime() > now.getTime()) return { ok: false, terminal: false, code: "not_before", retryAt: delivery.notBefore };
   if (delivery.actionType !== SFS_FOLLOW_TARGET_ACTION_TYPE) return { ok: true, candidate };
 
@@ -657,6 +673,7 @@ async function finalizeSfsSuccess({ delivery, outcomeCode, result = {}, db = pri
   if (!delivery || delivery.moduleKey !== SFS_MODULE_KEY) return null;
   const candidateId = clean(object(delivery.payload).candidateId, 160);
   const authority = candidateId ? await readSfsProjectionAuthority(db, delivery, { includeCompleted: isSfsCleanupDelivery(delivery) }) : null;
+  await sequence.recordComment({ db, delivery, authority, outcomeCode });
   if (!authority) return null;
   const { candidate } = authority;
   if (delivery.actionType === SFS_FOLLOW_TARGET_ACTION_TYPE) {
@@ -786,7 +803,7 @@ async function listSfs({ agencyId, creatorId, search = "", state = null, offset 
   const quotas = { follow: followQuota, commentLikes: commentLikesQuota,
     templates: templateQuotas.map(quota => ({ templateId: quota.key, ...quota })) };
   const dayRange = { gte: new Date(followQuota.periodStart), lt: new Date(followQuota.periodEnd) };
-  const month = monthStart();
+  const { monthStart: month, now } = await readAutomationDay({ db, agencyId });
   const [items, count, ready, discovery, metricsRows] = await Promise.all([
     db.sfsTargetCandidate.findMany({ where, orderBy: [{ updatedAt: "desc" }, { discoveredAt: "desc" }], skip, take }),
     db.sfsTargetCandidate.count({ where }), sessionWriteWorkerCount({ agencyId, creatorId, db }),
@@ -810,7 +827,7 @@ async function listSfs({ agencyId, creatorId, search = "", state = null, offset 
   const decisionRows = items.map((item) => {
     const current = currentByFan.get(String(item.targetUserId || "")) || null;
     const episode = episodeBlocks.get(item.id);
-    const decision = evaluateSfsFollowCurrent(item, current, settings, new Date(), {}, { planningEpisodeTerminal: episode?.terminal === true });
+    const decision = evaluateSfsFollowCurrent(item, current, settings, now, {}, { planningEpisodeTerminal: episode?.terminal === true });
     const rel = current?.relationship || null;
     return {
       ...item,

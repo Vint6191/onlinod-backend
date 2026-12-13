@@ -9,6 +9,7 @@ const { LIKES_DISCOVERY_JOB_KEY } = require("./likes-constants");
 const { SFS_DISCOVERY_JOB_KEY, SFS_TARGET_SCAN_JOB_KEY } = require("./sfs-constants");
 const JOB_MODULES = new Map([[LIKES_DISCOVERY_JOB_KEY, "likes"], [SFS_DISCOVERY_JOB_KEY, "sfs"], [SFS_TARGET_SCAN_JOB_KEY, "sfs"]]);
 const PAGE = 400;
+const followBackTarget = require("./follow-back-target-service");
 function presentTransition(row) {
   return row ? {
     id: String(row.id), phase: row.mode, scope: row.moduleKey ? "module" : row.creatorId ? "creator" : "workspace",
@@ -79,6 +80,8 @@ const RESUME_ELIGIBLE_DELIVERIES_SQL = `/* automation216_resume_eligible */
   LEFT JOIN "AutomationControlState" cc ON cc."agencyId"=d."agencyId" AND cc."scopeKey"='creator:'||d."creatorId"
   LEFT JOIN "AutomationControlState" m ON m."agencyId"=d."agencyId" AND m."scopeKey"='creator:'||d."creatorId"||':module:'||d."moduleKey"
   WHERE ${scopeSQL} AND d.status='PAUSED'
+    AND NOT (d."moduleKey"='follow_back' AND d."failureCode" IS NOT DISTINCT FROM '${followBackTarget.WAIT}'
+      AND d.result->>'followBackWaitFor' IS NOT NULL)
     AND d."moduleKey" IN ('follow_back','bumps','likes','follow','sfs')
     AND COALESCE(w.enabled,true) AND COALESCE(cc.enabled,true)
     AND ((m.enabled AND m.settings->'enabled'='true'::jsonb) OR ${recoverySQL})`;
@@ -107,10 +110,13 @@ async function pauseDeliveriesForControl(db, rows, code, reason) {
 }
 
 async function resumeDeliveriesForControl(db, rows) {
+  const {ordinary,changed} = await followBackTarget.partitionResume(db,rows);
+  if (!ordinary.length) return changed;
+  rows=ordinary;
   // Historic PAUSED rows with an exhausted budget have no trustworthy
   // per-lease refund record. Never turn them into unclaimable QUEUED rows.
   const exhausted = `d.attempts>=d."maxAttempts" AND NOT COALESCE(${recoverySQL},false)`;
-  return db.$queryRawUnsafe(`WITH observed AS (
+  const resumed = await db.$queryRawUnsafe(`WITH observed AS (
       SELECT * FROM jsonb_to_recordset($1::jsonb) AS o(id text,"leaseRevision" int)
     ) UPDATE "AutomationDelivery" d SET
       status=CASE WHEN ${exhausted} OR d."controlPausedFrom"='RETRY_SCHEDULED' THEN 'RETRY_SCHEDULED' ELSE 'QUEUED' END,
@@ -121,6 +127,7 @@ async function resumeDeliveriesForControl(db, rows) {
       "updatedAt"=clock_timestamp() AT TIME ZONE 'UTC'
     FROM observed o WHERE d.id=o.id AND d."agencyId"=$2 AND d."originKind"='AUTOMATION'
       AND d.status='PAUSED' AND d."leaseRevision"=o."leaseRevision" RETURNING ${changedColumns}`,observed(rows),rows[0].agencyId);
+  return changed.concat(resumed);
 }
 function jobFilter(task) {
   return { agencyId: task.agencyId, ...(task.creatorId ? {creatorId:task.creatorId} : {}),
@@ -180,7 +187,9 @@ async function processAutomationControlBatch({db=require("../prisma"),agencyId=n
     await lockAutomationWriteCommitFence({db:tx,agencyId:task.agencyId,creatorId:task.creatorId});
     const code=task.moduleKey?"module_disabled":task.creatorId?"creator_disabled":"workspace_disabled";
     const reason=task.scopeKey+" disabled";
-    const rows=await tx.$queryRawUnsafe(`SELECT d.id,d."agencyId",d.status,d."leaseRevision" ${match}
+    const rows=await tx.$queryRawUnsafe(`SELECT d.id,d."agencyId",d.status,d."leaseRevision",d."moduleKey",d."actionType",
+      d."creatorId",d."originKind",d."targetId",d."fanId",d.generation,d."idempotencyKey",d."createdAt",d.attempts,d."maxAttempts",
+      CASE WHEN d."moduleKey"='follow_back' THEN d.payload END AS payload ${match}
       ORDER BY d.id LIMIT ${PAGE} FOR UPDATE OF d`,...params);
     let changed=[],jobs=0;
     if(rows.length){

@@ -72,7 +72,7 @@ async function calendar(db, agencyId) {
     const now = await dbAuthorityNow({ db }), timezone = await configuredTimezone(db, agencyId), b = await boundaries(db, now, timezone);
     await db.$executeRawUnsafe(`INSERT INTO "AutomationDailyQuotaCalendar"
       ("agencyId","periodId",timezone,day,"periodStart","periodEnd","windowStart","seededAt","updatedAt")
-      SELECT id,$2,$3,$4,$5,$6,$5,$7,$7 FROM "Agency" WHERE id=$1 ON CONFLICT ("agencyId") DO NOTHING`,
+      SELECT id,$2,$3,$4,($5::timestamptz AT TIME ZONE 'UTC'),($6::timestamptz AT TIME ZONE 'UTC'),($5::timestamptz AT TIME ZONE 'UTC'),($7::timestamptz AT TIME ZONE 'UTC'),($7::timestamptz AT TIME ZONE 'UTC') FROM "Agency" WHERE id=$1 ON CONFLICT ("agencyId") DO NOTHING`,
     agencyId, `quota-period:${randomUUID()}`, timezone, b.day, date(b.start), date(b.end), now);
     rows = await db.$queryRawUnsafe('SELECT * FROM "AutomationDailyQuotaCalendar" WHERE "agencyId"=$1', agencyId);
     if (!rows[0]) throw failure("AUTOMATION_QUOTA_AGENCY_INVALID", undefined, 403);
@@ -87,13 +87,53 @@ async function calendar(db, agencyId) {
     // The new zone's preceding midnight can be earlier than the old boundary.
     // Query that overlap too: changing zones never grants a second full budget.
     await db.$executeRawUnsafe(`UPDATE "AutomationDailyQuotaCalendar" SET
-      "periodId"=$3,timezone=$4,day=$5,"periodStart"=$6,"periodEnd"=$7,"windowStart"=$8,
-      "pendingTimezone"=NULL,"pendingTimezoneEffectiveAt"=NULL,"updatedAt"=$9
+      "periodId"=$3,timezone=$4,day=$5,"periodStart"=($6::timestamptz AT TIME ZONE 'UTC'),"periodEnd"=($7::timestamptz AT TIME ZONE 'UTC'),"windowStart"=($8::timestamptz AT TIME ZONE 'UTC'),
+      "pendingTimezone"=NULL,"pendingTimezoneEffectiveAt"=NULL,"updatedAt"=($9::timestamptz AT TIME ZONE 'UTC')
       WHERE "agencyId"=$1 AND "periodId"=$2`, agencyId,row.periodId,`quota-period:${randomUUID()}`,timezone,b.day,periodStart,date(b.end),date(b.start),now);
     rows = await db.$queryRawUnsafe('SELECT * FROM "AutomationDailyQuotaCalendar" WHERE "agencyId"=$1', agencyId);
   }
   throw failure("AUTOMATION_QUOTA_CLOCK_UNSTABLE");
 }
+// Admission, planning and UI share the accounting calendar. During a
+// timezone switch, windowStart also includes the overlapping part of the day.
+async function readAutomationDay({db, agencyId}) {
+  if (!text(agencyId)) throw failure("AUTOMATION_QUOTA_SCOPE_REQUIRED", undefined, 400);
+  // Non-SQL service adapters have no timezone storage. A real DB error must
+  // propagate. In particular never silently substitute the host timezone.
+  if (typeof db?.$queryRawUnsafe !== "function") {
+    const now = await dbAuthorityNow({db, fallbackNow: new Date()});
+    const start = new Date(now);
+    start.setUTCHours(0, 0, 0, 0);
+    const end = new Date(start);
+    end.setUTCDate(end.getUTCDate() + 1);
+    const monthStart = new Date(start);
+    monthStart.setUTCDate(1);
+    return { now, start, end, monthStart, timezone: "UTC" };
+  }
+  const {row, now} = await calendar(db, agencyId);
+  const [month] = await db.$queryRawUnsafe(
+    `SELECT (date_trunc('month', $1::timestamptz AT TIME ZONE $2) AT TIME ZONE $2) AT TIME ZONE 'UTC' AS start`,
+    now, row.timezone);
+  return { now, start: date(row.windowStart), end: date(row.periodEnd),
+    monthStart: date(month.start), timezone: row.timezone };
+}
+
+function followDailyFilter({agencyId, creatorId, moduleKey, day, month = false}) {
+  if (moduleKey !== "follow_back" && moduleKey !== "follow") throw failure("AUTOMATION_QUOTA_SPEC_INVALID");
+  return { agencyId, creatorId, moduleKey, actionType: moduleKey === "follow_back" ? "FOLLOW_BACK" : "FOLLOW_FAN",
+    status: "COMPLETED", finishedAt: { gte: month ? day.monthStart : day.start, lt: day.end } };
+}
+
+async function followBudgetWait({db, delivery, settings}) {
+  // A compensating follow restores a prior state. A new-cycle quota may
+  // never strand the second half of an already committed unfollow.
+  if (delivery.actionType === "FOLLOW_FAN") return null;
+  const day = await readAutomationDay({db, agencyId: delivery.agencyId});
+  const completed = await db.automationDelivery.count({where: followDailyFilter({...delivery, day})});
+  return completed < settings.dailyLimit ? null
+    : { ok: false, terminal: false, code: "daily_limit", retryAt: day.end, serverNow: day.now };
+}
+
 async function projections(db, s, specs, current) {
   const { row, now } = current;
   const encoded = JSON.stringify(specs.map((spec,ordinal)=>({ordinal,kind:spec.quotaKind,key:spec.quotaKey,module:QUOTA_ACTIONS[spec.quotaKind][0],action:QUOTA_ACTIONS[spec.quotaKind][1]})));
@@ -102,14 +142,14 @@ async function projections(db, s, specs, current) {
     SELECT s.ordinal,COALESCE(sum(g.weight),0)::bigint AS used,COALESCE(bool_or(g.legacy),false) AS conservative
     FROM specs s LEFT JOIN "AutomationDailyQuotaGrant" g ON g."agencyId"=$1 AND g."creatorId"=$2 AND g."quotaKind"=s.kind
       AND (g."quotaKey"=s.key OR (s.kind='SFS_COMMENT_TEMPLATE' AND g."quotaKey"='*'))
-      AND g."chargedAt">=$3 AND g."chargedAt"<$4 AND g."releasedAt" IS NULL GROUP BY s.ordinal`,...params);
+      AND g."chargedAt">=($3::timestamptz AT TIME ZONE 'UTC') AND g."chargedAt"<($4::timestamptz AT TIME ZONE 'UTC') AND g."releasedAt" IS NULL GROUP BY s.ordinal`,...params);
   const pendingRows=await db.$queryRawUnsafe(`WITH specs AS (SELECT * FROM jsonb_to_recordset($5::jsonb) AS x(ordinal integer,kind text,key text,module text,action text))
     SELECT s.ordinal,count(d.id)::bigint AS pending FROM specs s LEFT JOIN "AutomationDelivery" d
       ON d."agencyId"=$1 AND d."creatorId"=$2 AND d."moduleKey"=s.module AND d."actionType"=s.action AND d.status=ANY($6::text[])
       AND (s.kind<>'SFS_COMMENT_TEMPLATE' OR d.payload->>'templateId'=s.key OR NULLIF(btrim(d.payload->>'templateId'),'') IS NULL)
       AND NOT EXISTS (SELECT 1 FROM "AutomationDailyQuotaGrant" g WHERE g."agencyId"=$1 AND g."creatorId"=$2
         AND g."deliveryId"=d.id AND g."quotaKind"=s.kind AND (g."quotaKey"=s.key OR (s.kind='SFS_COMMENT_TEMPLATE' AND g."quotaKey"='*'))
-        AND g."chargedAt">=$3 AND g."chargedAt"<$4 AND g."releasedAt" IS NULL) GROUP BY s.ordinal`,...params,ACTIVE);
+        AND g."chargedAt">=($3::timestamptz AT TIME ZONE 'UTC') AND g."chargedAt"<($4::timestamptz AT TIME ZONE 'UTC') AND g."releasedAt" IS NULL) GROUP BY s.ordinal`,...params,ACTIVE);
   const byTotal=new Map(totals.map(x=>[Number(x.ordinal),x])),byPending=new Map(pendingRows.map(x=>[Number(x.ordinal),x]));
   return specs.map((spec,index)=>{
     const used=Number(byTotal.get(index)?.used||0),pending=Number(byPending.get(index)?.pending||0);
@@ -178,7 +218,7 @@ async function reserveDailyQuota(input) {
       const rows=await db.$queryRawUnsafe(`WITH instant AS MATERIALIZED (SELECT clock_timestamp() AT TIME ZONE 'UTC' AS at)
         INSERT INTO "AutomationDailyQuotaGrant"
         (id,"agencyId","creatorId","deliveryId","writeCommitRevision","quotaKind","quotaKey","periodId",day,timezone,"chargedAt","validUntil",weight,legacy,"userId","deviceId","gatePermitId")
-        SELECT $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,i.at,$11,1,FALSE,$12,$13,$14 FROM instant i WHERE i.at<$11
+        SELECT $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,i.at,($11::timestamptz AT TIME ZONE 'UTC'),1,FALSE,$12,$13,$14 FROM instant i WHERE i.at<($11::timestamptz AT TIME ZONE 'UTC')
         RETURNING *`, `quota-grant:${randomUUID()}`,s.agencyId,s.creatorId,deliveryId,revision,spec.quotaKind,spec.quotaKey,current.row.periodId,current.row.day,current.row.timezone,validUntil,userId,deviceId,gatePermitId);
       if(!rows[0]) continue;
       const post={row:current.row,now:date(rows[0].chargedAt)};
@@ -195,7 +235,7 @@ async function queueDailyQuotaTimezoneChange(input) {
     const timezone=await timezoneName(db,input.timezone),current=await calendar(db,agencyId);
     const pending=timezone===current.row.timezone?null:timezone;
     await db.$executeRawUnsafe(`UPDATE "AutomationDailyQuotaCalendar" SET "pendingTimezone"=$2,
-      "pendingTimezoneEffectiveAt"=CASE WHEN $2::text IS NULL THEN NULL ELSE "periodEnd" END,"updatedAt"=$3 WHERE "agencyId"=$1`,agencyId,pending,current.now);
+      "pendingTimezoneEffectiveAt"=CASE WHEN $2::text IS NULL THEN NULL ELSE "periodEnd" END,"updatedAt"=($3::timestamptz AT TIME ZONE 'UTC') WHERE "agencyId"=$1`,agencyId,pending,current.now);
     return {ok:true,timezone:current.row.timezone,pendingTimezone:pending,pendingTimezoneEffectiveAt:pending?iso(current.row.periodEnd):null};
   },{timeout:30_000});
 }
@@ -238,4 +278,4 @@ async function findProvablyUnusedDailyQuotaGrants(input) {
       AND ($1::text IS NULL OR g."agencyId"=$1) AND ($2::text[] IS NULL OR g."creatorId"=ANY($2::text[]))
     ORDER BY g."unusedGateCanceledAt",g.id LIMIT $3`,agencyId,creatorIds,limit);
 }
-module.exports={DAILY_QUOTA_PROTOCOL:AUTOMATION_DAILY_QUOTA_PROTOCOL,AUTOMATION_DAILY_QUOTA_PROTOCOL,QUOTA_ACTIONS,readDailyQuota,readDailyQuotaBatch,reserveDailyQuota,queueDailyQuotaTimezoneChange,releaseUnusedDailyQuota,findProvablyUnusedDailyQuotaGrants};
+module.exports={readAutomationDay,followDailyFilter,followBudgetWait,DAILY_QUOTA_PROTOCOL:AUTOMATION_DAILY_QUOTA_PROTOCOL,AUTOMATION_DAILY_QUOTA_PROTOCOL,QUOTA_ACTIONS,readDailyQuota,readDailyQuotaBatch,reserveDailyQuota,queueDailyQuotaTimezoneChange,releaseUnusedDailyQuota,findProvablyUnusedDailyQuotaGrants};

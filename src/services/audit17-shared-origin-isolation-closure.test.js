@@ -24,7 +24,10 @@ test("Audit17 automation product control is origin-isolated while shared write l
   }
   assert.match(history, /compactAutomationDeliveries[\s\S]*originKind:\s*"AUTOMATION"/);
   assert.match(history, /getAutomationMetrics[\s\S]*originKind:\s*"AUTOMATION"/);
-  assert.match(pacing, /latestWriteState[\s\S]*originKind:\s*"AUTOMATION"/);
+  for (const fn of ["writeState", "completedWrite"]) {
+    const body = pacing.split("function " + fn + "(")[1]?.split("\n}")[0];
+    assert.match(body, /originKind:\s*"AUTOMATION"/, fn);
+  }
   assert.match(server, /listActivity[\s\S]*originKind:\s*"AUTOMATION"/);
   assert.match(action, /CREATOR_WRITE_LANE_STATUSES/);
   assert.doesNotMatch(action, /creatorId\s*\+\s*originKind/);

@@ -382,7 +382,11 @@ function loadGenerationServices(db) {
 test("Closure2 Likes S1 completion/failure cannot overwrite current S2", async () => {
   let writes = 0;
   const tx = {
-    $queryRawUnsafe: async (sql) => { if (/pg_advisory_xact_lock/.test(String(sql))) throw new Error("void deserialization"); return []; },
+    $queryRawUnsafe: async (sql) => {
+      if (/pg_advisory_xact_lock/.test(String(sql))) throw new Error("void deserialization");
+      if (sql.includes('clock_timestamp() AS "authorityNow"')) return [{ authorityNow: new Date() }];
+      return [];
+    },
     $executeRawUnsafe: async () => 1,
     subscriberDirectoryState: { findFirst: async () => ({ currentRunId: "S2" }) },
     automationContentCandidate: { updateMany: async () => { writes += 1; return { count: 1 }; } },
@@ -465,6 +469,22 @@ function commitRaceDb({ moduleKey, targetId, actionType }) {
     createdAt: new Date(Date.now() - 10_000), generation: 1,
   };
   const db = {
+    async $queryRawUnsafe(sql, ...args) {
+      const authorityNow = new Date();
+      const periodStart = new Date(authorityNow);
+      periodStart.setUTCHours(0, 0, 0, 0);
+      if (sql.includes('clock_timestamp() AS "authorityNow"')) return [{ authorityNow }];
+      if (sql.startsWith('SELECT * FROM "AutomationDailyQuotaCalendar"')) {
+        assert.equal(args[0], "agency-1");
+        return [{ agencyId: args[0], timezone: "UTC", periodStart, windowStart: periodStart,
+          periodEnd: new Date(periodStart.getTime() + 86_400_000) }];
+      }
+      if (sql.startsWith("SELECT (date_trunc('month'")) return [{ start: new Date(periodStart.setUTCDate(1)) }];
+      if (sql.includes('FROM "AgencyMember"')) {
+        return [await db.agencyMember.findFirst({ where: { id: args[0], userId: args[1], agencyId: args[2] } })].filter(Boolean);
+      }
+      throw new Error(`Unexpected commit race query: ${sql}`);
+    },
     $executeRawUnsafe: async (sql, generation) => {
       if (sql === "SELECT pg_advisory_xact_lock_shared(hashtext($1))") { assert.equal(generation, "agency-lifecycle:agency-1"); return 1; }
       if (sql.includes("set_config('lock_timeout'") || sql === "SET CONSTRAINTS ALL IMMEDIATE") return 1;
