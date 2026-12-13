@@ -1,5 +1,5 @@
 {
-  "version": "nod_current_v56_vault_catalog_owner",
+  "version": "nod_current_v57_job_coverage",
   "migrations": [
     {
       "migration": "20261014000000_notification_source_ledger",
@@ -252,6 +252,10 @@
     {
       "migration": "20261213170000_vault_catalog_owner",
       "checksum": "f89e6c60530bd0f8ecbb2059f38fba052bc76c741eb2770fe59521f8261aad10"
+    },
+    {
+      "migration": "20261213190000_job_coverage",
+      "checksum": "94f95e4f60dd3f63e113730d35add9a6dfbe7536f4e5df374f7be25a0cf3a65f"
     }
   ],
   "extension": {
@@ -518,6 +522,10 @@
       },
       {
         "name": "VaultCatalogOwner",
+        "persistence": "p"
+      },
+      {
+        "name": "FanPointReceipt",
         "persistence": "p"
       }
     ],
@@ -6105,6 +6113,86 @@
         "udt_name": "timestamp",
         "is_nullable": "NO",
         "column_default": "(clock_timestamp() AT TIME ZONE 'UTC'::text)"
+      },
+      {
+        "table": "FanPointReceipt",
+        "name": "jobId",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "FanPointReceipt",
+        "name": "fanId",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "FanPointReceipt",
+        "name": "agencyId",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "FanPointReceipt",
+        "name": "creatorId",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "FanPointReceipt",
+        "name": "demandKey",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "FanPointReceipt",
+        "name": "outcome",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "FanPointReceipt",
+        "name": "confirmedAt",
+        "data_type": "timestamp with time zone",
+        "udt_name": "timestamptz",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "FanPointReceipt",
+        "name": "freshUntil",
+        "data_type": "timestamp with time zone",
+        "udt_name": "timestamptz",
+        "is_nullable": "YES",
+        "column_default": null
+      },
+      {
+        "table": "FanPointReceipt",
+        "name": "retryAt",
+        "data_type": "timestamp with time zone",
+        "udt_name": "timestamptz",
+        "is_nullable": "YES",
+        "column_default": null
+      },
+      {
+        "table": "FanPointReceipt",
+        "name": "code",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "YES",
+        "column_default": null
       }
     ],
     "enums": [],
@@ -6231,11 +6319,6 @@
         "hash": "5e28f46ecc6a40722a68a70da991785e1e9c3ffb759905c25d2918c83397c8e0"
       },
       {
-        "name": "onlinod_sync_creator_task_activity",
-        "args": "",
-        "hash": "6e15a795e85e5e717f52b0bf909802286b08ece5f5605346681683b3065d2d57"
-      },
-      {
         "name": "onlinod_traffic_member_metrics_v2",
         "args": "member_id text",
         "hash": "85dbdfde605ff69021ba66b982863774b8c72de803df15352c4fbf005b2dbe3b"
@@ -6334,6 +6417,11 @@
         "name": "inbound_review_publish_retry",
         "args": "",
         "hash": "1574dcf8be3377f6c8add77be163ca3855159cc9c338d8b680085eeed219431e"
+      },
+      {
+        "name": "onlinod_sync_creator_task_activity",
+        "args": "",
+        "hash": "5f8c8db17b426fda3f54601583ecb687bd6b85733c4a3f06c7c5cab2b8afb8d9"
       }
     ],
     "triggers": [
@@ -8674,6 +8762,22 @@
         "deferrable": false,
         "deferred": false,
         "definition": "CHECK ((status = ANY (ARRAY['ACTIVE'::text, 'PAUSED'::text, 'CANCELLED'::text, 'COMPLETED'::text, 'FAILED'::text])))"
+      },
+      {
+        "table": "FanPointReceipt",
+        "name": "FanPointReceipt_jobId_fkey",
+        "type": "f",
+        "deferrable": false,
+        "deferred": false,
+        "definition": "FOREIGN KEY (\"jobId\") REFERENCES \"JobInstance\"(id) ON DELETE CASCADE"
+      },
+      {
+        "table": "FanPointReceipt",
+        "name": "FanPointReceipt_pkey",
+        "type": "p",
+        "deferrable": false,
+        "deferred": false,
+        "definition": "PRIMARY KEY (\"jobId\", \"fanId\")"
       }
     ],
     "indexes": [
@@ -10530,6 +10634,33 @@
         "options": "0 0",
         "expressions": null,
         "predicate": null
+      },
+      {
+        "table": "FanPointReceipt",
+        "name": "FanPointReceipt_demand_idx",
+        "unique": false,
+        "keys": "3 4 5 2 7",
+        "options": "0 0 0 0 3",
+        "expressions": null,
+        "predicate": null
+      },
+      {
+        "table": "FanPointReceipt",
+        "name": "FanPointReceipt_pkey",
+        "unique": true,
+        "keys": "1 2",
+        "options": "0 0",
+        "expressions": null,
+        "predicate": null
+      },
+      {
+        "table": "JobInstance",
+        "name": "JobInstance_unverified_analytics_completion_idx",
+        "unique": false,
+        "keys": "1",
+        "options": "0",
+        "expressions": null,
+        "predicate": "((status = ANY (ARRAY['CLAIMED'::text, 'SCHEDULED'::text])) AND (\"jobKey\" = ANY (ARRAY['fetch_earnings'::text, 'fetch_campaigns'::text, 'financial_transactions_scan'::text])) AND ((continuation ->> 'driverPhase'::text) = 'complete'::text) AND ((continuation ->> 'validationVersion'::text) IS DISTINCT FROM '1'::text))"
       }
     ]
   }

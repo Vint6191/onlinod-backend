@@ -139,11 +139,24 @@ test("Phase3 closure: Likes discovery passes a fresh prefix and rolls back its c
   const cohort = ["0", "1", "2", "3", "4"].map((fanId) => ({ id: fanId, fanId, runId: "run" }));
   const tx = {
     async $executeRawUnsafe() { return 1; },
+    async $queryRawUnsafe(sql, agencyId, creatorId, runId) {
+      if (sql.includes('clock_timestamp() AS "authorityNow"')) return [{ authorityNow: new Date() }];
+      assert.match(sql, /FROM "JobInstance"/);
+      assert.deepEqual([agencyId, creatorId, runId], ["a", "c", "run"]);
+      return [];
+    },
     subscriberDirectoryState: { async findFirst() { return { currentRunId: "run" }; } },
     subscriberScanItem: { async findMany({ where, take }) { return cohort.filter((r) => !where.fanId?.gt || r.fanId > where.fanId.gt).slice(0, take); } },
     fanConsumerCursor: { async findUnique() { return cursor; }, async upsert({ create, update }) { cursor = { ...(cursor || create), ...update }; } },
     hiddenOnlineUser: { async findMany() { return []; } },
-    automationContentDiscoveryState: { async findMany() { return [{ ownerFanId: "0" }, { ownerFanId: "1" }]; } },
+    automationContentDiscoveryState: { async findMany() {
+      return ["0", "1"].map(ownerFanId => ({
+        ownerFanId, snapshotRunId: "run", status: "READY", lastSuccessAt: new Date(), sourceErrors: [],
+        metadata: { sources: Object.fromEntries(["profile", "pinned", "videos"].map(key => [
+          key, { acceptedAt: new Date().toISOString(), postLimit: 10, contentMaxAgeDays: 30 },
+        ])) },
+      }));
+    } },
     creatorFan: { async findMany() { return []; } },
   };
   const db = { async $transaction(work) {
@@ -167,7 +180,10 @@ test("Phase3 closure: Likes discovery passes a fresh prefix and rolls back its c
     delete require.cache[likesId];
     const { scheduleLikesDiscovery } = require("./likes-service");
     const input = { db, agencyId: "a", creatorId: "c", maxFans: 2 };
-    assert.equal((await scheduleLikesDiscovery(input)).reason, "discovery_fresh_or_no_fans");
+    const covered = await scheduleLikesDiscovery(input);
+    assert.equal(covered.reason, "recently_done");
+    assert.equal(covered.created, false);
+    assert.deepEqual(covered.jobs, []);
     assert.equal(cursor.afterKey, "1");
     await assert.rejects(() => scheduleLikesDiscovery(input), /injected planning failure/);
     assert.equal(cursor.afterKey, "1");

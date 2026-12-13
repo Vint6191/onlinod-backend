@@ -140,4 +140,4 @@ async function validateFanDataBatchReuse({ db, job, chunkResult, now }) {
     || !isDeepStrictEqual([...chunkResult.reusedUnavailableFanIds || []].sort(),
       reused.filter(id => rechecked.reusedUnavailableFanIds.includes(id)).sort())) fail("FAN_DATA_BATCH_REUSE_STALE");
 }
-module.exports = { recheckFanDataBatchDemand, assertFanDataBatchProgress, validateFanDataBatchReuse, MAX_BATCH };
+module.exports = { compatibleFieldsSatisfied, recheckFanDataBatchDemand, assertFanDataBatchProgress, validateFanDataBatchReuse, MAX_BATCH };

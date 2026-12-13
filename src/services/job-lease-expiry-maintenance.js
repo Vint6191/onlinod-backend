@@ -96,9 +96,14 @@ async function runProviderWaiterAndJobExpiry({ db } = {}) {
   catch (error) { retention = { ok: false, reason: error.code || "PROVIDER_WAITER_RETENTION_FAILED" }; }
   try { jobLeaseExpiry = await recoverExpiredJobs(db); }
   catch (error) { jobLeaseExpiry = { ok: false, reason: error.code || "JOB_LEASE_SWEEP_FAILED", errors: 1 }; }
-  if (retention.ok && jobLeaseExpiry.ok) return { ...retention, jobLeaseExpiry };
-  return { ...retention, jobLeaseExpiry, ok: false, errors: (retention.ok ? 0 : 1) + (jobLeaseExpiry.errors || 0),
-    reason: !retention.ok ? retention.reason : jobLeaseExpiry.reason || "JOB_LEASE_EXPIRY_PARTIAL" };
+  let completionRecheck;
+  try { completionRecheck = await require("./analytics-completion-maintenance").recoverUnverifiedCompletions(db); }
+  catch { completionRecheck = { ok: false, errors: 1 }; }
+  const result = { ...retention, jobLeaseExpiry, completionRecheck };
+  if (retention.ok && jobLeaseExpiry.ok && completionRecheck.ok) return result;
+  return { ...result, ok: false, errors: (retention.ok ? 0 : 1) + (jobLeaseExpiry.errors || 0) + (completionRecheck.errors || 0),
+    reason: !retention.ok ? retention.reason : !jobLeaseExpiry.ok ? jobLeaseExpiry.reason || "JOB_LEASE_EXPIRY_PARTIAL"
+      : "ANALYTICS_COMPLETION_RECHECK_PARTIAL" };
 }
 
 module.exports = { runProviderWaiterAndJobExpiry };

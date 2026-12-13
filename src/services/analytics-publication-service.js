@@ -10,11 +10,11 @@ const { lockDbAdvisoryXact } = require("./db-transaction-service");
 const { collectionCommand, COLLECTOR_TYPES } = require("./analytics-collector-control-service");
 const { stampObservationStart, observationStartForJob } = require("./analytics-observation-time");
 const directoryCounts = require("./campaign-directory-count-authority");
-const { isTransientDatabaseError, describeDatabaseFailure } = require("./db-retry-policy");
 const { publishDomainWork, claimDomainWorkBatch, lockDomainWorkClaimForCommit,
-  ackDomainWorkClaim, yieldDomainWorkClaim, failDomainWorkClaim } = require("./domain-work-authority-service");
+  ackDomainWorkClaim, yieldDomainWorkClaim } = require("./domain-work-authority-service");
 
-const KEYS = new Set(["fetch_earnings", "fetch_campaigns", "financial_transactions_scan"]);
+const { isTransientDatabaseError } = require("./db-retry-policy");
+const completion = require("./analytics-completion-authority");
 const PAGE = 200;
 const MAX_JOB_ATTEMPTS = 5;
 function fault(code, status = 409) { return Object.assign(new Error(code), { code, status }); }
@@ -27,7 +27,7 @@ function canonical(value) {
 }
 function payloadHash(value) { return crypto.createHash("sha256").update(canonical(value || {})).digest("hex"); }
 function tokenHash(value) { return crypto.createHash("sha256").update(String(value || "")).digest("hex"); }
-function isAnalyticsPublicationJob(job) { return KEYS.has(job?.jobKey); }
+const isAnalyticsPublicationJob = completion.matches;
 function response(row) {
   if (row.response) return { ...row.response, publicationId: row.id, accepted: true };
   return { accepted: true, publicationId: row.id, publicationPending: true,
@@ -42,6 +42,39 @@ function assertReplay(row, input) {
   return response(row);
 }
 
+function invalidInput(code, message = code) {
+  return Object.assign(fault(code, 422), { message, completionInvalid: true, retryable: false });
+}
+
+// SQL failures and stale ownership are not evidence of a bad descriptor.
+// Only deterministic input and traversal checks can classify a rejection.
+async function validatePublicationInput(db, job, payload) {
+  if (job.jobKey === "financial_transactions_scan") {
+    const authority = require("./financial-receipt-authority");
+    await authority.enter(db);
+    if (authority.enabled(job) && (await authority.completionProof(db, job)).row?.cursor.phase !== "done")
+      throw invalidInput("FINANCIAL_TRAVERSAL_NOT_FINISHED");
+  }
+  if (job.jobKey === "fetch_campaigns") {
+    require("./campaign-traversal-authority-service").assertCompletion(job, payload);
+    await require("./campaign-causal-activation-service").enterCampaignBoundedExecution({ db });
+  }
+  return validatePublicationPayload(job, payload);
+}
+
+function validatePublicationPayload(job, payload) {
+  if (Buffer.byteLength(canonical(payload || {}), "utf8") > 128 * 1024) throw invalidInput("ANALYTICS_COMPLETION_TOO_LARGE");
+  try {
+    if (job.jobKey === "fetch_earnings") return require("./creator-analytics-ledger-service").validateEarningsCompletion(job, payload);
+    if (job.jobKey === "fetch_campaigns") return require("./creator-analytics-ledger-service").validateCampaignCompletion(job, payload);
+    return require("./financial-transactions-service").validateFinancialCompletion(job, payload);
+  } catch (error) {
+    if (error?.retryable === true || isTransientDatabaseError(error)) throw error;
+    const reason = error?.code || "ANALYTICS_COMPLETION_CONTRACT_INVALID";
+    throw invalidInput(reason, error?.message);
+  }
+}
+
 // Called only inside the existing locked lease commit. This is the linearization
 // point: after acceptance the server owns publication of already accepted facts.
 async function acceptAnalyticsPublication({ db, job, userId, deviceId, leaseToken, leaseRevision, result, now }) {
@@ -49,19 +82,7 @@ async function acceptAnalyticsPublication({ db, job, userId, deviceId, leaseToke
   const existing = await db.analyticsPublication.findUnique({ where: { jobId_leaseRevision: { jobId: job.id, leaseRevision } } });
   if (existing) return assertReplay(existing, { userId, deviceId, leaseToken, leaseRevision, result });
   const payload = result || {};
-  if (job.jobKey === "financial_transactions_scan") {
-    const authority = require("./financial-receipt-authority");
-    await authority.enter(db);
-    if (authority.enabled(job) && (await authority.completionProof(db, job)).row?.cursor.phase !== "done") throw fault("FINANCIAL_TRAVERSAL_NOT_FINISHED");
-  }
-  if (job.jobKey === "fetch_campaigns") {
-    require("./campaign-traversal-authority-service").assertCompletion(job, payload);
-    await require("./campaign-causal-activation-service").enterCampaignBoundedExecution({ db });
-  }
-  if (Buffer.byteLength(canonical(payload), "utf8") > 128 * 1024) throw fault("ANALYTICS_COMPLETION_TOO_LARGE", 400);
-  if (job.jobKey === "fetch_earnings") earningsInput(job, payload);
-  else if (job.jobKey === "fetch_campaigns") require("./creator-analytics-ledger-service").validateCampaignCompletion(job, payload);
-  else require("./financial-transactions-service").validateFinancialCompletion(job, payload);
+  await validatePublicationInput(db, job, payload);
   const inputClock = await db.analyticsPublicationInputClock.findUnique({ where: { jobId: job.id } });
   const stage = job.jobKey === "fetch_earnings" ? "EARNINGS_BATCHES"
     : job.jobKey === "fetch_campaigns" ? "CAMPAIGN_DIRECTORY" : "FINANCIAL_ROWS";
@@ -69,7 +90,7 @@ async function acceptAnalyticsPublication({ db, job, userId, deviceId, leaseToke
     id: `${job.id}:${leaseRevision}`, jobId: job.id, agencyId: job.agencyId, creatorId: job.creatorId, userId, deviceId,
     leaseRevision, leaseTokenHash: tokenHash(leaseToken), payloadHash: payloadHash(payload),
     payload, stage, state: "PENDING", cursor: {}, proof: {}, availableAt: now,
-    inputRevision: inputClock?.revision || 0n,
+    inputRevision: inputClock?.revision || 0n, attempts: completion.previousFailures(job, payload),
   } });
   const changed = await db.jobInstance.updateMany({ where: {
     id: job.id, status: "CLAIMED", claimedByDeviceId: deviceId, leaseRevision,
@@ -115,23 +136,21 @@ async function currentGeneration(db, job) {
 }
 
 async function save(db, row, data, now) {
+  if (row.lastError) await db.jobInstance.updateMany({ where: { id: row.jobId, status: "PUBLISHING", leaseRevision: row.leaseRevision }, data: {
+    lastError: null, nextRunAt: now, lastProgressAt: now, progress: { percent: 99, message: "Publishing verified analytics" },
+  } });
   return db.analyticsPublication.update({ where: { id: row.id }, data: {
-    ...data, availableAt: new Date(now.getTime() + 25), attempts: 0, lastError: null,
+    ...data, availableAt: new Date(now.getTime() + 25), lastError: null,
   } });
 }
 function afterId(cursor) { return cursor?.id ? { id: { gt: cursor.id } } : {}; }
 function sumSafe(a, b) {
   const value = a + b;
-  if (!Number.isSafeInteger(value)) throw fault("ANALYTICS_PUBLICATION_AMOUNT_OVERFLOW");
+  if (!Number.isSafeInteger(value)) throw invalidInput("ANALYTICS_PUBLICATION_AMOUNT_OVERFLOW");
   return value;
 }
 function nextCursor(rows) { return rows.length ? { id: rows[rows.length - 1].id } : {}; }
-function earningsInput(job, payload) {
-  return require("./creator-analytics-ledger-service").validateEarningsCompletion(job, payload);
-}
-
-async function earningsUnit(db, job, row, now) {
-  const input = earningsInput(job, row.payload);
+async function earningsUnit(db, job, row, now, input) {
   const dailyWhere = { creatorId: job.creatorId, sourceJobId: job.id,
     sourceScanRunId: input.scanRunId, sourceTimezone: "UTC",
     date: { gte: input.startDate, lte: input.endDate } };
@@ -189,12 +208,12 @@ async function earningsUnit(db, job, row, now) {
     }
     return save(db, row, { cursor: rows.length === PAGE ? nextCursor(rows) : {}, stage: rows.length === PAGE ? row.stage : "FINALIZE" }, now);
   }
-  throw fault("ANALYTICS_PUBLICATION_STAGE_INVALID");
+  throw invalidInput("ANALYTICS_PUBLICATION_STAGE_INVALID");
 }
 
 async function campaignUnit(db, job, row, now) {
   const command = collectionCommand(job, COLLECTOR_TYPES.CAMPAIGNS);
-  if (String(row.payload.scanRunId || "") !== command.generation) throw fault("CAMPAIGN_PUBLICATION_RUN_MISMATCH");
+  if (String(row.payload.scanRunId || "") !== command.generation) throw invalidInput("CAMPAIGN_PUBLICATION_RUN_MISMATCH");
   const params = job.params || {};
   const reuse = Number(params.campaignDirectoryReuseVersion || 0) >= 1 && params.campaignDirectoryReuseGeneration;
   const generation = reuse ? params.campaignDirectoryReuseGeneration : command.generation;
@@ -228,12 +247,12 @@ async function campaignUnit(db, job, row, now) {
     if (rows.length) await db.creatorCampaign.updateMany({ where: { ...where, id: { in: rows.map(x => x.id) } }, data: { isActive: false } });
     return save(db, row, { cursor: rows.length === PAGE ? nextCursor(rows) : {}, stage: rows.length === PAGE ? row.stage : "FINALIZE" }, now);
   }
-  throw fault("ANALYTICS_PUBLICATION_STAGE_INVALID");
+  throw invalidInput("ANALYTICS_PUBLICATION_STAGE_INVALID");
 }
 
 async function financialUnit(db, job, row, now) {
   const command = collectionCommand(job, COLLECTOR_TYPES.FINANCIAL);
-  if (String(row.payload.scanRunId || "") !== command.generation) throw fault("FINANCIAL_PUBLICATION_RUN_MISMATCH");
+  if (String(row.payload.scanRunId || "") !== command.generation) throw invalidInput("FINANCIAL_PUBLICATION_RUN_MISMATCH");
   // Page commits already maintain distinct transaction totals and chart proof
   // in the immutable run scope. Publication never enumerates mutable sourceJobId.
   const proof = await require("./financial-receipt-authority").completionProof(db, job);
@@ -262,7 +281,7 @@ function repairParams(job, now) {
   for (const key of Object.keys(params)) if (/^campaignDirectoryReuse/.test(key)) delete params[key];
   return control.stampCollectionAuthorityParams(params, now, command.requestedAt);
 }
-async function settle(db, job, row, sideEffect, now, { forceTerminal = false } = {}) {
+async function settle(db, job, row, sideEffect, now, { forceTerminal = false, publicationFailure = null } = {}) {
   const complete = sideEffect?.ok === true;
   const daily = object(row.payload?.raw);
   // Keep a bounded description of rejected chart coordinates, not the provider
@@ -276,7 +295,7 @@ async function settle(db, job, row, sideEffect, now, { forceTerminal = false } =
     : null;
   const financialVerification = job.jobKey === "financial_transactions_scan"
     ? require("./financial-verification-diagnostics").financialVerificationDiagnostics(sideEffect) : null;
-  const failureReason = String([sideEffect?.error, earningsDetail, financialVerification?.reasons?.[0]].filter(Boolean).join("; ") || `${job.jobKey}_partial`).slice(0, 2000);
+  const failureReason = publicationFailure ? sideEffect.error : String([sideEffect?.error, earningsDetail, financialVerification?.reasons?.[0]].filter(Boolean).join("; ") || `${job.jobKey}_partial`).slice(0, 2000);
   const protocolSuperseded = !complete && ((job.jobKey === "fetch_campaigns" && sideEffect?.completion?.protocolCurrent === false)
     || (job.jobKey === "financial_transactions_scan" && sideEffect?.protocolCurrent === false));
   const attempts = Number(job.attempts || 0) + (!complete && !protocolSuperseded ? 1 : 0);
@@ -294,6 +313,7 @@ async function settle(db, job, row, sideEffect, now, { forceTerminal = false } =
   await db.analyticsPublication.update({ where: { id: row.id }, data: {
     state: complete ? "COMMITTED" : "REJECTED", stage: "TERMINAL", response: result,
     completedAt: now, lastError: complete ? null : failureReason,
+    ...(publicationFailure ? { attempts: publicationFailure.attempts } : {}),
   } });
   if (!complete && !protocolSuperseded) await require("./job-result-service").recordJobFailure({ db, job: { ...job, attempts },
     error: failureReason, terminal, retryAfterAt: retryAt });
@@ -301,7 +321,7 @@ async function settle(db, job, row, sideEffect, now, { forceTerminal = false } =
     status, completedAt: retryAt ? null : now, attempts, leaseUntil: null, leaseTokenHash: null, continuation: null,
     claimedAt: null, claimedByDeviceId: null, workId: null,
     ...(retryAt ? { nextRunAt: retryAt, params: repairParams(job, now) } : {}),
-    lastProgressAt: now, result: { ...row.payload, completionSideEffect: sideEffect },
+    lastProgressAt: now, result: { ...row.payload, completionSideEffect: sideEffect, ...(publicationFailure ? { publicationFailure } : {}) },
     progress: { percent: complete ? 100 : retryAt ? 0 : 99, message: complete ? "completed" : retryAt ? "scheduled for analytics repair" : "analytics publication failed" },
     lastError: complete ? null : protocolSuperseded ? `${job.jobKey}_protocol_superseded` : failureReason,
   } });
@@ -365,6 +385,7 @@ async function runAnalyticsPublicationUnit({ db, publicationId, claim = null }) 
     }
     await lockDomain(tx, job);
     if (!await currentGeneration(tx, job)) return settle(tx, job, row, { ok: true, superseded: true, type: "analytics_publication" }, now);
+    const verified = validatePublicationPayload(job, row.payload);
     if (job.jobKey === "fetch_earnings") {
       const clock = await tx.analyticsPublicationInputClock.findUnique({ where: { jobId } });
       const revision = clock?.revision || 0n;
@@ -390,7 +411,7 @@ async function runAnalyticsPublicationUnit({ db, publicationId, claim = null }) 
         deviceId: row.deviceId, userId: row.userId, result: row.payload, publication: row.proof });
       return settle(tx, job, row, sideEffect, now);
     }
-    if (job.jobKey === "fetch_earnings") await earningsUnit(tx, job, row, now);
+    if (job.jobKey === "fetch_earnings") await earningsUnit(tx, job, row, now, verified);
     else if (job.jobKey === "fetch_campaigns") await campaignUnit(tx, job, row, now);
     else await financialUnit(tx, job, row, now);
     return { publicationPending: true, job: { id: job.id, status: "PUBLISHING" }, stage: row.stage };
@@ -426,6 +447,7 @@ async function runAnalyticsPublicationSweep({ db, limit = 8, maxRuntimeMs = 5000
     const publicationId = item.objectId;
     const candidate = await db.analyticsPublication.findUnique({ where: { id: publicationId } });
     const jobId = candidate?.jobId;
+    let attempted = null;
     try {
       if (!candidate) { await ackDomainWorkClaim({ db, item, ownerToken: batch.ownerToken }); continue; }
       let current = candidate, result = { publicationPending: true, job: { id: jobId, status: "PUBLISHING" } }, units = 0;
@@ -440,7 +462,9 @@ async function runAnalyticsPublicationSweep({ db, limit = 8, maxRuntimeMs = 5000
           if (performance.now() - started + 25 >= budget) break;
           await new Promise(resolve => setTimeout(resolve, 25));
         }
+        attempted = current;
         result = await runAnalyticsPublicationUnit({ db, publicationId, claim: { item, ownerToken: batch.ownerToken } });
+        attempted = null;
         units++;
         current = await db.analyticsPublication.findUnique({ where: { id: publicationId } });
         if (result.skipped) break;
@@ -453,7 +477,9 @@ async function runAnalyticsPublicationSweep({ db, limit = 8, maxRuntimeMs = 5000
       // completion must not become a failure if an optional eager wake fails.
     } catch (error) {
       if (error?.code === "ANALYTICS_PUBLICATION_CLAIM_LOST") { results.push({ jobId, lost: true }); continue; }
-      results.push({ jobId, error: String(error?.code || error?.message || error) });
+      results.push({ jobId, error: error?.code || "JOB_PUBLICATION_WORKER_FAILURE" });
+      // No publication attempt in a failed read, yield or claim ACK.
+      if (!attempted) continue;
       await runRootCommit(db, async ({ tx }) => {
         const lifecycle = await lockAgencyLifecycleBarrier({ db: tx, agencyId: candidate.agencyId });
         const creators = await tx.$queryRawUnsafe('SELECT "id" FROM "CreatorAccount" WHERE "id"=$1 AND "agencyId"=$2 AND "deletedAt" IS NULL FOR SHARE', candidate.creatorId, candidate.agencyId);
@@ -461,32 +487,43 @@ async function runAnalyticsPublicationSweep({ db, limit = 8, maxRuntimeMs = 5000
         const jobs = await tx.$queryRawUnsafe('SELECT * FROM "JobInstance" WHERE "id"=$1 FOR UPDATE', jobId);
         await tx.$queryRawUnsafe('SELECT "id" FROM "AnalyticsPublication" WHERE "id"=$1 FOR UPDATE', publicationId);
         const row = await tx.analyticsPublication.findUnique({ where: { id: publicationId } });
-        if (!row || row.state !== "PENDING" || jobs[0]?.status !== "PUBLISHING") return;
+        if (!row || row.state !== "PENDING" || jobs[0]?.status !== "PUBLISHING" || jobs[0].leaseRevision !== row.leaseRevision) return;
+        // A lost commit ACK must never turn a durable step into a failure.
+        if (row.stage !== attempted.stage || row.attempts !== attempted.attempts || row.inputRevision !== attempted.inputRevision
+          || +row.updatedAt !== +attempted.updatedAt || canonical(row.cursor) !== canonical(attempted.cursor)) return;
         if (!(await lockDomainWorkClaimForCommit({ db: tx, item, ownerToken: batch.ownerToken })).current) return;
         await lockDomain(tx, jobs[0]);
         const attempt = Math.min(2_147_483_647, Number(row.attempts || 0) + 1), at = await dbAuthorityNow({ db: tx });
-        const message = isTransientDatabaseError(error) ? describeDatabaseFailure(error)
-          : String(error?.code || error?.message || error).slice(0, 2000);
-        // No provider write is performed here: each retry re-reads the durable
-        // publication stage under the existing ownership and generation fences.
-        // Database availability must not reject already accepted source facts.
         const semanticRepair=["MONEY_RESOLUTION_LEDGER_DIVERGED","FINANCIAL_PROOF_POLICY_REVERIFY_REQUIRED"].includes(error?.code||error?.message);
         if(semanticRepair) await require("./financial-recovery-intent-service").requestFull({db:tx,
           agencyId:jobs[0].agencyId,creatorId:jobs[0].creatorId,now:at,reason:error.code||error.message,
           identity:jobs[0].params?.moneyResolutionObservationId||row.id});
-        if (semanticRepair || (!isTransientDatabaseError(error) && require("./domain-work-failure-policy").domainWorkFailureOutcome({ error, consecutiveFailures: attempt }).state === "RECONCILE_REQUIRED")) {
-          await settle(tx, jobs[0], row, { ok: false, type: "analytics_publication", error: message }, at, { forceTerminal: true });
-        } else await tx.analyticsPublication.update({ where: { id: publicationId }, data: {
-          attempts: attempt, lastError: message, availableAt: new Date(at.getTime() + Math.min(300000, 1000 * 2 ** Math.min(10, attempt))),
-        } });
+        const decision = completion.failurePolicy(semanticRepair ? { code: error.code || error.message, retryable: false } : error, attempt, at);
+        const message = decision.code + ": " + decision.reason;
+        if (!decision.retryAt) {
+          await settle(tx, jobs[0], row, { ok: false, type: "analytics_publication", error: message }, at, {
+            forceTerminal: true, publicationFailure: completion.diagnostic(jobs[0], row.payload, decision, at),
+          });
+        } else {
+          // Publication and its worker share one server deadline, even if the
+          // worker dies before yielding the DWI. The receipt remains immutable.
+          await tx.analyticsPublication.update({ where: { id: publicationId }, data: {
+            attempts: attempt, lastError: message, availableAt: decision.retryAt,
+          } });
+          await tx.jobInstance.update({ where: { id: jobId }, data: {
+            lastError: message, nextRunAt: decision.retryAt, lastProgressAt: at,
+            progress: completion.pendingProgress(jobs[0].progress, message),
+          } });
+        }
       }, { profile: "JOB_CHUNK", authority: { kind: "ANALYTICS_PUBLICATION_FAILURE" } });
       const failed = await db.analyticsPublication.findUnique({ where: { id: publicationId } });
       if (!failed || failed.state !== "PENDING") await ackDomainWorkClaim({ db, item, ownerToken: batch.ownerToken });
-      else await failDomainWorkClaim({ db, item, ownerToken: batch.ownerToken, error });
+      else await yieldDomainWorkClaim({ db, item, ownerToken: batch.ownerToken, availableAt: failed.availableAt,
+        progressCursor: { stage: failed.stage, cursor: failed.cursor, failures: failed.attempts } });
     }
   }
   return { ok: results.every(x => !x.error), processed: results.length, results };
 }
 
 module.exports = { PAGE, isAnalyticsPublicationJob, payloadHash, assertReplay, response,
-  acceptAnalyticsPublication, runAnalyticsPublicationUnit, runAnalyticsPublicationSweep };
+  validatePublicationInput, acceptAnalyticsPublication, runAnalyticsPublicationUnit, runAnalyticsPublicationSweep };

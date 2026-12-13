@@ -172,7 +172,7 @@ test("INT5.4C-1B current SFS discovery fails closed when the observation token i
 
 test("INT5.4C-1B new SFS discovery jobs opt into token chronology while legacy in-flight jobs retain rollout fallback", () => {
   const source = fs.readFileSync(path.join(__dirname, "sfs-service.js"), "utf8");
-  assert.match(source, /wallScanPosts: settings\.wallScanPosts, observationTokenVersion: 1/);
+  assert.match(source, /wallScanPosts: settings\.wallScanPosts,\s+sfsDirectoryId: discoveryRunId, discoveryFreshnessHours: settings\.discoveryFreshnessHours,\s+observationTokenVersion: 1, observationReadLeaseVersion: 1\b/);
   assert.match(source, /observationTokenVersion >= 1/);
   assert.match(source, /purpose: SFS_DISCOVERY_JOB_KEY/);
   assert.match(source, /subjects: \[target\.targetUserId\]/);

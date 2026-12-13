@@ -265,7 +265,8 @@ async function applyJobResult({ db = prisma, job, deviceId, userId, result, publ
     const demandCoverage = await finalizeCampaignFanRefreshJob({ db, job, result: result || {} });
     if (demandCoverage?.failedFanIds?.length) await require("./campaign-fan-change-publication").publishCanonicalFanChanges({
       db, agencyId: job.agencyId, creatorId: job.creatorId, fanIds: demandCoverage.failedFanIds });
-    return { ok: true, type: "fan_data_point_refresh", ...(asObject(result)), demandCoverage };
+    const outcome = await require("./fan-point-coverage").finishFanPoint({ db, job, result, demandCoverage });
+    return { ok: true, type: "fan_data_point_refresh", ...outcome.pointResult, demandCoverage, ...outcome };
   }
   if (job.jobKey === SUBSCRIBER_DIRECTORY_JOB_KEY) {
     return applySubscriberScanCompletion({ db, job, deviceId, userId, result: result || {} });

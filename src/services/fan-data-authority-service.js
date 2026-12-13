@@ -1625,12 +1625,19 @@ async function applyFanDataPointRefreshChunk({ db, job, deviceId, chunkResult })
     if (failureReceipt.failedFanIds?.length) await require("./campaign-fan-change-publication").publishCanonicalFanChanges({ db,
       agencyId: job.agencyId, creatorId: job.creatorId, fanIds: failureReceipt.failedFanIds });
   }
+  if (Number(chunkResult?.pipelineVersion || 0) === 1) {
+    await require("./fan-point-coverage").recordFanPoint({ db, job, chunkResult, now: receivedAt });
+  }
   // Current FanData changes publish bounded Traffic projection work in the DB.
   return { type: "fan_data_point_refresh", ...result };
 }
 
 function fanDataPointRefreshDecisionDurable(decision) {
   if (!decision || typeof decision !== "object") return false;
+  if (Array.isArray(decision.outcomes)) {
+    return decision.outcomes.length > 0 && decision.outcomes.every(item => Boolean(item?.jobId)
+      && (item.reason === "recently_done" || item.refreshScheduled === true));
+  }
   const durableJobId = decision.jobId || decision.job?.id || null;
   if (decision.created === true) return Boolean(durableJobId);
   const reason = text(decision.reason, 120);
@@ -1688,14 +1695,13 @@ async function scheduleDurableFanDataRefreshDebt({
   }
 }
 
-async function scheduleFanDataPointRefresh({ db = null, agencyId, creatorId, onlyFansUserIds = [], reason = "fan_data_point_refresh", priority = 95, now = new Date(), params = {} } = {}) {
+async function scheduleFanDataPointRefresh({ db = null, agencyId, creatorId, onlyFansUserIds = [], reason = "fan_data_point_refresh", priority = 95, now = null, params = {} } = {}) {
   if (!text(agencyId, 180) || !text(creatorId, 180)) return { created: false, reason: "missing_scope" };
   const ids = boundedFanIds(onlyFansUserIds, "FAN_DATA_POINT_REFRESH_TOO_LARGE").sort();
   if (!ids.length) return { created: false, reason: "no_fan_ids" };
   const { ensureSingleJob } = require("./job-scheduler");
-  // Generic creator-wide coalescing would drop a second refresh batch while a
-  // different batch is in flight. Range by the exact opaque OF-id set instead:
-  // same batch dedupes, different batches remain independently claimable.
+  // This original request range is for diagnostics and compatibility only.
+  // The scheduler derives the dispatch range from the uncovered elements.
   const fanSetHash = crypto.createHash("sha256").update(ids.join("\n")).digest("hex").slice(0, 24);
   const causalBarrierKey = text(params?.causalBarrierKey, 240);
   const causalBarrierHash = causalBarrierKey

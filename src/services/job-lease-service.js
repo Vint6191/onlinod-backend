@@ -42,6 +42,7 @@ const {
   releaseJobFanObservationReadLease,
 } = require("./fan-observation-read-lease-service");
 
+const completionAuthority = require("./analytics-completion-authority");
 const DEFAULT_LEASE_MS = 5 * 60 * 1000;
 const MIN_LEASE_MS = 30 * 1000;
 const MAX_LEASE_MS = 15 * 60 * 1000;
@@ -70,6 +71,17 @@ class JobLeaseError extends Error {
     this.status = status;
   }
 }
+function checkCommittedPublicationDecision(outcome) {
+  const decision = outcome?.publicationDecision;
+  if (!decision) return;
+  const error = new JobLeaseError(decision.code, decision.message, decision.retryAt ? 409 : 422);
+  // This particular attempt is over, even when the server scheduled a retry.
+  // Only a subsequent grant after the durable deadline may take the next turn.
+  error.retryable = false;
+  if (decision.retryAt) error.retryAt = decision.retryAt.toISOString();
+  throw error;
+}
+
 function clean(value, max = 500) {
   const text = String(value ?? "").trim();
   return text ? text.slice(0, max) : null;
@@ -379,7 +391,7 @@ function claimCandidateWhere({ allowedJobKeys, eligibleCreatorIds, now, dialogDi
     ...(constraints.length ? { AND: constraints } : {}),
   };
 }
-function safeProgress(value) {
+function safeProgress(value, job = null) {
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;
   const source = object(value);
   const out = {};
@@ -393,7 +405,7 @@ function safeProgress(value) {
     const parsed = Number(source[field]);
     if (!Number.isFinite(parsed)) continue;
     out[field] = field === "percent"
-      ? Math.max(0, Math.min(100, parsed))
+      ? Math.max(0, Math.min(completionAuthority.matches(job) ? 99 : 100, parsed))
       : Math.max(0, parsed);
   }
   const stringLimits = {
@@ -909,6 +921,9 @@ async function claimJob({ userId, deviceId, leaseMs, jobKeys, excludedCreatorIds
       if (!readyBindings.length) return null;
       const attemptClaimData = { ...claimData, claimedAt: claimNow,
         leaseUntil: new Date(claimNow.getTime() + leaseDuration(leaseMs)), startedAt: candidate.startedAt || claimNow };
+      // Recheck the exact remaining subjects under the same locks as claim.
+      // A legacy batch may overlap already admitted work on another PC.
+      if (require("./discovery-coverage").isDiscovery(candidate) && !await require("./discovery-coverage").admitDiscovery(db, candidate, attemptClaimData, claimNow)) return null;
       const collectionObservation = require('./analytics-observation-time').stampUnstartedCollectionObservation(candidate, claimNow);
       if (collectionObservation) attemptClaimData.params = { ...object(attemptClaimData.params || candidate.params), ...collectionObservation };
       if (candidate.jobKey === "fetch_earnings" && !candidate.continuation) {
@@ -1144,6 +1159,7 @@ async function leaseCommit(input, work, { profile = "JOB_CHUNK", allowExpired = 
       }
       return work(tx, { job, now });
     }, { profile, authority: { kind: "JOB_LEASE", userId: input.userId }, conflictCode: "JOB_LEASE_CONFLICT" });
+    checkCommittedPublicationDecision(outcome);
     // Throw only after the rotation commits; throwing inside would roll it back.
     if (outcome?.notificationRepairRotated) throw new JobLeaseError("JOB_LEASE_STALE", "Notification repair moved to a new collection generation", 409);
     if (outcome?.campaignSourceValidationRotated) throw new JobLeaseError("JOB_LEASE_STALE", "Campaign source validation moved to a new collection generation", 409);
@@ -1278,6 +1294,10 @@ async function renewLease({ jobId, userId, deviceId, leaseToken, leaseRevision, 
   const outcome = await leaseCommit({ jobId, userId, deviceId, leaseToken, leaseRevision }, async (tx, { job, now }) => {
   if (job.jobKey === "fetch_campaigns") await enterCampaignBoundedExecution({ db: tx });
   const completionAccepted = leaseDriverContinuation(job.continuation).driverPhase === "complete";
+  if (!completionAccepted && require("./discovery-coverage").isDiscovery(job) && continuation !== undefined
+    && !isDeepStrictEqual(leaseDriverContinuation(job.continuation), leaseDriverContinuation(continuation))) {
+    await require("./discovery-coverage").assertDiscoveryRenew(job, continuation);
+  }
   if (!completionAccepted && campaignTraversal.enabled(job) && continuation !== undefined
     && !campaignTraversal.expectedMatches(job, continuation)) {
     throw new JobLeaseError("CAMPAIGN_PROGRESS_ENDPOINT_REQUIRED", "Campaign continuation advances only through progress", 409);
@@ -1335,11 +1355,18 @@ async function renewLease({ jobId, userId, deviceId, leaseToken, leaseRevision, 
       };
     }
   }
-  const normalizedProgress = safeProgress(progress);
+  const normalizedProgress = safeProgress(progress, job);
   if (normalizedProgress && !completionAccepted) data.progress = normalizedProgress;
   // Once accepted, the completion descriptor belongs to the server. A legacy
   // keepalive cannot rewind it after its progress response was lost.
   if (continuation !== undefined && !completionAccepted) data.continuation = normalizeLeaseContinuation(continuation);
+  if (completionAuthority.matches(job) && data.continuation?.driverPhase === "complete") {
+    const result = data.continuation.result;
+    const invalid = await completionAuthority.check(tx, job, result, now);
+    if (invalid) return invalid;
+    data.continuation = completionAuthority.descriptor(result, normalizedProgress);
+    data.progress = data.continuation.progress;
+  }
   if (normalizedProgress || continuation !== undefined) data.lastProgressAt = now;
 
     // Also fence a FULL that became redundant *after* it was claimed. The
@@ -1394,7 +1421,7 @@ async function progressJob({ jobId, userId, deviceId, leaseToken, leaseRevision,
   if (job.jobKey === "fetch_campaigns") await enterCampaignBoundedExecution({ db: tx });
   const tokenHash = hashToken(leaseToken);
   const nextLeaseUntil = new Date(now.getTime() + leaseDuration(leaseMs));
-  const normalizedProgress = safeProgress(progress) ?? job.progress;
+  const normalizedProgress = safeProgress(progress, job) ?? job.progress;
   const requestedContinuation = continuation === undefined
     ? job.continuation
     : normalizeLeaseContinuation(continuation);
@@ -1445,7 +1472,7 @@ async function progressJob({ jobId, userId, deviceId, leaseToken, leaseRevision,
     // checkpoint. A lost ACK must return the committed checkpoint before trying
     // to consume that token again. Old clients omit the CAS field; retain their
     // token-validated path during rollout, while current Desktop always sends it.
-    if (["fan_data_point_refresh", "subscriber_directory_scan", "catchup_notifications_scan"].includes(job.jobKey) && expectedContinuation !== undefined
+    if ((require("./discovery-coverage").isDiscovery(job) || ["fan_data_point_refresh", "subscriber_directory_scan", "catchup_notifications_scan"].includes(job.jobKey)) && expectedContinuation !== undefined
       && !isDeepStrictEqual(leaseDriverContinuation(job.continuation), leaseDriverContinuation(expectedContinuation))) {
       return { id: job.id, status: job.status, leaseUntil: job.leaseUntil, leaseRevision: job.leaseRevision,
         progress: job.progress, continuation: job.continuation, sideEffect: { staleProgress: true } };
@@ -1485,7 +1512,12 @@ async function progressJob({ jobId, userId, deviceId, leaseToken, leaseRevision,
     }
     if (financialAuthority.enabled(job) && !["financial_transactions_page", "financial_chart_total"].includes(chunkResult?.kind))
       throw new JobLeaseError("FINANCIAL_PAGE_RECEIPT_REQUIRED", "Financial progress requires a source receipt", 409);
+    if (require("./discovery-coverage").isDiscovery(job)) await require("./discovery-coverage").assertDiscoveryProgress(job, chunkResult, requestedContinuation);
     if (job.jobKey === "fan_data_point_refresh") require("./fan-data-batch-authority").assertFanDataBatchProgress({ job, chunkResult, continuation: requestedContinuation });
+    if (job.jobKey === "fetch_earnings" && chunkResult?.kind === "earnings_daily_page"
+      && require("./creator-analytics-ledger-service").earningsRejectedCount(chunkResult.scannerRejected) === null) {
+      return completionAuthority.reject(tx, job, chunkResult, now, { code: "EARNINGS_COMPLETION_COUNTERS_INVALID" });
+    }
     const updatedFence = await tx.jobInstance.updateMany({
       where: {
         id: job.id,
@@ -1594,6 +1626,19 @@ async function progressJob({ jobId, userId, deviceId, leaseToken, leaseRevision,
       });
     }
 
+    // Validate the actual final checkpoint (including server overrides), under
+    // the same transaction as the final page. A rejected value never becomes
+    // a durable completion and cannot be resurrected by a delayed keepalive.
+    const finalCursor = updated ? updated.continuation : requestedContinuation;
+    if (finalCursor?.driverPhase === "complete" && completionAuthority.matches(job)) {
+      const invalid = await completionAuthority.check(tx, { ...job, continuation: finalCursor }, finalCursor.result, now);
+      if (invalid) return invalid;
+      const verified = completionAuthority.descriptor(finalCursor.result, normalizedProgress);
+      updated = await tx.jobInstance.update({ where: { id: job.id }, data: {
+        continuation: verified, progress: verified.progress,
+      } });
+    }
+
     // Retries belong to the current stalled provider segment, not the lifetime
     // of a long scan. Reset only beside its newly committed source checkpoint.
     // A lost ACK/replay, chart read, segment load, keepalive or cooperative yield
@@ -1682,7 +1727,12 @@ async function completeJob({ jobId, userId, deviceId, leaseToken, leaseRevision,
   const publication = require("./analytics-publication-service");
   const observedJob = await prisma.jobInstance.findUnique({ where: { id: jobId } });
   if (publication.isAnalyticsPublicationJob(observedJob)) {
-    const outcome = await runRootCommit(prisma, async ({ tx }) => {
+    let handedOff = false;
+    // An exception might be a lost commit acknowledgement. First check the
+    // existing receipt under the original locks and identity. No receipt plus
+    // the exact live lease is the only evidence allowing a failure to count.
+    const attempt = (failure = null) => runRootCommit(prisma, async ({ tx }) => {
+      handedOff = false;
       const lifecycle = await require("./agency-lifecycle-barrier-service").lockAgencyLifecycleBarrier({ db: tx, agencyId: observedJob.agencyId });
       if (!lifecycle.row || lifecycle.row.deletedAt) throw new JobLeaseError("EXECUTION_ACCESS_REVOKED", "Agency is retired", 403);
       const users = await tx.$queryRawUnsafe('SELECT "id" FROM "User" WHERE "id"=$1 AND "disabledAt" IS NULL FOR SHARE', userId);
@@ -1702,9 +1752,43 @@ async function completeJob({ jobId, userId, deviceId, leaseToken, leaseRevision,
       const acceptedAt = await dbAuthorityNow({ db: tx });
       if (await rotateCampaignSourceLease(tx, current, acceptedAt)) return { campaignSourceValidationRotated: true };
       const acceptedResult = acceptedCompletionResult(current, result);
+      const saved = current.continuation?.driverPhase === "complete";
+      if (saved && locked.continuation?.validationVersion !== completionAuthority.VALIDATION_VERSION) {
+        // The background lane owns adoption. Never rescan old rows from an
+        // HTTP request, and don't leave an old worker renewing until it runs.
+        const retryAt = new Date(+acceptedAt + RETRY_BACKOFF_MS);
+        const message = "JOB_PUBLICATION_DEFERRED: COMPLETION_RECHECK_PENDING";
+        await tx.jobInstance.update({ where: { id: current.id }, data: {
+          status: "SCHEDULED", nextRunAt: retryAt, lastError: message, claimedAt: null, claimedByDeviceId: null,
+          leaseUntil: null, leaseTokenHash: null, workId: null, progress: completionAuthority.pendingProgress(current.progress, message),
+        } });
+        await tx.fanObservationReadLease.deleteMany({ where: { jobId, leaseRevision } });
+        return { publicationDecision: { code: "JOB_PUBLICATION_DEFERRED", message, retryAt } };
+      }
+      if (failure) {
+        if (failure.completionInvalid) return completionAuthority.reject(tx, current, acceptedResult, acceptedAt, failure);
+        if (!saved) {
+          // A direct /complete can lose its connection before its first
+          // validator runs. Never mark a body trusted merely due to a retry.
+          const invalid = await completionAuthority.check(tx, current, acceptedResult, acceptedAt);
+          if (invalid) return invalid;
+        }
+        return completionAuthority.handoffFailure(tx, current, acceptedResult, acceptedAt, failure);
+      }
+      // Legacy campaign and financial clients can probe /complete before
+      // proving traversal. A premature request cannot retire the live scan.
+      handedOff = saved || current.jobKey === "fetch_earnings";
       return publication.acceptAnalyticsPublication({ db: tx, job: current, userId, deviceId,
         leaseToken, leaseRevision, result: acceptedResult, now: acceptedAt });
     }, { profile: "JOB_CHUNK", authority: { kind: "ANALYTICS_PUBLICATION_ACCEPT", userId, agencyId: observedJob.agencyId, creatorId: observedJob.creatorId } });
+    let outcome;
+    try { outcome = await attempt(); }
+    catch (error) {
+      if (!handedOff || error instanceof JobLeaseError
+          || /^(JOB_LEASE_|ANALYTICS_PUBLICATION_(IDENTITY_MISMATCH|PAYLOAD_CONFLICT))/.test(error?.code || "")) throw error;
+      outcome = await attempt(error);
+    }
+    checkCommittedPublicationDecision(outcome);
     if (outcome?.campaignSourceValidationRotated) throw new JobLeaseError("JOB_LEASE_STALE", "Campaign source validation moved to a new collection generation", 409);
     return outcome;
   }
@@ -1989,6 +2073,21 @@ async function completeJob({ jobId, userId, deviceId, leaseToken, leaseRevision,
     });
     if (!reserved.count) throw new JobLeaseError("JOB_LEASE_STALE", "Job lease changed before completion reservation");
     const sideEffect = await applyJobResult({ db: tx, job, deviceId, userId, result: result || {} });
+    // Acknowledging a traversal and proving its coverage are separate decisions.
+    // Only projections derived here, under this lease, may decide its outcome.
+    if (require("./discovery-coverage").isDiscovery(job)) {
+      Object.assign(completionData, require("./discovery-coverage").completionFields(result, sideEffect.discoveryOutcome));
+    } else if (job.jobKey === "fan_data_point_refresh") {
+      const { jobStatus, jobError, pointResult, pointCompletedAt } = sideEffect;
+      const c = pointResult.coverage;
+      const message = [`Fan data ${c.status}: ${c.confirmed}/${c.requested} confirmed`,
+        `${c.unavailable} unavailable`, `${c.failed} failed`, ...(c.retryAt ? [`retry ${c.retryAt}`] : [])].join(", ");
+      Object.assign(completionData, {
+        status: jobStatus, result: pointResult, lastError: jobError || null,
+        lastProgressAt: pointCompletedAt || now, completedAt: pointCompletedAt || now,
+        progress: { percent: jobStatus === "DONE" ? 100 : 99, message },
+      });
+    }
     const updated = await tx.jobInstance.updateMany({
       where: {
         id: job.id, status: "CLAIMED", claimedByDeviceId: deviceId, leaseTokenHash: hashToken(leaseToken),
@@ -2000,7 +2099,7 @@ async function completeJob({ jobId, userId, deviceId, leaseToken, leaseRevision,
     return sideEffect;
   }, { reserved: false, profile: "JOB_COMPLETION" });
   await maybeAdvanceCreatorAnalyticsInitialSync(job, completed);
-  return { job: { id: job.id, status: "DONE" }, sideEffect: completed };
+  return { job: { id: job.id, status: completionData.status }, sideEffect: completed };
 }
 async function failJob({ jobId, userId, deviceId, leaseToken, leaseRevision, workId, error, result, retryable = true, expectedContinuation }) {
   const outcome = await leaseCommit({ jobId, userId, deviceId, leaseToken, leaseRevision }, async (tx, { job, now }) => {

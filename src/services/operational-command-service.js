@@ -120,7 +120,7 @@ async function authorizeExtra(db, member, p) {
     if (!(await canUsePermission({ db, member, key })))
       throw fail("MANAGEMENT_PERMISSION_REVOKED", "Current permission is required", 403);
 }
-function compact(value, depth = 0) {
+function compact(value, depth = 0, discovery = false) {
   if (value === null || typeof value === "boolean" || typeof value === "number") return value;
   if (typeof value === "string") return value.length <= 180 ? value : undefined;
   if (!value || typeof value !== "object" || depth > 2) return undefined;
@@ -178,6 +178,10 @@ function compact(value, depth = 0) {
     "fanId",
   ]);
   const result = {};
+  if (discovery && depth === 0 && (typeof value.retryAt === "string" || value.retryAt instanceof Date)) {
+    const retryAt = new Date(value.retryAt);
+    if (Number.isFinite(retryAt.getTime())) result.retryAt = retryAt.toISOString();
+  }
   for (const [k, v] of Object.entries(value))
     if (allowed.has(k)) {
       const clean = compact(v, depth + 1);
@@ -401,7 +405,8 @@ async function applyObserved(db, agencyId, creatorId, userId, p, commandId, obse
   if (p.family === "automation_delivery" || p.family === "automation_candidate") {
     return operationReference({ db, agencyId, creatorId, userId, commandId, p, value, base: outcome, window: observed.window });
   }
-  Object.assign(outcome, compact(value || {}));
+  const discovery = p.family === "automation_plan" && ["likes_discover", "sfs_discover"].includes(p.operation);
+  Object.assign(outcome, compact(value || {}, 0, discovery));
   if (Buffer.byteLength(JSON.stringify(outcome)) > 6000)
     throw fail("OPERATION_RECEIPT_LIMIT", "Operation summary exceeds limit", 413);
   return { humanReference: { outcome } };

@@ -2,6 +2,7 @@
 const { moduleQueueCounts } = require("./automation-queue-metrics");
 
 const crypto = require("node:crypto");
+const discoveryCoverage = require("./sfs-discovery-coverage");
 const sequence = require("./sfs-comment-sequence");
 const prisma = require("../prisma");
 const { attachSchedulerFailureCause, inheritSchedulerFailureCauses } = require("./scheduler-failure-cause");
@@ -101,36 +102,31 @@ async function scheduleSfsDiscovery({ agencyId, creatorId, userId = null, force 
   const control = await assertAutomationEnabled({ agencyId, creatorId, moduleKey: SFS_MODULE_KEY, db });
   const settings = normalizeSfsSettings(control.modules.sfs.settings);
   if (!settings.huntingEnabled) return { ok: false, created: false, reason: "hunting_disabled" };
-  const bucketMs = settings.discoveryFreshnessHours * 60 * 60_000;
   const now = await dbAuthorityNow({ db, fallbackNow: new Date() });
-  const bucket = force ? +now : Math.floor(+now / bucketMs);
-  const idempotencyKey = `sfs_discovery:${creatorId}:${bucket}`;
-  const params = { source, force, requestedByUserId: userId, wallScanPosts: settings.wallScanPosts, observationTokenVersion: 1, observationReadLeaseVersion: 1 };
-  const planned = await ensurePlannedJob({
-    db,
-    jobKey: SFS_DISCOVERY_JOB_KEY,
-    scope: "creator",
-    agencyId,
-    creatorId,
-    idempotencyKey,
-    params,
-    priority,
-    scheduledAt: now,
-    nextRunAt: now,
-    shouldResetExisting: (existing) => force && !["SCHEDULED", "CLAIMED", "RUNNING"].includes(existing.status),
-    protectedStatuses: ["CLAIMED", "RUNNING"],
-  });
-  const job = planned.job;
-  return { ok: true, created: job?.status === "SCHEDULED", reason: "scheduled", job };
+  const decision = await discoveryCoverage.plan(db, { agencyId, creatorId }, settings, now, force);
+  if (decision.reason) return { ok: true, created: false, ...decision };
+  const discoveryRunId = crypto.randomUUID();
+  const params = { source, force, discoveryRunId, requestedByUserId: userId, wallScanPosts: settings.wallScanPosts,
+    sfsDirectoryId: discoveryRunId, discoveryFreshnessHours: settings.discoveryFreshnessHours,
+    observationTokenVersion: 1, observationReadLeaseVersion: 1, ...decision };
+  const planned = await ensurePlannedJob({ db, jobKey: SFS_DISCOVERY_JOB_KEY, scope: "creator", creatorId, agencyId,
+    idempotencyKey: `sfs_discovery:${creatorId}:${discoveryRunId}`, params, priority, scheduledAt: now, nextRunAt: now });
+  return { ok: true, created: planned.created, reason: planned.created ? "scheduled" : "already_running", job: planned.job };
   });
 }
 
 async function applySfsDiscoveryChunk({ db = prisma, job, deviceId = null, chunkResult, projectFanObservations = projectFanObservationBatch, consumeObservationToken = consumeFanObservationToken }) {
   if (!job?.creatorId || !job?.agencyId) throw new Error("SFS discovery job is missing creator scope");
   const payload = object(chunkResult);
+  if (payload.kind === "sfs_target_feed") {
+    const targets = payload.usernames.map(username => ({ username, sourcePostIds: payload.sourcePostIds?.[username] || [] }));
+    await discoveryCoverage.acceptFeed(db, job, targets, await dbAuthorityNow({ db }));
+    return { applied: 0, discovered: targets.length };
+  }
+  if (payload.kind === "sfs_target_error") return discoveryCoverage.acceptProfile(db, job, payload, { applied: 0 });
   if (payload.kind !== "sfs_target_profile") return { applied: 0 };
   const target = normalizeSfsTarget(payload.target, payload.sourcePostIds);
-  if (!target) return { applied: 0 };
+  if (!target) return discoveryCoverage.acceptProfile(db, job, payload, { applied: 0 });
   const producerObservedAt = dateOrNull(payload.observedAt);
   const receivedAt = new Date();
   const params = object(job.params);
@@ -241,7 +237,7 @@ async function applySfsDiscoveryChunk({ db = prisma, job, deviceId = null, chunk
     },
   }));
 
-  if (candidateResult.applied !== 1) return candidateResult;
+  if (candidateResult.applied !== 1) return discoveryCoverage.acceptProfile(db, job, payload, candidateResult);
   const fanProjection = await projectFanObservations(db, {
     agencyId: job.agencyId,
     creatorId: job.creatorId,
@@ -252,18 +248,20 @@ async function applySfsDiscoveryChunk({ db = prisma, job, deviceId = null, chunk
     observedAtPolicy: "TRUSTED_INPUT",
     receivedAt,
   });
-  return { ...candidateResult, fanProjection };
+  return discoveryCoverage.acceptProfile(db, job, payload, { ...candidateResult, fanProjection });
 }
 
 async function applySfsDiscoveryCompletion({ job, result, db = prisma }) {
   if (!job?.creatorId || !job?.agencyId) throw new Error("SFS discovery job is missing creator scope");
   const payload = object(result);
+  const discoveryOutcome = await discoveryCoverage.finish(db, job, payload);
+  if (discoveryOutcome.status === "FAILED") return { type: "sfs_discovery", discoveryOutcome };
   const control = await getAutomationControlSnapshot({ agencyId: job.agencyId, creatorId: job.creatorId, db });
   const settings = normalizeSfsSettings(control.modules.sfs.settings);
   const planned = settings.automatic
     ? await planSfsTargets({ agencyId: job.agencyId, creatorId: job.creatorId, source: "discovery_complete", priority: 70, db }).catch((error) => attachSchedulerFailureCause({ ok: false, reason: error?.code || error?.message }, error))
     : { ok: true, created: 0, reason: "automatic_disabled" };
-  return { type: "sfs_discovery", discovered: int(payload.discovered), resolved: int(payload.resolved), planned };
+  return { type: "sfs_discovery", discovered: discoveryOutcome.coverage.total, resolved: discoveryOutcome.coverage.confirmed, planned, discoveryOutcome };
 }
 
 async function recordSfsJobFailure({ job, error, terminal = true, db = prisma }) {

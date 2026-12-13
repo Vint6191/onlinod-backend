@@ -553,7 +553,7 @@ async function ingestEarningsChunk({ db = prisma, job, deviceId, chunk }) {
   const requestedRange = earningsJobBounds(job);
   const rawRows = array(payload.rows);
   if (rawRows.length > 50) throw new Error("Earnings page exceeds 50 rows");
-  const scannerRejected = integer(payload.scannerRejected, 10_000);
+  const scannerRejected = earningsRejectedCount(payload.scannerRejected);
   if (scannerRejected === null) throw new Error("Earnings scannerRejected is invalid");
   const normalizedRows = rawRows.map(normalizeEarningsRow);
   const rejectedRows = normalizedRows.filter((row) => row === null).length;
@@ -644,6 +644,8 @@ async function ingestEarningsChunk({ db = prisma, job, deviceId, chunk }) {
   });
 }
 
+function earningsRejectedCount(value) { return integer(value, 10_000); }
+
 function validateEarningsCompletion(job, result) {
   requireJob(job);
   const payload = object(result);
@@ -657,8 +659,10 @@ function validateEarningsCompletion(job, result) {
   }
   const expectedDailyBatches = integer(payload.dailyBatchCount, 10_000);
   const expectedDailyCount = integer(payload.dailyCount, 20_000);
-  const scannerRejected = integer(payload.scannerRejected, 10_000);
-  if (expectedDailyBatches === null || expectedDailyCount === null || scannerRejected === null) throw new Error("Earnings completion counters are invalid");
+  const scannerRejected = earningsRejectedCount(payload.scannerRejected);
+  if (expectedDailyBatches === null || expectedDailyCount === null || scannerRejected === null) {
+    throw Object.assign(new Error("Earnings completion counters are invalid"), { code: "EARNINGS_COMPLETION_COUNTERS_INVALID" });
+  }
   const observedAt = strictDate(payload.observedAt);
   if (!observedAt) throw new Error("Earnings completion observedAt must be an ISO date-time with timezone");
   const requestedRange = earningsJobBounds(job);
@@ -991,7 +995,7 @@ async function ingestCampaignChunk({ db = prisma, job, deviceId, chunk }) {
   if (!batchKey.startsWith(`run:${scanRunId}:`)) throw new Error("Campaign batch key does not match scan run");
   const idempotencyKey = `campaigns:${job.id}:${batchKey}`;
   if (idempotencyKey.length > 240) throw new Error("Campaign idempotency key exceeds 240 characters");
-  const scannerRejected = integer(payload.scannerRejected, 10_000);
+  const scannerRejected = earningsRejectedCount(payload.scannerRejected);
   if (scannerRejected === null) throw new Error("Campaign scannerRejected is invalid");
   const rawRows = kind === "campaigns_page" ? array(payload.campaigns) : array(payload.claimers);
   if (rawRows.length > 50) throw new Error(kind === "campaigns_page" ? "Campaign page exceeds 50 rows" : "Campaign claimer page exceeds 50 rows");
@@ -2770,7 +2774,7 @@ async function readCampaignsWithRevenue({ db = prisma, ...input }) {
 }
 
 module.exports = {
-  validateEarningsCompletion,
+  earningsRejectedCount, validateEarningsCompletion,
   validateCampaignCompletion,
   ingestEarningsChunk,
   completeEarningsScan,

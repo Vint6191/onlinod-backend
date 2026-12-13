@@ -1211,11 +1211,15 @@ async function processRuntimeEvents({ agencyId, creatorId, events = [], userId =
 
       const refreshDecision = await runCommit(async (commitDb) => {
         const authorityNow = await dbAuthorityNow({ db: commitDb, fallbackNow: new Date() });
-        const barrier = stableFingerprint(entries.map(([fanId, event]) => ({
+        const eventProofs = entries.map(([fanId, event]) => ({
           fanId,
           providerEventId: clean(event.providerEventId || event.notificationId || event.externalEventId, 240),
           providerOccurredAt: date(event.createdAt || event.occurredAt || event.ts)?.toISOString?.() || null,
-        })).sort((a, b) => String(a.fanId).localeCompare(String(b.fanId))));
+        })).sort((a, b) => String(a.fanId).localeCompare(String(b.fanId)));
+        const barrier = stableFingerprint(eventProofs);
+        const causalBarriers = eventProofs.map(item => ({
+          fanId: item.fanId, key: `runtime-subscription:${stableFingerprint([item])}`,
+        }));
         return scheduleFanDataPointRefresh({
           db: commitDb,
           agencyId,
@@ -1228,6 +1232,7 @@ async function processRuntimeEvents({ agencyId, creatorId, events = [], userId =
             consumer: "bumps_runtime",
             trigger: "subscription_created",
             causalBarrierKey: `runtime-subscription:${barrier}`,
+            causalBarriers,
             refreshFields: ["fanSubscribesToCreator", "fanSubscriptionActive", "fanSubscriptionType", "canReceiveChatMessage"],
           },
         });

@@ -519,6 +519,8 @@ async function scheduleInitialJobsForCreator({
  * the recurring sweeper's 1-hour window.
  */
 async function ensureSingleJob({ db = prisma, jobKey, creatorId, agencyId, params, priority, now, freshnessWindowMs }) {
+  if (jobKey === "fan_data_point_refresh")
+    return require("./fan-point-coverage").scheduleFanPoint({ db, agencyId, creatorId, params, priority, now });
   const rangeKey = params?.rangeKey || null;
   const window = Number.isFinite(freshnessWindowMs) ? freshnessWindowMs : FRESHNESS_WINDOW_MS;
   const idempotencyKey = buildJobIdempotencyKey({
@@ -553,17 +555,17 @@ async function ensureSingleJob({ db = prisma, jobKey, creatorId, agencyId, param
     };
   }
 
-  // Find any existing legacy job for this creator+jobKey+rangeKey.
+  // For other job types also filter before considering unrelated ranges.
   const existing = await db.jobInstance.findMany({
     where: {
-      jobKey,
-      creatorId,
+      jobKey, creatorId, agencyId,
+      OR: [{ status: { in: ["SCHEDULED", "CLAIMED", "PUBLISHING"] } },
+        { status: "DONE", completedAt: { gt: new Date(now.getTime() - window) } }],
+      ...(rangeKey ? { params: { path: ["rangeKey"], equals: rangeKey } } : {}),
     },
     orderBy: { createdAt: "desc" },
-    take: 20, // small enough; usually 1-3 rows
   });
 
-  // Filter by rangeKey (we can't compose JSON path filter in Prisma cleanly).
   const matching = existing.filter((j) => {
     const p = j.params || {};
     return rangeKey ? p.rangeKey === rangeKey : !p.rangeKey;
@@ -596,12 +598,6 @@ async function ensureSingleJob({ db = prisma, jobKey, creatorId, agencyId, param
     scheduledAt: now,
     nextRunAt: now,
   });
-  if (jobKey === "fan_data_point_refresh" && !planned.created) {
-    const job = planned.job;
-    if (["SCHEDULED", "CLAIMED", "PUBLISHING"].includes(job?.status)) return { created: false, reason: "already_in_flight", jobId: job.id };
-    if (job?.status === "DONE" && job.completedAt > new Date(now.getTime() - window)) return { created: false, reason: "recently_done", jobId: job.id };
-    return { created: false, reason: `same_bucket_${String(job?.status || "unknown").toLowerCase()}`, jobId: job?.id || null };
-  }
   return planned.created
     ? { created: true, jobId: planned.job?.id || null }
     : { created: false, reason: "idempotency_race", jobId: planned.job?.id || null };

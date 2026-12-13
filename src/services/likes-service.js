@@ -6,6 +6,7 @@ const { likeDailyBalance, checkLikeDailyAdmission } = require("./likes-daily-adm
 const { freshLikeWhere } = require("./automation-result-filters");
 
 const crypto = require("node:crypto");
+const coverage = require("./discovery-coverage");
 const { manualLikeDecision, likeProjectionWhere, likeSnapshotWhere } = require("./like-decision");
 const { deliveryRequiresReconciliation, deliveryOutcomeSnapshotWhere } = require("./automation-outcome-contract");
 const prisma = require("../prisma");
@@ -50,7 +51,6 @@ function likeAgeCutoff(settings, now) {
 function likeContentTooOld(candidate, settings, now) {
   return !!candidate.publishedAt && candidate.publishedAt < likeAgeCutoff(settings, now);
 }
-function stableHash(value) { return crypto.createHash("sha256").update(JSON.stringify(value)).digest("hex").slice(0, 24); }
 function chunks(items, size) { const out = []; for (let i = 0; i < items.length; i += size) out.push(items.slice(i, i + size)); return out; }
 function shuffled(items) {
   const out = Array.isArray(items) ? items.slice() : [];
@@ -121,34 +121,38 @@ async function currentSnapshot({ agencyId, creatorId, db = prisma }) {
 }
 
 async function eligibleDiscoveryFans({ agencyId, creatorId, settings, now, snapshotRunId, fanIds = [], force = false, maxFans = 500, db = prisma }) {
-  const freshnessCutoff = new Date(now.getTime() - settings.discoveryFreshnessHours * 60 * 60_000);
   const requested = [...new Set((Array.isArray(fanIds) ? fanIds : []).map((value) => clean(value, 160)).filter(Boolean))];
   const rows = await readSubscriberConsumerPage({ db, agencyId, creatorId, runId: snapshotRunId,
     consumerKey: "likes:discovery", fanIds: requested, limit: maxFans });
-  if (!rows.length) return [];
-  const ids = rows.map((row) => row.fanId);
-  const failedRetryCutoff = new Date(now.getTime() - 15 * 60_000);
-  const [hiddenStatuses, recentDiscovery] = await Promise.all([
+  if (!rows.length) return { fans: [], reason: "no_targets" };
+  const ids = rows.map(row => row.fanId);
+  const [hiddenStatuses, recentDiscovery, occupied] = await Promise.all([
     db.hiddenOnlineUser.findMany({ where: { agencyId, creatorId, fanId: { in: ids }, status: { in: ["ignored", "blocked"] } }, select: { fanId: true } }),
-    force ? Promise.resolve([]) : db.automationContentDiscoveryState.findMany({
-      where: {
-        agencyId, creatorId, ownerFanId: { in: ids }, sourceKey: "fan_posts", snapshotRunId,
-        OR: [
-          { status: "READY", lastSuccessAt: { gte: freshnessCutoff } },
-          { status: "FAILED", lastScannedAt: { gte: failedRetryCutoff } },
-        ],
-      },
-      select: { ownerFanId: true }, take: 10_000,
-    }),
+    coverage.likesStates(db, { agencyId, creatorId }, snapshotRunId, ids),
+    coverage.occupiedLikes(db, { agencyId, creatorId }, snapshotRunId, ids),
   ]);
-  const excluded = new Set(hiddenStatuses.map((row) => row.fanId));
-  const fresh = new Set(recentDiscovery.map((row) => row.ownerFanId));
-  const selected = rows.filter((row) => !excluded.has(row.fanId) && (force || !fresh.has(row.fanId)));
+  const excluded = new Set(hiddenStatuses.map(row => row.fanId));
+  const states = new Map(recentDiscovery.map(row => [row.ownerFanId, row]));
+  const fresh = [], waits = [], selected = [];
+  for (const row of rows) {
+    if (excluded.has(row.fanId) || occupied.has(row.fanId)) continue;
+    const debt = coverage.likesNeed(states.get(row.fanId), {
+      snapshotRunId, force, postLimit: settings.discoveryPostLimit, contentMaxAgeDays: settings.contentMaxAgeDays,
+      discoveryFreshnessHours: settings.discoveryFreshnessHours,
+    }, now);
+    waits.push(...debt.waits);
+    fresh.push(...debt.fresh);
+    if (debt.needed.length) selected.push({ ...row, sources: debt.needed });
+  }
+  if (!selected.length) return { fans: [],
+    reason: occupied.size ? "already_running" : waits.length ? "retry_wait" : fresh.length ? "recently_done" : "no_targets",
+    retryAt: coverage.earliest(waits.length ? waits : fresh) };
   const currentByFan = await readFanCurrentMap(db, { agencyId, creatorId, fanIds: selected.map((row) => row.fanId) });
-  return selected.map((row) => {
+  const fans = selected.map((row) => {
     const identity = currentByFan.get(row.fanId)?.platformIdentity || {};
     return { ...row, username: identity.username || null, name: identity.platformDisplayName || null, avatarUrl: identity.avatarUrl || null };
   });
+  return { fans, retryAt: coverage.earliest(waits) };
 }
 
 async function scheduleLikesDiscovery(input) {
@@ -165,16 +169,19 @@ async function scheduleLikesDiscoveryLocked({ agencyId, creatorId, userId = null
   const snapshot = await currentSnapshot({ agencyId, creatorId, db });
   if (!snapshot?.currentRunId) return { ok: false, created: false, reason: "snapshot_not_ready", jobs: [] };
   const now = await dbAuthorityNow({ db, fallbackNow: new Date() });
-  const fans = await eligibleDiscoveryFans({ agencyId, creatorId, settings, now, snapshotRunId: snapshot.currentRunId, fanIds, force, maxFans, db });
-  if (!fans.length) return { ok: true, created: false, reason: "discovery_fresh_or_no_fans", jobs: [] };
+  const { fans, reason, retryAt } = await eligibleDiscoveryFans({ agencyId, creatorId, settings, now, snapshotRunId: snapshot.currentRunId, fanIds, force, maxFans, db });
+  if (!fans.length) return { ok: true, created: false, reason, retryAt, jobs: [], fans: 0 };
   const batches = chunks(fans, settings.discoveryBatchSize);
-  const bucket = Math.floor(now.getTime() / (15 * 60_000));
+  // Ownership is resolved per target under the creator lock. The key below
+  // identifies a particular dispatch only, separate from freshness and debt.
+  const discoveryRunId = crypto.randomUUID();
   const jobs = [];
   for (let index = 0; index < batches.length; index += 1) {
     const batch = batches[index];
     const params = {
-      snapshotRunId: snapshot.currentRunId,
-      fans: batch.map((fan) => ({ fanId: fan.fanId, username: fan.username, displayName: fan.name, avatarUrl: fan.avatarUrl })),
+      snapshotRunId: snapshot.currentRunId, discoveryRunId, force,
+      discoveryFreshnessHours: settings.discoveryFreshnessHours,
+      fans: batch.map((fan) => ({ fanId: fan.fanId, sources: fan.sources, username: fan.username, displayName: fan.name, avatarUrl: fan.avatarUrl })),
       postLimit: settings.discoveryPostLimit,
       contentMaxAgeDays: settings.contentMaxAgeDays,
       source,
@@ -182,7 +189,7 @@ async function scheduleLikesDiscoveryLocked({ agencyId, creatorId, userId = null
       batchIndex: index,
       batchCount: batches.length,
     };
-    const idempotencyKey = `likes_discovery:${creatorId}:${snapshot.currentRunId}:${stableHash(batch.map((fan) => fan.fanId))}:${force ? now.getTime() : bucket}`;
+    const idempotencyKey = `likes_discovery:${creatorId}:${discoveryRunId}:${index}`;
     const planned = await ensurePlannedJob({
       db,
       jobKey: LIKES_DISCOVERY_JOB_KEY,
@@ -200,7 +207,7 @@ async function scheduleLikesDiscoveryLocked({ agencyId, creatorId, userId = null
     const job = planned.job;
     jobs.push({ id: job.id, status: job.status, batchSize: batch.length });
   }
-  return { ok: true, created: jobs.some((job) => job.status === "SCHEDULED"), reason: "scheduled", jobs, fans: fans.length };
+  return { ok: true, created: jobs.some((job) => job.status === "SCHEDULED"), reason: "scheduled", jobs, fans: fans.length, retryAt };
 }
 
 function decisionChanged() {
@@ -224,6 +231,11 @@ async function applyLikesDiscoveryChunk({ db = prisma, job, chunkResult }) {
     const discoveryState = fanId ? await tx.automationContentDiscoveryState.findUnique({
       where: { creatorId_ownerFanId_sourceKey: { creatorId: job.creatorId, ownerFanId: fanId, sourceKey: "fan_posts" } },
     }) : null;
+    if (discoveryState?.status === "READY" && !discoveryState.metadata?.sources && discoveryState.metadata?.latestJobId &&
+        job.params?.fans?.some(f => f.fanId === fanId && f.sources?.length < coverage.SOURCES.length)) {
+      const [verified] = await coverage.likesStates(tx, job, snapshotRunId, [fanId]);
+      discoveryState.legacyLimits = verified?.legacyLimits;
+    }
     if (discoveryState && await likesStateSupersedesJob({ db: tx, state: discoveryState, job })) {
       return { type: "likes_content", fanId, applied: 0, stale: true, sideEffect: "STALE_NOOP", snapshotRunId };
     }
@@ -283,26 +295,29 @@ async function applyLikesDiscoveryChunk({ db = prisma, job, chunkResult }) {
       });
       applied += changed.count;
     }
-    const sourceErrors = Array.isArray(payload.sourceErrors) ? payload.sourceErrors.map((item) => object(item)).slice(0, 10) : [];
-    const failed = posts.length === 0 && sourceErrors.length >= 3;
+    const { sourceErrors, status, sources } = coverage.likeReceipt(job, discoveryState, fanId, payload, now);
     if (fanId) {
-      const authorityMetadata = likesAuthorityMetadata(job);
+      const sameGeneration = discoveryState?.snapshotRunId === snapshotRunId;
+      const requested = job.params?.fans?.find(f => f.fanId === fanId)?.sources || coverage.SOURCES;
+      const contentBySource = sameGeneration ? { ...discoveryState.metadata?.contentBySource } : {};
+      for (const source of requested) {
+        contentBySource[source] = posts.filter(p => (p.metadata.source || requested[0]) === source).map(p => p.contentId);
+      }
+      const contentCount = new Set(Object.values(contentBySource).flat()).size;
+      const data = {
+        snapshotRunId, status, contentCount, sourceErrors, lastScannedAt: now,
+        lastSuccessAt: status === "READY" ? now : sameGeneration ? discoveryState.lastSuccessAt : null,
+        metadata: { ...(sameGeneration ? object(discoveryState.metadata) : {}), ...likesAuthorityMetadata(job),
+          latestChunkKind: clean(payload.kind, 80), sources, contentBySource },
+      };
       await tx.automationContentDiscoveryState.upsert({
-        where: { creatorId_ownerFanId_sourceKey: { creatorId: job.creatorId, ownerFanId: fanId, sourceKey: "fan_posts" } },
-        create: {
-          agencyId: job.agencyId, creatorId: job.creatorId, ownerFanId: fanId, sourceKey: "fan_posts",
-          snapshotRunId, status: failed ? "FAILED" : "READY", contentCount: posts.length, sourceErrors,
-          lastScannedAt: now, lastSuccessAt: failed ? null : now,
-          metadata: { ...authorityMetadata, latestChunkKind: clean(payload.kind, 80) },
-        },
-        update: {
-          snapshotRunId, status: failed ? "FAILED" : "READY", contentCount: posts.length, sourceErrors,
-          lastScannedAt: now, ...(failed ? {} : { lastSuccessAt: now }),
-          metadata: { ...object(discoveryState?.metadata), ...authorityMetadata, latestChunkKind: clean(payload.kind, 80) },
-        },
+        where: coverage.stateKey(job.creatorId, fanId, "fan_posts"),
+        create: { agencyId: job.agencyId, creatorId: job.creatorId, ownerFanId: fanId, sourceKey: "fan_posts", ...data },
+        update: data,
       });
+      await coverage.acknowledgeLike(tx, job, fanId, data, now);
     }
-    return { type: "likes_content", fanId, posts: posts.length, applied, sourceErrors: sourceErrors.length, status: failed ? "FAILED" : "READY" };
+    return { type: "likes_content", fanId, posts: posts.length, applied, sourceErrors: sourceErrors.length, status };
   });
 }
 
@@ -312,8 +327,12 @@ async function applyLikesDiscoveryCompletion({ job, result, db = prisma }) {
     const snapshotRunId = clean(object(job.params).snapshotRunId || object(result).snapshotRunId, 160);
     const snapshot = await currentSnapshot({ agencyId: job.agencyId, creatorId: job.creatorId, db: tx });
     if (snapshotRunId && snapshot?.currentRunId !== snapshotRunId) {
-      return { type: "likes_discovery", applied: false, stale: true, sideEffect: "STALE_NOOP", snapshotRunId, currentSnapshotRunId: snapshot?.currentRunId || null };
+      return { type: "likes_discovery", applied: false, stale: true, sideEffect: "STALE_NOOP", snapshotRunId, currentSnapshotRunId: snapshot?.currentRunId || null,
+        discoveryOutcome: coverage.outcome([{ status: "FAILED", reason: "discovery_snapshot_replaced" }]) };
     }
+    const now = await dbAuthorityNow({ db: tx, fallbackNow: new Date() });
+    const discoveryOutcome = await coverage.likesOutcome(tx, job, now);
+    if (discoveryOutcome.status === "FAILED") return { type: "likes_discovery", applied: false, discoveryOutcome };
     if (snapshotRunId) {
       await Promise.all([
         tx.automationContentCandidate.updateMany({
@@ -327,7 +346,7 @@ async function applyLikesDiscoveryCompletion({ job, result, db = prisma }) {
           data: { state: "STALE", eligibilityReason: "stale_candidate", latestStatus: "STALE" },
         }),
         tx.automationContentDiscoveryState.updateMany({
-          where: { agencyId: job.agencyId, creatorId: job.creatorId, snapshotRunId: { not: snapshotRunId }, status: { not: "STALE" } },
+          where: { agencyId: job.agencyId, creatorId: job.creatorId, sourceKey: "fan_posts", snapshotRunId: { not: snapshotRunId }, status: { not: "STALE" } },
           data: { status: "STALE" },
         }),
       ]);
@@ -343,47 +362,19 @@ async function applyLikesDiscoveryCompletion({ job, result, db = prisma }) {
       if (error?.code === "LIKE_DECISION_CHANGED") throw error;
       planning = attachSchedulerFailureCause({ ok: false, reason: error?.code || "planning_failed", error: error?.message || String(error) }, error);
     }
-    return { type: "likes_discovery", applied: true, result: object(result), planning };
+    return { type: "likes_discovery", applied: true, result: object(result), planning, discoveryOutcome };
   });
 }
 
-async function recordLikesDiscoveryFailure({ job, error, db = prisma }) {
+async function recordLikesDiscoveryFailure({ job, error, terminal = true, db = prisma }) {
   if (!job?.creatorId || !job?.agencyId) return null;
-  return withCreatorLock(db, job.agencyId, job.creatorId, async (tx) => {
-    const now = await dbAuthorityNow({ db: tx, fallbackNow: new Date() });
-    const message = clean(error?.message || error, 2000) || "likes_discovery_failed";
-    const failureCode = clean(error?.code, 120) || "likes_discovery_failed";
-    const snapshotRunId = clean(object(job.params).snapshotRunId, 160);
-    const snapshot = await currentSnapshot({ agencyId: job.agencyId, creatorId: job.creatorId, db: tx });
-    if (snapshotRunId && snapshot?.currentRunId !== snapshotRunId) {
-      return { type: "likes_discovery", creatorId: job.creatorId, recorded: false, stale: true, sideEffect: "STALE_NOOP", failureCode };
-    }
-    const fans = Array.isArray(object(job.params).fans) ? object(job.params).fans : [];
-    let recorded = 0;
-    for (const fan of fans.slice(0, 500)) {
-      const ownerFanId = clean(object(fan).fanId, 160);
-      if (!ownerFanId) continue;
-      const existing = await tx.automationContentDiscoveryState.findUnique({
-        where: { creatorId_ownerFanId_sourceKey: { creatorId: job.creatorId, ownerFanId, sourceKey: "fan_posts" } },
-      });
-      if (existing && await likesStateSupersedesJob({ db: tx, state: existing, job })) continue;
-      const metadata = { ...object(existing?.metadata), ...likesAuthorityMetadata(job), failureCode };
-      await tx.automationContentDiscoveryState.upsert({
-        where: { creatorId_ownerFanId_sourceKey: { creatorId: job.creatorId, ownerFanId, sourceKey: "fan_posts" } },
-        create: {
-          agencyId: job.agencyId, creatorId: job.creatorId, ownerFanId, sourceKey: "fan_posts", snapshotRunId,
-          status: "FAILED", contentCount: 0, sourceErrors: [{ source: "job", code: failureCode }],
-          lastScannedAt: now, metadata,
-        },
-        update: {
-          snapshotRunId, status: "FAILED", sourceErrors: [{ source: "job", code: failureCode }],
-          lastScannedAt: now, metadata,
-        },
-      });
-      recorded += 1;
-    }
-    return { type: "likes_discovery", creatorId: job.creatorId, error: message, failureCode, recorded };
-  });
+  // Only a committed fan page is evidence about an individual source. Lease
+  // expiry, pause and transport failure are facts about the job, even when
+  // terminal. Keep both the accepted prefix and the unobserved suffix intact.
+  const snapshot = await currentSnapshot({ agencyId: job.agencyId, creatorId: job.creatorId, db });
+  const stale = !!job.params?.snapshotRunId && job.params.snapshotRunId !== snapshot?.currentRunId;
+  return { type: "likes_discovery", creatorId: job.creatorId, recorded: false, terminal, stale,
+    ...(stale ? { sideEffect: "STALE_NOOP" } : {}), failureCode: clean(error?.code, 120) || "likes_discovery_interrupted" };
 }
 
 async function currentBlockedFans({ agencyId, creatorId, fanIds, db }) {

@@ -51,6 +51,7 @@ const JOB_LABELS = Object.freeze({
   financial_transactions_scan: "Financial history",
   fetch_campaigns: "Campaigns",
   fetch_earnings: "Earnings analytics",
+  fan_data_point_refresh: "Fan data",
   subscriber_directory_scan: "Subscribers directory",
   dialog_intelligence_scan: "Dialog history",
   vault_unsorted_scan: "Media catalog",
@@ -162,6 +163,61 @@ async function readCreatorTaskActivityDays({ db = prisma, creatorId, now = new D
   return [...new Set(rows.map((row) => iso(row.updatedAt)?.slice(0, 10)).filter(Boolean))].slice(0, 30);
 }
 
+// Activity remains the ordered, retained source. Load only outcome coordinates
+// of the selected rows. Do not send provider values or page snapshots to UI.
+async function activityEvidence(db, creatorId, rows) {
+  const keys = new Set(["fan_data_point_refresh", "likes_content_discovery", "sfs_target_discovery", "fetch_earnings"]);
+  const ids = rows.filter(row => keys.has(row.jobKey)).map(row => row.jobId);
+  if (ids.length === 0 || typeof db.$queryRawUnsafe !== "function") return new Map();
+  const found = await db.$queryRawUnsafe(`
+    SELECT id,"creatorId","agencyId","jobKey",status,"nextRunAt",
+      CASE WHEN jsonb_typeof(params->'fanIds')='array' THEN jsonb_array_length(params->'fanIds') END AS "fanCount",
+      jsonb_build_object('refreshFields',params->'refreshFields') AS params,
+      jsonb_build_object('coverage',result->'coverage','complete',result->'complete','requested',result->'requested',
+       'errors',result->'errors','failures',CASE WHEN jsonb_typeof(result->'failures')='array' THEN
+        jsonb_build_object('length',jsonb_array_length(result->'failures')) END,'unavailable',result->'unavailable','refreshed',result->'refreshed',
+       'reused',result->'reused','reusedUnavailable',result->'reusedUnavailable',
+       'retryAt',result->'retryAt') AS result
+    FROM "JobInstance" WHERE "creatorId"=$1 AND id=ANY($2::text[])`, creatorId, ids);
+  return new Map(found.map(row => [row.id, row]));
+}
+
+function activityOutcome(row, job) {
+  const same = job && job.jobKey === row.jobKey && job.agencyId === row.agencyId &&
+    job.creatorId === row.creatorId && job.status === row.status;
+  const result = object(same ? job.result : null);
+  const fanData = row.jobKey === "fan_data_point_refresh";
+  const proof = object(result.coverage);
+  const isTerminal = ["DONE","PARTIAL","FAILED"].includes(row.status);
+  let status = statusClass(row.status);
+  const coverage = isTerminal && Object.keys(proof).length
+    ? { requested: int(proof.requested ?? proof.total), confirmed: int(proof.confirmed),
+        failed: int(proof.failed), unavailable: int(proof.unavailable), partial: int(proof.partial), quarantined: int(proof.quarantined) }
+    : null;
+  if (fanData && row.status === "DONE") {
+    // Older workers could report complete=false after exhausting all five
+    // requests. A 404/410 is a confirmed observation, not a transport error.
+    const failed = int(coverage?.failed ?? result.errors);
+    const unavailable = int(coverage?.unavailable ?? result.unavailable);
+    const confirmed = int(coverage?.confirmed ?? result.refreshed) +
+      (coverage ? 0 : Math.max(0, int(result.reused) - int(result.reusedUnavailable)));
+    if (failed || proof.status === "FAILED" || proof.status === "PARTIAL")
+      status = (confirmed || unavailable || proof.status === "PARTIAL") ? "PARTIAL" : "FAILED";
+    else if (unavailable || proof.status === "UNAVAILABLE") status = "UNAVAILABLE";
+    else {
+      const fanCount = same ? int(job.fanCount) : 0;
+      const proven = coverage
+        ? proof.status === "COMPLETE" && result.complete !== false && confirmed > 0 && confirmed === coverage.requested &&
+          (!fanCount || confirmed === fanCount)
+        : fanCount > 0 && require("./fan-point-coverage").legacyCovered(result, fanCount, object(job.params));
+      if (!proven) status = "PARTIAL";
+    }
+  }
+  const retryAt = same && ["PUBLISHING", "SCHEDULED"].includes(row.status) && row.lastError
+    ? iso(job.nextRunAt) : iso(proof.retryAt || result.retryAt);
+  return { status, coverage, retryAt };
+}
+
 async function readCreatorTaskActivity({ db = prisma, creatorId, now = new Date(), day = null, limit = 240, authorityResolved = false }) {
   if (!authorityResolved) now = await dbAuthorityNow({ db, fallbackNow: now });
   const cutoff = new Date(now.getTime() - ACTIVITY_RETENTION_DAYS * DAY_MS);
@@ -176,6 +232,7 @@ async function readCreatorTaskActivity({ db = prisma, creatorId, now = new Date(
     throw new Error("CreatorTaskActivity Prisma delegate is required by the current Creator Overview contract");
   }
   const rows = await db.creatorTaskActivity.findMany({ where, orderBy: [{ updatedAt: "desc" }, { id: "desc" }], take });
+  const evidence = await activityEvidence(db, creatorId, rows);
   return rows.map((row) => {
     const params = { analyticsSyncKind: row.mode, analyticsSyncStage: row.stage };
     // The list is selected and ordered by its last status update. Use the same
@@ -186,7 +243,7 @@ async function readCreatorTaskActivity({ db = prisma, creatorId, now = new Date(
       jobId: row.jobId,
       jobKey: row.jobKey,
       label: jobLabel(row.jobKey, params),
-      status: statusClass(row.status),
+      ...activityOutcome(row, evidence.get(row.jobId)),
       rawStatus: row.status,
       mode: row.mode || null,
       stage: row.stage || null,

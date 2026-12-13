@@ -160,7 +160,7 @@ test("Closure3 SFS discovery observation authority keeps T2 current when delayed
   }
 });
 
-test("Closure3 forced SFS discovery may overlap a RUNNING older job without sacrificing freshness authority", async () => {
+test("Closure3 forced SFS discovery keeps the RUNNING owner until a new generation may start", async () => {
   const jobs = new Map();
   let seq = 0;
   const ensurePlannedJob = async (input) => {
@@ -169,9 +169,16 @@ test("Closure3 forced SFS discovery may overlap a RUNNING older job without sacr
       job = { id: `job-${++seq}`, status: "SCHEDULED", idempotencyKey: input.idempotencyKey, params: input.params };
       jobs.set(input.idempotencyKey, job);
     }
-    return { job };
+    return { job, created: true };
   };
   const db = candidateDb();
+  db.jobInstance = { findFirst: async ({ where }) => {
+    assert.equal(where.agencyId, "a1");
+    assert.equal(where.creatorId, "c1");
+    assert.equal(where.jobKey, "sfs_target_discovery");
+    return [...jobs.values()].find(job => where.status.in.includes(job.status)) || null;
+  } };
+  db.automationContentDiscoveryState = { findFirst: async () => null };
   const loaded = loadSfsForDiscovery(db, ensurePlannedJob);
   const originalNow = Date.now;
   try {
@@ -180,10 +187,19 @@ test("Closure3 forced SFS discovery may overlap a RUNNING older job without sacr
     first.job.status = "RUNNING";
     Date.now = () => 2_000;
     const second = await loaded.service.scheduleSfsDiscovery({ db: commitDatabaseFixture(db), agencyId: "a1", creatorId: "c1", force: true });
-    assert.notEqual(first.job.id, second.job.id);
-    assert.notEqual(first.job.idempotencyKey, second.job.idempotencyKey);
+    assert.equal(first.job.id, second.job.id);
     assert.equal(first.job.status, "RUNNING");
-    assert.equal(second.job.status, "SCHEDULED");
+    assert.equal(second.created, false);
+    assert.equal(second.reason, "already_running");
+    assert.equal(jobs.size, 1);
+    first.job.status = "CANCELLED";
+    const next = await loaded.service.scheduleSfsDiscovery({ db: commitDatabaseFixture(db), agencyId: "a1", creatorId: "c1", force: true });
+    assert.notEqual(first.job.id, next.job.id);
+    assert.notEqual(first.job.idempotencyKey, next.job.idempotencyKey);
+    assert.equal(first.job.status, "CANCELLED");
+    assert.equal(next.job.status, "SCHEDULED");
+    assert.equal(next.created, true);
+    assert.equal(jobs.size, 2);
   } finally {
     Date.now = originalNow;
     loaded.cleanup();

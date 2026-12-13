@@ -168,7 +168,7 @@ async function healExistingCanonicalCampaignDebt({ db, creatorId, now = null, li
 }
 
 function shouldResetCampaignRefreshJob(existing) {
-  return ["DONE", "FAILED", "CANCELLED"].includes(String(existing?.status || ""));
+  return ["DONE", "PARTIAL", "FAILED", "CANCELLED"].includes(String(existing?.status || ""));
 }
 async function lockDemandRowsByFanIds(db, creatorId, fanIds) {
   const ids = [...new Set((Array.isArray(fanIds) ? fanIds : []).map((value) => clean(value, 180)).filter(Boolean))].sort();
@@ -1219,7 +1219,7 @@ async function scheduleDemandRefreshJob({ db, job, demands, scheduledAt, planner
     },
     priority: Math.max(1, Number(job?.priority || 0), 85), scheduledAt, nextRunAt: scheduledAt,
     // Same-revision demand retries intentionally reuse the semantic idempotency
-    // key. A prior terminal DONE/FAILED/CANCELLED JobInstance must therefore be
+    // key. A prior terminal DONE/PARTIAL/FAILED/CANCELLED JobInstance must therefore be
     // rescheduled, not merely returned as an inert idempotency hit. Demand-level
     // retryAttempts/quarantine remains the bounded retry authority.
     resetExisting: planner ? false : true,

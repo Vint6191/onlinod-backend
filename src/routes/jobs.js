@@ -101,6 +101,7 @@ function leaseError(res, error) {
       code: error.code,
       error: error.message,
       ...(error.retryAfterMs ? { retryAfterMs: error.retryAfterMs } : {}),
+      ...(error.code === "JOB_PUBLICATION_DEFERRED" && error.retryAt ? { retryAt: error.retryAt } : {}),
       // Domain retry policy is independent of whether a retry delay was supplied.
       ...(typeof error.retryable === "boolean" || error.retryAfterMs ? { retryable: error.retryable === true } : {}),
     });
