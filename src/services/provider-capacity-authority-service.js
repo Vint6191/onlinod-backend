@@ -14,27 +14,44 @@ function clean(value, max = 180) {
   return text ? text.slice(0, max) : null;
 }
 
-async function fanDataRefreshClaimAvailable(db, creatorId) {
+async function fanDataRefreshClaimAvailable(db, creatorId, candidate = null) {
   const scopedCreatorId = clean(creatorId, 180);
   if (!scopedCreatorId || typeof db?.$queryRawUnsafe !== "function" || typeof db?.$executeRawUnsafe !== "function") {
     return { available: true, globalFull: false, creatorFull: false, activeGlobal: 0, activeCreator: 0 };
   }
   await lockDbAdvisoryXact({ db, key: FAN_DATA_REFRESH_CLAIM_LOCK_KEY });
+  if (candidate) await lockDbAdvisoryXact({ db, key: FAN_DATA_REFRESH_SCHEDULE_LOCK_KEY });
   const rows = await db.$queryRawUnsafe(`
     SELECT
       COUNT(*)::bigint AS "activeGlobal",
-      COUNT(*) FILTER (WHERE "creatorId" = $1)::bigint AS "activeCreator"
+      COUNT(*) FILTER (WHERE "creatorId" = $1)::bigint AS "activeCreator",
+      COALESCE(jsonb_agg(jsonb_build_object('agency',"agencyId",'creator',"creatorId")),'[]'::jsonb) AS live,
+      min("leaseUntil") AS "firstExpiry",
+      EXISTS (SELECT 1 FROM "JobCapacityTurn" WHERE kind='fan-wait' AND "agencyId"=$2::text
+        AND "lastGrantAt" > (clock_timestamp() AT TIME ZONE 'UTC') - interval '60 seconds') AS signaled,
+      min("leaseUntil") FILTER (WHERE "creatorId"=$1) AS "creatorExpiry"
     FROM "JobInstance"
     WHERE "jobKey" = 'fan_data_point_refresh'
       AND "status" = 'CLAIMED'
-  `, scopedCreatorId);
+      AND "leaseUntil" > (SELECT clock_timestamp() AT TIME ZONE 'UTC')
+  `, scopedCreatorId, candidate?.agencyId || null);
   const row = Array.isArray(rows) ? rows[0] : rows;
   const activeGlobal = Number(row?.activeGlobal ?? row?.activeglobal ?? 0);
   const activeCreator = Number(row?.activeCreator ?? row?.activecreator ?? 0);
   const globalFull = !Number.isFinite(activeGlobal) || activeGlobal >= FAN_DATA_REFRESH_MAX_ACTIVE_CLAIMS;
   const creatorFull = !Number.isFinite(activeCreator) || activeCreator >= FAN_DATA_REFRESH_MAX_ACTIVE_CLAIMS_PER_CREATOR;
+  const retryAt = creatorFull ? row?.creatorExpiry : globalFull ? row?.firstExpiry : null;
+  const agencyFull = Boolean(candidate?.agencyId && !creatorFull && Array.isArray(row?.live) &&
+    !await require("./job-admission-fairness-service").activeTurn(db, {
+      kind: "fan", candidate, live: row.live, signaled: row.signaled, limit: FAN_DATA_REFRESH_MAX_ACTIVE_CLAIMS,
+      perCreator: FAN_DATA_REFRESH_MAX_ACTIVE_CLAIMS_PER_CREATOR,
+    }));
+  const reserved = !candidate || globalFull || creatorFull || agencyFull ||
+    await require("./fan-refresh-reservations").allowReservedClaim(db, candidate, activeGlobal);
   return {
-    available: !globalFull && !creatorFull,
+    available: !globalFull && !creatorFull && !agencyFull && reserved,
+    agencyFull: agencyFull || !reserved,
+    retryAt: retryAt?.toISOString?.() || null,
     globalFull,
     creatorFull,
     activeGlobal: Number.isFinite(activeGlobal) ? activeGlobal : FAN_DATA_REFRESH_MAX_ACTIVE_CLAIMS,
@@ -42,31 +59,14 @@ async function fanDataRefreshClaimAvailable(db, creatorId) {
   };
 }
 
-async function fanDataRefreshScheduleAvailable(db, creatorId) {
+async function fanDataRefreshScheduleAvailable(db, creatorId, agencyId = null) {
   const scopedCreatorId = clean(creatorId, 180);
   if (!scopedCreatorId || typeof db?.$queryRawUnsafe !== "function" || typeof db?.$executeRawUnsafe !== "function") {
     return { available: true, globalFull: false, creatorFull: false, pendingGlobal: 0, pendingCreator: 0 };
   }
   await lockDbAdvisoryXact({ db, key: FAN_DATA_REFRESH_SCHEDULE_LOCK_KEY });
-  const rows = await db.$queryRawUnsafe(`
-    SELECT
-      COUNT(*)::bigint AS "pendingGlobal",
-      COUNT(*) FILTER (WHERE "creatorId" = $1)::bigint AS "pendingCreator"
-    FROM "JobInstance"
-    WHERE "jobKey" = 'fan_data_point_refresh'
-      AND "status" IN ('SCHEDULED','CLAIMED','PUBLISHING')
-  `, scopedCreatorId);
-  const row = Array.isArray(rows) ? rows[0] : rows;
-  const pendingGlobal = Number(row?.pendingGlobal ?? row?.pendingglobal ?? 0);
-  const pendingCreator = Number(row?.pendingCreator ?? row?.pendingcreator ?? 0);
-  const globalFull = !Number.isFinite(pendingGlobal) || pendingGlobal >= FAN_DATA_REFRESH_MAX_PENDING_JOBS;
-  const creatorFull = !Number.isFinite(pendingCreator) || pendingCreator >= FAN_DATA_REFRESH_MAX_PENDING_JOBS_PER_CREATOR;
-  return {
-    available: !globalFull && !creatorFull,
-    globalFull, creatorFull,
-    pendingGlobal: Number.isFinite(pendingGlobal) ? pendingGlobal : FAN_DATA_REFRESH_MAX_PENDING_JOBS,
-    pendingCreator: Number.isFinite(pendingCreator) ? pendingCreator : FAN_DATA_REFRESH_MAX_PENDING_JOBS_PER_CREATOR,
-  };
+  return require("./fan-refresh-reservations").reservationAdmission(db, scopedCreatorId, clean(agencyId, 180),
+    FAN_DATA_REFRESH_MAX_PENDING_JOBS, FAN_DATA_REFRESH_MAX_PENDING_JOBS_PER_CREATOR);
 }
 
 module.exports = {

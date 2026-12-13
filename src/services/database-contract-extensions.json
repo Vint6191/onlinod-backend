@@ -1,5 +1,5 @@
 {
-  "version": "nod_current_v54_automation_control_transitions",
+  "version": "nod_current_v55_job_admission_fairness",
   "migrations": [
     {
       "migration": "20261014000000_notification_source_ledger",
@@ -244,6 +244,10 @@
     {
       "migration": "20261212193000_automation_control_transitions",
       "checksum": "704a6d2877c946857fc55990404e49f8b5485e38fb6c0cbb8018ed49875f0b9a"
+    },
+    {
+      "migration": "20261213150000_job_admission_fairness",
+      "checksum": "cafb7935e4bb17f8601fedfd1624cdcc2ca5d695a381b45b196b34a57d414deb"
     }
   ],
   "extension": {
@@ -498,6 +502,14 @@
       },
       {
         "name": "AutomationControlTransition",
+        "persistence": "p"
+      },
+      {
+        "name": "JobCapacityTurn",
+        "persistence": "p"
+      },
+      {
+        "name": "JobClaimScanCursor",
         "persistence": "p"
       }
     ],
@@ -5965,6 +5977,70 @@
         "udt_name": "text",
         "is_nullable": "YES",
         "column_default": null
+      },
+      {
+        "table": "JobCapacityTurn",
+        "name": "kind",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "JobCapacityTurn",
+        "name": "agencyId",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "JobCapacityTurn",
+        "name": "lastGrantAt",
+        "data_type": "timestamp without time zone",
+        "udt_name": "timestamp",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "JobClaimScanCursor",
+        "name": "agencyId",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "JobClaimScanCursor",
+        "name": "deviceId",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "JobClaimScanCursor",
+        "name": "mode",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "JobClaimScanCursor",
+        "name": "revision",
+        "data_type": "bigint",
+        "udt_name": "int8",
+        "is_nullable": "NO",
+        "column_default": "1"
+      },
+      {
+        "table": "JobClaimScanCursor",
+        "name": "progress",
+        "data_type": "jsonb",
+        "udt_name": "jsonb",
+        "is_nullable": "NO",
+        "column_default": null
       }
     ],
     "enums": [],
@@ -8470,6 +8546,38 @@
         "deferrable": false,
         "deferred": false,
         "definition": "PRIMARY KEY (id)"
+      },
+      {
+        "table": "JobCapacityTurn",
+        "name": "JobCapacityTurn_agencyId_fkey",
+        "type": "f",
+        "deferrable": false,
+        "deferred": false,
+        "definition": "FOREIGN KEY (\"agencyId\") REFERENCES \"Agency\"(id) ON DELETE CASCADE"
+      },
+      {
+        "table": "JobCapacityTurn",
+        "name": "JobCapacityTurn_pkey",
+        "type": "p",
+        "deferrable": false,
+        "deferred": false,
+        "definition": "PRIMARY KEY (kind, \"agencyId\")"
+      },
+      {
+        "table": "JobClaimScanCursor",
+        "name": "JobClaimScanCursor_deviceId_fkey",
+        "type": "f",
+        "deferrable": false,
+        "deferred": false,
+        "definition": "FOREIGN KEY (\"deviceId\") REFERENCES \"WorkerDevice\"(id) ON DELETE CASCADE"
+      },
+      {
+        "table": "JobClaimScanCursor",
+        "name": "JobClaimScanCursor_pkey",
+        "type": "p",
+        "deferrable": false,
+        "deferred": false,
+        "definition": "PRIMARY KEY (\"agencyId\", \"deviceId\", mode)"
       }
     ],
     "indexes": [
@@ -10297,6 +10405,24 @@
         "unique": true,
         "keys": "1",
         "options": "0",
+        "expressions": null,
+        "predicate": null
+      },
+      {
+        "table": "JobCapacityTurn",
+        "name": "JobCapacityTurn_pkey",
+        "unique": true,
+        "keys": "1 2",
+        "options": "0 0",
+        "expressions": null,
+        "predicate": null
+      },
+      {
+        "table": "JobClaimScanCursor",
+        "name": "JobClaimScanCursor_pkey",
+        "unique": true,
+        "keys": "1 2 3",
+        "options": "0 0 0",
         "expressions": null,
         "predicate": null
       }

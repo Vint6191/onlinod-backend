@@ -1192,7 +1192,7 @@ async function scheduleDemandRefreshJob({ db, job, demands, scheduledAt, planner
     const locked = await lockSchedulableDemandRowsSetBased({ db, rows, creatorId, agencyId, replaceRefreshJobId });
     if (locked.length !== rows.length) throw new Error("CAMPAIGN_FAN_REFRESH_DEMAND_BIND_RACE");
   }
-  const admission = await fanDataRefreshScheduleAvailable(db, creatorId);
+  const admission = await fanDataRefreshScheduleAvailable(db, creatorId, agencyId);
   if (!admission.available) {
     const demandIds = rows.map((row) => row.demand.id);
     await db.creatorFanRefreshDemand.updateMany?.({

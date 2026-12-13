@@ -31,7 +31,7 @@ const MAINTENANCE_LANES = Object.freeze([
   ["financialReceiptRetention", "./financial-receipt-retention-service", "runSweep"],
   ["analyticsFactPublication", "./analytics-fact-publication-service", "runSweep"],
   ["fanObservationTokenRetention", "./background-retention-service", "runFanObservationTokenRetention"],
-  ["providerWaiterRetention", "./background-retention-service", "runProviderWaiterRetention"],
+  ["providerWaiterRetention", "./job-lease-expiry-maintenance", "runProviderWaiterAndJobExpiry"],
   ["massObservationRetention", "./mass-queue-observation-service", "runMassObservationRetention"],
   ["liveSyncRetention", "./live-sync-retention-service", "runSweep", { kind: "covered" }],
   ...["receipts", "money", "intents", "frontiers", "sessions", "generations", "abandoned", "legacy"]

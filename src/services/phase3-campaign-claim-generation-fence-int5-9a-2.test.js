@@ -73,12 +73,14 @@ test("INT5.9A-2 new Backend enters exact claim generation while inactive bridge 
 test("INT5.9A-2 claim path sets DB generation marker inside the same transaction before SCHEDULED to CLAIMED DML", () => {
   const source = read("src/services/job-lease-service.js");
   const start = source.indexOf("const claimWork = async (db) =>");
-  const end = source.indexOf("if (!claimed) continue;", start);
+  const end = source.indexOf('if (!claimed) { scan.wait("race-lost"); continue; }', start);
   assert.ok(start >= 0 && end > start);
   const slice = source.slice(start, end);
   const enterAt = slice.indexOf("enterCampaignClaimGeneration({ db })");
   const updateAt = slice.indexOf("db.jobInstance.updateMany");
   assert.ok(enterAt >= 0 && updateAt > enterAt);
+  const claimUpdate = slice.indexOf("const updated = await db.jobInstance.updateMany");
+  assert.ok(claimUpdate >= updateAt && slice.indexOf("data: attemptClaimData", claimUpdate) > claimUpdate);
   assert.match(slice, /runRootCommit\(prisma, \(\{ tx \}\) => claimWork\(tx\)/);
   assert.match(source, /CAMPAIGN_CLAIM_GENERATION_RETIRED/);
 });

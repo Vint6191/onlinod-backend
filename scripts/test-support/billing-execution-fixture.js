@@ -5,6 +5,8 @@
 function installTrialBillingRows(db, { clock = null, billing = {} } = {}) {
   const query = db.$queryRawUnsafe?.bind(db);
   db.$queryRawUnsafe = async (sql, ...args) => {
+    // No earlier exhausted claim page in these per-job billing fixtures.
+    if (sql.includes('SELECT "revision", "progress" FROM "JobClaimScanCursor"')) return [];
     // These legacy scheduler/billing fixtures contain no daily-quota grants.
     // The common lease sweep now checks bounded server-proven unused grants.
     if (sql.includes('SELECT g.id AS "grantId"') && sql.includes('FROM "AutomationDailyQuotaGrant" g JOIN "AutomationDelivery" d')) return [];

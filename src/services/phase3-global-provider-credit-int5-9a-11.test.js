@@ -55,7 +55,7 @@ test("job claim source skips saturated fan refresh work without blocking other j
   assert.match(source, /NOT:\s*\{\s*jobKey:\s*"fan_data_point_refresh"/);
   assert.match(source, /if \(String\(candidate\.jobKey \|\| ""\) === "fan_data_point_refresh"\) \{\s*const admission = await fanDataRefreshClaimAvailable/);
   assert.match(source, /if \(!admission\.available\) return \{ __fanDataRefreshCapacityBlocked: true/);
-  assert.match(source, /fanDataRefreshClaimAvailable\(db, candidate\.creatorId\)/);
+  assert.match(source, /fanDataRefreshClaimAvailable\(db, candidate\.creatorId, candidate\)/);
 });
 
 test("all request classes enter a coordinator selected by creator", () => {

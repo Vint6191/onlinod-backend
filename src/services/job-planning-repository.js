@@ -325,7 +325,7 @@ async function withFanRefreshAdmission(input, work, reuseDemand = false) {
       : input.idempotencyKey ? await tx.jobInstance.findUnique({ where: { idempotencyKey: input.idempotencyKey } }) : null;
     if (reuseDemand && !identity) {
       if (current) return { job: current, created: false, reason: "idempotency_reused" };
-      // The pending set is globally bounded. Filter before LIMIT so old pending
+      // Include deferred reservations in identity lookup. Filter before LIMIT so old pending
       // demand cannot disappear behind 20 newer terminal jobs or a bucket change.
       if (typeof params.rangeKey === "string" && params.rangeKey) {
         const pending = await tx.jobInstance.findFirst({ where: {
@@ -338,7 +338,7 @@ async function withFanRefreshAdmission(input, work, reuseDemand = false) {
     const replayCreate = !identity && current;
     const alreadyPending = current && ["SCHEDULED", "CLAIMED", "PUBLISHING"].includes(current.status);
     if (!replayCreate && !alreadyPending) {
-      const capacity = await fanDataRefreshScheduleAvailable(tx, creatorId);
+      const capacity = await fanDataRefreshScheduleAvailable(tx, creatorId, current?.agencyId || input.agencyId || identity?.agencyId);
       if (!capacity.available) throw Object.assign(new Error("FAN_DATA_REFRESH_BACKLOG_FULL"), {
         code: "FAN_DATA_REFRESH_BACKLOG_FULL", status: 503, retryable: true, retryAfterMs: 30_000,
         capacity: { pendingGlobal: capacity.pendingGlobal, pendingCreator: capacity.pendingCreator,

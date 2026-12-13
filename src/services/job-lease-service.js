@@ -103,17 +103,18 @@ function campaignDirectoryRecurringDiscoveryJob(params) {
     && String(value.reason || "") === "creator_analytics_catchup"
     && campaignDirectoryDiscoveryJob(value);
 }
-async function campaignDirectoryDiscoveryClaimAvailable(db, candidateParams = null) {
+async function campaignDirectoryDiscoveryClaimAvailable(db, candidateParams = null, candidate = null) {
   if (typeof db?.$queryRawUnsafe !== "function" || typeof db?.$executeRawUnsafe !== "function") return true;
   await lockDbAdvisoryXact({ db, key: CAMPAIGN_DIRECTORY_DISCOVERY_CLAIM_LOCK_KEY });
-  // Count the entire CLAIMED set under one transaction-scoped advisory lock.
+  const initial = !campaignDirectoryRecurringDiscoveryJob(candidateParams);
+  // Count only the live CLAIMED set under one transaction-scoped advisory lock.
   // A bounded JS sample is not sufficient: provider-free reuse rows could sort
   // ahead of discovery rows and make a saturated fleet look under capacity.
   // Legacy pre-A10 jobs are discovery unless they carry the exact A9 reuse
   // binding, so rolling deployment cannot escape the cap.
   const rows = await db.$queryRawUnsafe(`
     WITH claimed AS (
-      SELECT "params",
+      SELECT "params","agencyId","leaseUntil",
         NOT (
           CASE
             WHEN COALESCE("params"->>'campaignDirectoryReuseVersion', '') ~ '^[0-9]+$'
@@ -125,26 +126,37 @@ async function campaignDirectoryDiscoveryClaimAvailable(db, candidateParams = nu
       FROM "JobInstance"
       WHERE "jobKey" = 'fetch_campaigns'
         AND "status" = 'CLAIMED'
+        AND "leaseUntil" > (SELECT clock_timestamp() AT TIME ZONE 'UTC')
+    ), classified AS (
+      SELECT *, NOT (COALESCE("params"->>'analyticsSyncKind', '') = 'catchup'
+        AND COALESCE("params"->>'reason', '') = 'creator_analytics_catchup') AS initial
+      FROM claimed
     )
     SELECT
       COUNT(*) FILTER (WHERE discovery)::bigint AS "activeDiscovery",
-      COUNT(*) FILTER (
-        WHERE discovery
-          AND NOT (
-            COALESCE("params"->>'analyticsSyncKind', '') = 'catchup'
-            AND COALESCE("params"->>'reason', '') = 'creator_analytics_catchup'
-          )
-      )::bigint AS "activeNonRecurringDiscovery"
-    FROM claimed
-  `);
+      COUNT(*) FILTER (WHERE discovery AND initial)::bigint AS "activeNonRecurringDiscovery",
+      COALESCE(jsonb_agg(jsonb_build_object('agency',"agencyId",'initial',initial))
+        FILTER (WHERE discovery),'[]'::jsonb) AS live,
+      min("leaseUntil") FILTER (WHERE discovery) AS "firstExpiry",
+      EXISTS (SELECT 1 FROM "JobCapacityTurn" WHERE kind=$1::text AND "agencyId"=$2::text
+        AND "lastGrantAt" > (clock_timestamp() AT TIME ZONE 'UTC') - interval '60 seconds') AS signaled,
+      min("leaseUntil") FILTER (WHERE discovery AND initial) AS "initialExpiry"
+    FROM classified
+  `, initial ? "initial-wait" : "discovery-wait", candidate?.agencyId || null);
   const row = Array.isArray(rows) ? rows[0] : rows;
   const activeDiscovery = Number(row?.activeDiscovery ?? row?.activediscovery ?? 0);
   const activeNonRecurring = Number(row?.activeNonRecurringDiscovery ?? row?.activenonrecurringdiscovery ?? 0);
-  if (!Number.isFinite(activeDiscovery) || activeDiscovery >= CAMPAIGN_DIRECTORY_DISCOVERY_MAX_ACTIVE_CLAIMS) return false;
-  if (!campaignDirectoryRecurringDiscoveryJob(candidateParams)) {
-    return Number.isFinite(activeNonRecurring) && activeNonRecurring < CAMPAIGN_DIRECTORY_DISCOVERY_MAX_NON_RECURRING_ACTIVE_CLAIMS;
-  }
-  return true;
+  const full = !Number.isFinite(activeDiscovery) || activeDiscovery >= CAMPAIGN_DIRECTORY_DISCOVERY_MAX_ACTIVE_CLAIMS;
+  const initialFull = initial && (!Number.isFinite(activeNonRecurring) ||
+    activeNonRecurring >= CAMPAIGN_DIRECTORY_DISCOVERY_MAX_NON_RECURRING_ACTIVE_CLAIMS);
+  if (!candidate?.agencyId || !Array.isArray(row?.live)) return !full && !initialFull;
+  const fair = await require("./job-admission-fairness-service").activeTurn(db, {
+    kind: "discovery", candidate, live: row.live, initial, signaled: row.signaled,
+    limit: CAMPAIGN_DIRECTORY_DISCOVERY_MAX_ACTIVE_CLAIMS,
+    initialLimit: CAMPAIGN_DIRECTORY_DISCOVERY_MAX_NON_RECURRING_ACTIVE_CLAIMS,
+  });
+  const recheck = initialFull ? row.initialExpiry : full ? row.firstExpiry : null;
+  return { available: !full && !initialFull && fair, retryAt: recheck?.toISOString?.() || null };
 }
 
 function campaignClaimParams(value) {
@@ -598,48 +610,57 @@ async function cancelRedundantNotificationFull(job, now = new Date(), db = prism
   return Number(cancelled?.count || 0) > 0;
 }
 
-async function sweepExpiredLeases(now = null, { agencyId = null, limit = 100 } = {}) {
+async function sweepExpiredLeases(now = null, { agencyId = null, limit = 25 } = {}) {
   const scanNow = now instanceof Date && Number.isFinite(now.getTime())
     ? now : await dbAuthorityNow({ db: prisma, fallbackNow: new Date() });
   const rows = await prisma.jobInstance.findMany({
-    where: { status: "CLAIMED", leaseUntil: { lte: scanNow }, ...(agencyId ? { agencyId } : {}) },
-    orderBy: [{ leaseUntil: "asc" }, { id: "asc" }], take: Math.max(1, Math.min(100, Number(limit) || 100)),
+    where: { status: "CLAIMED", OR: [{ leaseUntil: { lte: scanNow } }, { leaseUntil: null }], ...(agencyId ? { agencyId } : {}) },
+    orderBy: [{ leaseUntil: "asc" }, { id: "asc" }], take: Math.max(1, Math.min(25, Number(limit) || 25)),
   });
   let changed = 0;
   for (const candidate of rows) {
-    const applied = await runRootCommit(prisma, async ({ tx }) => {
-      await require("./sfs-mutation-authority-service").lockSfsJobMutation(tx,candidate);
-      const locked = typeof tx.$queryRawUnsafe === "function"
-        ? (await tx.$queryRawUnsafe('SELECT * FROM "JobInstance" WHERE "id"=$1 FOR UPDATE SKIP LOCKED', candidate.id))?.[0]
-        : await tx.jobInstance.findUnique({ where: { id: candidate.id } });
-      const currentNow = await dbAuthorityNow({ db: tx, fallbackNow: new Date() });
-      if (!locked || locked.status !== "CLAIMED" || locked.leaseRevision !== candidate.leaseRevision
-          || !locked.leaseUntil || new Date(locked.leaseUntil) > currentNow) return false;
-      const job = locked;
-      if (job.jobKey === "fetch_campaigns") await enterCampaignBoundedExecution({ db: tx });
-      const completionAccepted = leaseDriverContinuation(job.continuation).driverPhase === "complete";
-      // Accepted work no longer consumes provider execution attempts. Its next
-      // lease only publishes the durable descriptor; it must survive even the
-      // last provider attempt losing its completion acknowledgement.
-      const attempts = completionAccepted ? Math.min(Number(job.attempts || 0), MAX_ATTEMPTS - 1) : Number(job.attempts || 0) + 1;
-      const terminal = !completionAccepted && attempts >= MAX_ATTEMPTS;
-      const retryAt = terminal ? null : new Date(currentNow.getTime() + RETRY_BACKOFF_MS);
-      const updated = await tx.jobInstance.updateMany({
-        where: { id: job.id, status: "CLAIMED", leaseRevision: job.leaseRevision, leaseUntil: { lte: currentNow } },
-        data: { status: terminal ? "FAILED" : "SCHEDULED", attempts,
-          ...(terminal ? { completedAt: currentNow } : { nextRunAt: retryAt }), lastError: completionAccepted ? "completion_pending:lease_expired" : "lease expired",
-          claimedAt: null, claimedByDeviceId: null, leaseUntil: null, leaseTokenHash: null, workId: null },
-      });
-      if (!updated.count) return false;
-      if (typeof tx.fanObservationReadLease?.deleteMany === "function") {
-        await tx.fanObservationReadLease.deleteMany({ where: { jobId: job.id, leaseRevision: job.leaseRevision } });
-      }
-      if (!completionAccepted) await recordJobFailure({ db: tx, job, error: "lease expired", terminal, retryAfterAt: retryAt });
-      return true;
-    }, { profile: "JOB_COMPLETION", authority: { kind: "JOB_LEASE_EXPIRY", agencyId: candidate.agencyId, creatorId: candidate.creatorId } });
-    if (applied) changed += 1;
+    if (await expireObservedLease(prisma, candidate)) changed += 1;
   }
   return changed;
+}
+
+// A failed background row yields to the next dispatch instead of monopolising
+// the sequential maintenance pump. The job and its effects retain one root.
+const EXPIRY_JOB_BUDGET = Object.freeze({ maxWait: 1500, timeout: 5000, deadlineMs: 7000,
+  lockTimeoutMs: 1000, statementTimeoutMs: 3000, maxAttempts: 1 });
+
+async function expireObservedLease(db, candidate, { background = false } = {}) {
+  return runRootCommit(db, async ({ tx }) => {
+    await require("./sfs-mutation-authority-service").lockSfsJobMutation(tx,candidate);
+    const locked = typeof tx.$queryRawUnsafe === "function"
+      ? (await tx.$queryRawUnsafe('SELECT * FROM "JobInstance" WHERE "id"=$1 FOR UPDATE SKIP LOCKED', candidate.id))?.[0]
+      : await tx.jobInstance.findUnique({ where: { id: candidate.id } });
+    const currentNow = await dbAuthorityNow({ db: tx, fallbackNow: new Date() });
+    if (!locked || locked.status !== "CLAIMED" || locked.leaseRevision !== candidate.leaseRevision
+        || (locked.leaseUntil && new Date(locked.leaseUntil) > currentNow)) return false;
+    const job = locked;
+    if (job.jobKey === "fetch_campaigns") await enterCampaignBoundedExecution({ db: tx });
+    const completionAccepted = leaseDriverContinuation(job.continuation).driverPhase === "complete";
+    // Accepted work no longer consumes provider execution attempts. Its next
+    // lease only publishes the durable descriptor; it must survive even the
+    // last provider attempt losing its completion acknowledgement.
+    const attempts = completionAccepted ? Math.min(Number(job.attempts || 0), MAX_ATTEMPTS - 1) : Number(job.attempts || 0) + 1;
+    const terminal = !completionAccepted && attempts >= MAX_ATTEMPTS;
+    const retryAt = terminal ? null : new Date(currentNow.getTime() + RETRY_BACKOFF_MS);
+    const updated = await tx.jobInstance.updateMany({
+      where: { id: job.id, status: "CLAIMED", leaseRevision: job.leaseRevision, leaseUntil: job.leaseUntil ? { lte: currentNow } : null },
+      data: { status: terminal ? "FAILED" : "SCHEDULED", attempts,
+        ...(terminal ? { completedAt: currentNow } : { nextRunAt: retryAt }), lastError: completionAccepted ? "completion_pending:lease_expired" : "lease expired",
+        claimedAt: null, claimedByDeviceId: null, leaseUntil: null, leaseTokenHash: null, workId: null },
+    });
+    if (!updated.count) return false;
+    if (typeof tx.fanObservationReadLease?.deleteMany === "function") {
+      await tx.fanObservationReadLease.deleteMany({ where: { jobId: job.id, leaseRevision: job.leaseRevision } });
+    }
+    if (!completionAccepted) await recordJobFailure({ db: tx, job, error: "lease expired", terminal, retryAfterAt: retryAt });
+    return true;
+  }, { profile: "JOB_COMPLETION", ...(background ? EXPIRY_JOB_BUDGET : {}),
+    authority: { kind: "JOB_LEASE_EXPIRY", agencyId: candidate.agencyId, creatorId: candidate.creatorId } });
 }
 
 async function claimJob({ userId, deviceId, leaseMs, jobKeys, excludedCreatorIds = [], dialogDiscoveryOnly = false, capabilities = {} }) {
@@ -686,12 +707,16 @@ async function claimJob({ userId, deviceId, leaseMs, jobKeys, excludedCreatorIds
   // preventing parked leases without blocking useful work on another device.
   const eligibleCreatorIds = creatorIds.filter((creatorId) => !explicitlyExcluded.has(creatorId));
   if (!eligibleCreatorIds.length) return { job: null, reason: "creators-busy" };
+  const billingAccess = await readBillingExecutionAccess({ db: prisma, agencyId: device.agencyId, creatorIds: eligibleCreatorIds });
   const billingConstraint = billingJobClaimWhere({
-    access: await readBillingExecutionAccess({ db: prisma, agencyId: device.agencyId, creatorIds: eligibleCreatorIds }),
+    access: billingAccess,
     recoveryCapable: capabilities?.billingRecoveryLeaseV1 === true,
     financialRecoveryCapable: capabilities?.billingFinancialRecoveryV1 === true,
   });
-  const capacityBlockedIds = [];
+  const scan = await require("./job-claim-fairness-service").openClaimScan({
+    db: prisma, agencyId: device.agencyId, deviceId, userId, accessEpoch: member.accessEpoch,
+    dialogDiscoveryOnly, allowedJobKeys, capabilities, now,
+  });
   const pausedAutomationJobs = [];
   const fanRefreshBlockedCreatorIds = [];
   let fanRefreshGlobalBlocked = false;
@@ -708,26 +733,36 @@ async function claimJob({ userId, deviceId, leaseMs, jobKeys, excludedCreatorIds
     initialAdmission = await loadInitialCollectionAdmission({ db: prisma, creatorIds: pending.map(row => row.creatorId), now });
     initialStageBlocked = pending.some(job => !initialCollectionAdmission(job, initialAdmission.get(job.creatorId)).admitted);
   }
-  for (let race = 0; race < 20; race += 1) {
+  function candidates(creators = eligibleCreatorIds, billing = billingConstraint) {
     const candidateWhere = claimCandidateWhere({
       allowedJobKeys,
-      eligibleCreatorIds,
+      eligibleCreatorIds: creators,
       now,
       dialogDiscoveryOnly,
       targetedReconciliation: capabilities?.dialogTargetedReconciliationV1 === true,
-      excludedJobIds: capacityBlockedIds,
+      excludedJobIds: scan.seen,
       fanRefreshBlockedCreatorIds,
       fanRefreshGlobalBlocked,
-      billingConstraint,
+      billingConstraint: billing,
       moneyResolutionSupported: capabilities?.financialMoneyResolutionV1 === true,
       billingFinancialRecoverySupported: capabilities?.billingFinancialRecoveryV1 === true,
     });
     // Skip the whole disabled creator/job pair for this poll, so a large
     // paused prefix cannot starve unrelated jobs on the same device.
     if (pausedAutomationJobs.length) candidateWhere.NOT = pausedAutomationJobs;
-    const candidate = await require("./job-claim-fairness-service").selectClaimCandidate({ db: prisma, where: candidateWhere, now });
-    if (!candidate) return { job: null, reason: rejectedFinancialClaims ? "invalid-financial-command" : initialStageBlocked ? "initial-stage-wait" : "no-work",
-      ...(rejectedFinancialClaims ? { rejectedFinancialClaims } : {}) };
+    return candidateWhere;
+  }
+  for (let race = 0; race < 20; race += 1) {
+    const candidate = await scan.next(candidates());
+    if (!candidate) {
+      // The SQL eligibility fence can hide all due jobs before claimWork runs.
+      // Only a denied creator with a visible due row warrants a wait reason.
+      const denied = eligibleCreatorIds.filter(id => billingAccess.get(id)?.allowed === false);
+      if (denied.length && await prisma.jobInstance.findFirst({
+        where: { ...candidates(denied, null), agencyId: device.agencyId }, select: { id: true },
+      })) scan.wait("billing-wait");
+      return scan.finish({ rejectedFinancialClaims, initialStageBlocked });
+    }
     if (INITIAL_ORDERED_JOB_KEYS.has(candidate.jobKey)) {
       if (!initialAdmission.has(candidate.creatorId)) {
         const extra = await loadInitialCollectionAdmission({ db: prisma, creatorIds: [candidate.creatorId], now });
@@ -735,7 +770,6 @@ async function claimJob({ userId, deviceId, leaseMs, jobKeys, excludedCreatorIds
       }
       if (!initialCollectionAdmission(candidate, initialAdmission.get(candidate.creatorId)).admitted) {
         initialStageBlocked = true;
-        capacityBlockedIds.push(candidate.id);
         continue;
       }
     }
@@ -781,12 +815,15 @@ async function claimJob({ userId, deviceId, leaseMs, jobKeys, excludedCreatorIds
       if (String(candidate.jobKey || "") === "fetch_campaigns") {
         await enterCampaignClaimGeneration({ db });
         const discoveryParams = campaignRotation ? { ...campaignParams, campaignDirectoryReuseGeneration: null } : campaignParams;
-        if (campaignDirectoryDiscoveryJob(discoveryParams) && !(await campaignDirectoryDiscoveryClaimAvailable(db, discoveryParams))) {
-          return { __campaignDirectoryCapacityBlocked: true };
+        if (campaignDirectoryDiscoveryJob(discoveryParams)) {
+          const admission = await campaignDirectoryDiscoveryClaimAvailable(db, discoveryParams, candidate);
+          if (admission === false || admission?.available === false) {
+            return { __campaignDirectoryCapacityBlocked: true, retryAt: admission?.retryAt };
+          }
         }
       }
       if (String(candidate.jobKey || "") === "fan_data_point_refresh") {
-        const admission = await fanDataRefreshClaimAvailable(db, candidate.creatorId);
+        const admission = await fanDataRefreshClaimAvailable(db, candidate.creatorId, candidate);
         if (!admission.available) return { __fanDataRefreshCapacityBlocked: true, ...admission };
       }
       if (typeof db.$queryRawUnsafe === "function") {
@@ -870,7 +907,7 @@ async function claimJob({ userId, deviceId, leaseMs, jobKeys, excludedCreatorIds
             now: claimNow,
             dialogDiscoveryOnly,
             targetedReconciliation: capabilities?.dialogTargetedReconciliationV1 === true,
-            excludedJobIds: capacityBlockedIds,
+            excludedJobIds: scan.seen,
             fanRefreshBlockedCreatorIds,
             fanRefreshGlobalBlocked,
             billingConstraint,
@@ -886,6 +923,7 @@ async function claimJob({ userId, deviceId, leaseMs, jobKeys, excludedCreatorIds
         data: attemptClaimData,
       });
       if (!updated.count) return null;
+      await require("./job-admission-fairness-service").recordCapacityTurn(db, candidate, attemptClaimData);
       return db.jobInstance.findUnique({
         where: { id: candidate.id },
         include: { creator: { select: { id: true, remoteId: true, username: true, displayName: true } } },
@@ -901,16 +939,18 @@ async function claimJob({ userId, deviceId, leaseMs, jobKeys, excludedCreatorIds
       if (error?.code === "JOB_LEASE_CONFLICT") throw new JobLeaseError(error.code, error.message, 409);
       if (error instanceof BillingExecutionAccessError) {
         if (error.status >= 500) throw error;
-        capacityBlockedIds.push(candidate.id);
+        scan.wait("billing-wait");
         continue;
       }
       if (String(candidate.jobKey || "") === "fetch_campaigns"
           && /CAMPAIGN_CLAIM_GENERATION_RETIRED/.test(String(error?.message || ""))) {
+        scan.wait("campaign-generation-wait");
         continue;
       }
       throw error;
     }
     if (claimed?.__automationPaused) {
+      scan.wait("automation-paused");
       pausedAutomationJobs.push({ creatorId: candidate.creatorId, jobKey: candidate.jobKey });
       continue;
     }
@@ -926,20 +966,20 @@ async function claimJob({ userId, deviceId, leaseMs, jobKeys, excludedCreatorIds
       continue;
     }
     if (claimed?.__campaignDirectoryCapacityBlocked === true) {
-      capacityBlockedIds.push(candidate.id);
+      scan.wait("campaign-directory-capacity", claimed.retryAt);
       continue;
     }
     if (claimed?.__initialStageBlocked === true) {
       initialStageBlocked = true;
-      capacityBlockedIds.push(candidate.id);
       continue;
     }
     if (claimed?.__fanDataRefreshCapacityBlocked === true) {
-      if (claimed.globalFull) fanRefreshGlobalBlocked = true;
+      scan.wait("fan-data-refresh-capacity", claimed.retryAt);
+      if (claimed.globalFull || claimed.agencyFull) fanRefreshGlobalBlocked = true;
       else if (!fanRefreshBlockedCreatorIds.includes(String(candidate.creatorId))) fanRefreshBlockedCreatorIds.push(String(candidate.creatorId));
       continue;
     }
-    if (!claimed) continue;
+    if (!claimed) { scan.wait("race-lost"); continue; }
     return {
       job: {
         id: claimed.id, jobKey: claimed.jobKey, scope: claimed.scope, creatorId: claimed.creatorId, agencyId: claimed.agencyId,
@@ -951,10 +991,9 @@ async function claimJob({ userId, deviceId, leaseMs, jobKeys, excludedCreatorIds
       reason: "claimed",
     };
   }
-  return { job: null, reason: rejectedFinancialClaims ? "invalid-financial-command" : initialStageBlocked ? "initial-stage-wait" : (capacityBlockedIds.length ? "campaign-directory-capacity" : (fanRefreshGlobalBlocked || fanRefreshBlockedCreatorIds.length ? "fan-data-refresh-capacity" : "race-lost")),
-    ...(rejectedFinancialClaims ? { rejectedFinancialClaims } : {}) };
+  return scan.finish({ remainingWhere: candidates(), rejectedFinancialClaims, initialStageBlocked });
 }
-async function requireLease({ jobId, userId, deviceId, leaseToken, leaseRevision, allowExpired = false, db = prisma, lock = false, nowait = false }) {
+async function requireLease({ jobId, userId, deviceId, leaseToken, leaseRevision, allowExpired = false, db = prisma, lock = false, nowait = false, extending = false }) {
   const { device } = await requireOwnedDevice({ userId, deviceId, db });
   let job = await db.jobInstance.findUnique({ where: { id: jobId } });
   if (!job) throw new JobLeaseError("JOB_NOT_FOUND", "Job not found", 404);
@@ -966,6 +1005,16 @@ async function requireLease({ jobId, userId, deviceId, leaseToken, leaseRevision
   } catch (error) {
     if (error instanceof ExecutionAccessFenceError) throw new JobLeaseError(error.code, error.message, error.status);
     throw error;
+  }
+  // A renewal may cross its old deadline before COMMIT. A new grant must
+  // observe its committed extension or win before the deadline recheck below.
+  // Shared holders do not serialize renewals with one another.
+  if (extending && lock && typeof db.$executeRawUnsafe === "function") {
+    const key = job.jobKey === "fan_data_point_refresh"
+      ? require("./provider-capacity-authority-service").FAN_DATA_REFRESH_CLAIM_LOCK_KEY
+      : job.jobKey === "fetch_campaigns" && campaignDirectoryDiscoveryJob(job.params)
+        ? CAMPAIGN_DIRECTORY_DISCOVERY_CLAIM_LOCK_KEY : null;
+    if (key) await lockDbAdvisoryXact({ db, key, mode: "shared" });
   }
   // Authority/member lock precedes the JobInstance lock. Reading time before
   // either wait would allow an already-expired lease to pass the mutation CAS.
@@ -1008,10 +1057,10 @@ async function rotateCampaignSourceLease(tx, job, now) {
   return true;
 }
 
-async function leaseCommit(input, work, { profile = "JOB_CHUNK", allowExpired = false, nowait = false } = {}) {
+async function leaseCommit(input, work, { profile = "JOB_CHUNK", allowExpired = false, nowait = false, extending = false } = {}) {
   try {
     const outcome = await runRootCommit(prisma, async ({ tx }) => {
-      const job = await requireLease({ ...input, db: tx, lock: true, allowExpired, nowait });
+      const job = await requireLease({ ...input, db: tx, lock: true, allowExpired, nowait, extending });
       if (job.jobKey === "fetch_campaigns") await enterCampaignBoundedExecution({ db: tx });
       if (job.jobKey === "financial_transactions_scan") await require("./financial-receipt-authority").enter(tx);
       const now = await dbAuthorityNow({ db: tx, fallbackNow: new Date() });
@@ -1220,7 +1269,7 @@ async function renewLease({ jobId, userId, deviceId, leaseToken, leaseRevision, 
     }
     const updated = await tx.jobInstance.findUnique({ where: { id: job.id } });
     return { superseded: false, updated };
-  }, { nowait: true });
+  }, { nowait: true, extending: true });
 
   if (outcome.superseded) throw new JobLeaseError("JOB_SUPERSEDED", "Notification full scan was superseded by existing history", 409);
   const updated = outcome.updated;
@@ -1440,7 +1489,7 @@ async function progressJob({ jobId, userId, deviceId, leaseToken, leaseRevision,
       continuation: updated.continuation,
       sideEffect,
     };
-  });
+  }, { extending: true });
   } catch (error) {
     if (attemptedJob?.jobKey === "subscriber_directory_scan" && /^SUBSCRIBER_SCAN_/.test(String(error?.code || ""))) {
       throw new JobLeaseError(error.code, error.message, 422);
@@ -1913,6 +1962,7 @@ module.exports = {
   FAN_DATA_REFRESH_MAX_ACTIVE_CLAIMS_PER_CREATOR,
   fanDataRefreshClaimAvailable,
   sweepExpiredLeases,
+  expireObservedLease,
   normalizeLeaseContinuation,
   dialogDiscoveryClaimConstraint,
   claimCandidateWhere,
