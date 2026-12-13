@@ -14,6 +14,7 @@ const { registerSfsRoutes } = require("./automation/sfs-routes");
 const { registerEventRoutes } = require("./automation/events-routes");
 
 const router = express.Router();
+router.use(require("../middleware/automation-read-snapshot").automationReadSnapshot);
 attachAutomationAudit(router);
 
 async function requireSeniorAutomationWriter(req, res, next) {

@@ -22,4 +22,18 @@ function deliveryOutcomeSnapshotWhere(delivery) {
     result: { equals: delivery.result ?? require("@prisma/client").Prisma.JsonNull } };
 }
 
-module.exports = { deliveryRequiresReconciliation, unresolvedDeliveryWhere, deliveryOutcomeSnapshotWhere };
+const MAX_RECONCILIATION_WAIT_MS = 30 * 60_000;
+function reconciliationStartedAt(delivery, now = new Date()) {
+  const result = delivery?.result || {};
+  // Legacy control-corrupted rows get one bounded opportunity to read the
+  // provider after adoption. Their original commit time stays intact.
+  const value = result.controlRecoveryVersion === 1 && result.controlRecoveredAt
+    ? result.controlRecoveredAt : delivery?.writeCommitAt || result.reconciliationStartedAt || delivery?.updatedAt || now;
+  const parsed = value instanceof Date ? value : new Date(value);
+  return Number.isFinite(parsed.getTime()) ? parsed : now;
+}
+function reconciliationWindowExpired(delivery, now = new Date()) {
+  return now.getTime() - reconciliationStartedAt(delivery, now).getTime() >= MAX_RECONCILIATION_WAIT_MS;
+}
+
+module.exports = { MAX_RECONCILIATION_WAIT_MS, reconciliationStartedAt, reconciliationWindowExpired, deliveryRequiresReconciliation, unresolvedDeliveryWhere, deliveryOutcomeSnapshotWhere };

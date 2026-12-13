@@ -645,14 +645,26 @@ test("Phase3 Follow Back workflow restore and delivery payload do not resurrect 
 
 test("Phase3 Likes read model and eligible metric use canonical current audience truth", () => {
   const source = fs.readFileSync(path.join(__dirname, "likes-service.js"), "utf8");
-  const helper = source.match(/async function countCanonicalEligibleLikeCandidates[\s\S]*?return Number\(rows\?\.\[0\]\?\.count \|\| 0\);\n}/)?.[0] || "";
-  assert.match(helper, /JOIN "CreatorFanRelationshipCurrent" r/);
-  assert.match(helper, /fanSubscriptionActiveAuthorityVersion/);
-  assert.doesNotMatch(helper, /r\."observedAt" IS NOT NULL/);
-  assert.match(helper, /c\."state" IN \('ELIGIBLE', 'DISCOVERED'\)/);
-  assert.match(source, /countCanonicalEligibleLikeCandidates\(\{ agencyId, creatorId, settings, now, db \}\)/);
-  assert.match(helper, /likeAgeCutoff\(settings, now\)/);
-  assert.match(source, /listLikes[\s\S]*readFanCurrentMap[\s\S]*evaluateLikesCurrent/);
-  assert.match(source, /currentEligibility: audience\.code/);
-  assert.match(source, /eligible: workflowEligible && audience\.eligible === true/);
+  // The count and the returned rows now pass through the very same admission
+  // as planning. Check the complete chain, including authority for a single field.
+  const section = name => source.slice(source.indexOf(name), source.indexOf("\n}", source.indexOf(name)));
+  const read = section("async function readLikeAdmissions(");
+  const post = section("function likePostBlock(");
+  const list = section("async function listLikeCandidates(");
+  assert.match(section("async function planLikesLocked("), /readLikeAdmissions\(page,/);
+  assert.match(section("async function listLikes("), /listLikeCandidates\([\s\S]*eligible: readyCount/);
+  assert.match(list, /snapshotRunId: snapshot\.currentRunId/);
+  assert.match(list, /likeAgeCutoff\(settings, day\.now\)/);
+  assert.match(list, /projectLikeAdmissions\(page, context\)[\s\S]*if \(!item\.eligible\) continue;[\s\S]*readyCount\+\+/);
+  assert.match(section("async function projectLikeAdmissions("), /readLikeAdmissions\(page, context\)[\s\S]*eligible: eligible === true, currentEligibility: code/);
+  assert.match(read, /readFanCurrentMap\(db,[\s\S]*currentByFan\.get\(candidate\.ownerFanId\)[\s\S]*likePostBlock\([\s\S]*evaluateLikesCurrent\(current, settings, day\.now\)/);
+  assert.match(post, /\["ELIGIBLE", "DISCOVERED"\]/);
+  assert.match(post, /likeContentTooOld\(row, settings, day\.now\)/);
+  const settings = {activeSubscribers:true, freeSubscribers:true, paidSubscribers:true};
+  const fan = current({fanSubscriptionActive:true});
+  assert.equal(evaluateLikesCurrent(fan, settings).eligible, true);
+  delete fan.relationship.fieldAuthority.fanSubscriptionActive;
+  assert.ok(fan.relationship.observedAt);
+  assert.equal(evaluateLikesCurrent(fan, settings).eligible, false);
+  assert.equal(evaluateLikesCurrent(fan, settings).code, "fan_current_field_provenance_unknown");
 });

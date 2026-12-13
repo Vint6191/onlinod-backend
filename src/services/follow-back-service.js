@@ -9,7 +9,8 @@ const { assertAutomationDeliveryAdoption } = require("./automation-delivery-adop
 const { nextAutomationWriteSlot } = require("./automation-pacing-service");
 const { runWithAutomationWriteCommitFence, lockAutomationWriteCommitFence } = require("./automation-write-commit-fence-service");
 const { withDbAdvisoryXactLock } = require("./db-transaction-service");
-const { PRECOMMIT_MUTABLE_STATUSES, ACTIVE_WRITE_WORKFLOW_STATUSES } = require("./automation-delivery-statuses");
+const { queueTotal, queueWhere } = require("./automation-queue-metrics");
+const { PRECOMMIT_MUTABLE_STATUSES, ACTIVE_WRITE_WORKFLOW_STATUSES, CREATOR_WRITE_LANE_STATUSES } = require("./automation-delivery-statuses");
 const {
   FOLLOW_BACK_MODULE_KEY,
   getAutomationControlSnapshot,
@@ -584,14 +585,18 @@ async function listFollowBack({ agencyId, creatorId, search = "", state = null, 
   const { now } = day;
   const control = await getAutomationControlSnapshot({ agencyId, creatorId });
   const settings = normalizeFollowBackSettings(control.modules.follow_back.settings);
-  const [items, count, deliveriesByStatus, completedToday, completedMonth, workerCount, lastRun, allCandidates, totalEligible, alreadyFollowed] = await Promise.all([
+  const scope = { agencyId, creatorId, moduleKey: FOLLOW_BACK_MODULE_KEY };
+  const [items, count, deliveriesByStatus, queued, claimed, completedToday, completedMonth, workerCount, lastRun, allCandidates, totalEligible, alreadyFollowed] = await Promise.all([
     prisma.followBackCandidate.findMany({ where, orderBy: [{ updatedAt: "desc" }], skip, take }),
     prisma.followBackCandidate.count({ where }),
     prisma.automationDelivery.groupBy({
-      by: ["status"],
-      where: { agencyId, creatorId, moduleKey: FOLLOW_BACK_MODULE_KEY, actionType: FOLLOW_BACK_ACTION_TYPE },
+      by: ["status", "actionType"],
+      where: { ...scope, originKind: "AUTOMATION",
+        OR: [{ status: { not: "FAILED" } }, require("./automation-result-filters").knownFailureWhere()] },
       _count: { _all: true },
     }),
+    prisma.automationDelivery.count({ where: queueWhere(scope, now, "QUEUED") }),
+    prisma.automationDelivery.count({ where: queueWhere(scope, now, "RUNNING") }),
     prisma.automationDelivery.count({
       where: followDailyFilter({ agencyId, creatorId, moduleKey: "follow_back", day }),
     }),
@@ -600,7 +605,7 @@ async function listFollowBack({ agencyId, creatorId, search = "", state = null, 
     }),
     sessionWriteWorkerCount({ agencyId, creatorId }),
     prisma.automationDelivery.findFirst({
-      where: { agencyId, creatorId, moduleKey: FOLLOW_BACK_MODULE_KEY, actionType: FOLLOW_BACK_ACTION_TYPE },
+      where: { ...scope, originKind: "AUTOMATION", actionType: FOLLOW_BACK_ACTION_TYPE },
       orderBy: { updatedAt: "desc" },
       select: { updatedAt: true, status: true },
     }),
@@ -608,7 +613,8 @@ async function listFollowBack({ agencyId, creatorId, search = "", state = null, 
     countEligibleCandidates({ agencyId, creatorId, settings, now, db: prisma }),
     countCanonicalAlreadyFollowed({ agencyId, creatorId, db: prisma }),
   ]);
-  const statusCounts = Object.fromEntries(deliveriesByStatus.map((row) => [row.status, row._count._all]));
+  const statusCounts = Object.fromEntries(deliveriesByStatus.filter(row => row.actionType === FOLLOW_BACK_ACTION_TYPE)
+    .map((row) => [row.status, row._count._all]));
   const currentRows = await readFanCurrent(prisma, {
     agencyId, creatorId, onlyFansUserIds: items.map((item) => item.fanId).filter(Boolean),
   });
@@ -643,8 +649,9 @@ async function listFollowBack({ agencyId, creatorId, search = "", state = null, 
     metrics: {
       candidates: allCandidates,
       eligible: totalEligible,
-      queued: statusCounts.QUEUED || 0,
-      claimed: (statusCounts.CLAIMED || 0) + (statusCounts.RUNNING || 0) + (statusCounts.COMMITTING || 0) + (statusCounts.RECONCILE_REQUIRED || 0),
+      queueTotal: queueTotal(deliveriesByStatus),
+      queued,
+      claimed,
       followed: statusCounts.COMPLETED || 0,
       alreadyFollowed,
       skipped: statusCounts.SKIPPED || 0,
@@ -652,7 +659,7 @@ async function listFollowBack({ agencyId, creatorId, search = "", state = null, 
       today: completedToday,
       thisMonth: completedMonth,
     },
-    items: publicItems,
+    items: await require("./automation-status-service").presentCandidateDeliveries(prisma,agencyId,creatorId,"follow_back",publicItems),
     count,
     offset: skip,
     nextOffset: skip + publicItems.length,
@@ -660,34 +667,86 @@ async function listFollowBack({ agencyId, creatorId, search = "", state = null, 
   };
 }
 
+function overviewActivity(control, executing) {
+  // Keep operator intent independent of the workspace/creator gates and of
+  // an in-flight action (including required cleanup after a module pause).
+  const { modules } = control;
+  const enabledModules = Object.entries(modules).filter(([name, module]) =>
+    module.enabled && (name !== "follow" || module.settings.refollowEnabled)).length
+    + Number(modules.bumps.enabled && modules.bumps.settings.hiddenOnlineEnabled);
+  return {
+    permitted: control.workspace.enabled && control.creatorControl.enabled,
+    enabledModules,
+    executing: executing > 0,
+  };
+}
+
+function newestResult(a, b) {
+  // Merge only the two bounded server pages. NULL finishedAt sorts last
+  // in the history query. Tie-breaking must not use the desktop locale.
+  const finished = row => row.finishedAt ? +row.finishedAt : -Infinity;
+  return finished(b) - finished(a) || +b.updatedAt - +a.updatedAt || (a.id < b.id ? 1 : a.id > b.id ? -1 : 0);
+}
+
 async function getAutomationOverview({ agencyId, creatorId }) {
-  const [followBack, queueByStatus, recentErrorsPage, recentSuccessPage, directory] = await Promise.all([
+  const { serverTime, deliveryPresentation } = require("./automation-status-service");
+  const [followBack, directory, deliverySnapshot] = await Promise.all([
     listFollowBack({ agencyId, creatorId, limit: 1 }),
-    prisma.automationDelivery.groupBy({
-      by: ["status"],
-      where: { agencyId, creatorId, originKind: "AUTOMATION" },
-      _count: { _all: true },
-    }),
-    listActionDeliveries({ agencyId, creatorId, status: "FAILED", offset: 0, limit: 5 }),
-    listActionDeliveries({ agencyId, creatorId, status: "COMPLETED", offset: 0, limit: 5 }),
     readPublishedSubscriberDirectory({ db: prisma, agencyId, creatorId }),
+    // A retry or completion between SELECTs must not turn a known failure
+    // into an unknown one or count an action as both queued and finished.
+    prisma.$transaction(async db => {
+      const recent = status => listActionDeliveries({ db, agencyId, creatorId, view: "history", status, offset: 0, limit: 5 });
+      return Promise.all([
+        db.automationDelivery.groupBy({
+          by: ["status"],
+          where: { agencyId, creatorId, originKind: "AUTOMATION" },
+          _count: { _all: true },
+        }),
+        recent("FAILED"),
+        recent("COMPLETED"),
+        // The creator write-lane index admits at most one of these rows.
+        db.automationDelivery.findFirst({
+          where: { agencyId, creatorId, originKind: "AUTOMATION", status: { in: CREATOR_WRITE_LANE_STATUSES } },
+          select: { status: true, claimUntil: true, failureCode: true, failureCategory: true, result: true,
+            updatedAt: true, writeCommitAt: true, notBefore: true },
+        }),
+        serverTime(db),
+      ]);
+    }, { isolationLevel: "RepeatableRead", maxWait: 5000, timeout: 15000 }),
   ]);
+  const [queueByStatus, recentErrorsPage, recentSuccessPage, lane, now] = deliverySnapshot;
   const statusCounts = Object.fromEntries(queueByStatus.map((row) => [row.status, row._count._all]));
+  const state = lane && deliveryPresentation(lane, now).status;
+  const executing = Number(state === "RUNNING");
+  const failed = recentErrorsPage.count;
+  const unknown = Math.max(0, (statusCounts.FAILED || 0) - failed);
+  const recentActivity = [...recentErrorsPage.items, ...recentSuccessPage.items].sort(newestResult)
+    .filter((item, index, all) => all.findIndex(row => row.id === item.id) === index).slice(0, 5);
   return {
     ok: true,
     creatorId,
     control: followBack.control,
     worker: followBack.worker,
+    activity: overviewActivity(followBack.control, executing),
     queue: {
+      total: queueTotal(queueByStatus),
       queued: statusCounts.QUEUED || 0,
-      claimed: statusCounts.CLAIMED || 0,
-      running: (statusCounts.RUNNING || 0) + (statusCounts.COMMITTING || 0) + (statusCounts.RECONCILE_REQUIRED || 0),
-      failed: statusCounts.FAILED || 0,
+      paused: statusCounts.PAUSED || 0,
+      retryScheduled: statusCounts.RETRY_SCHEDULED || 0,
+      claimed: Number(executing && lane.status === "CLAIMED"),
+      running: Number(executing && lane.status !== "CLAIMED"),
+      reconciling: Number(state === "RECONCILE_REQUIRED"),
+      executing,
+      failed,
+      unknown,
+      attention: failed + unknown,
     },
     subscriberDirectory: directory.state ? { ...directory.state, published: directory.published } : null,
     followBack: followBack.metrics,
     recentErrors: recentErrorsPage.items,
     recentSuccess: recentSuccessPage.items,
+    recentActivity,
   };
 }
 

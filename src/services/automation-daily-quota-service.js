@@ -66,6 +66,17 @@ async function boundaries(db, now, timezone) {
       ((at+INTERVAL '1 day') AT TIME ZONE $2) AT TIME ZONE 'UTC' AS end FROM local`, now, timezone);
   return rows[0];
 }
+// History is a read. It must observe a pending zone at the same instant as
+// the quota calendar without seeding or advancing the mutable quota row.
+async function readAutomationReportClock({ db, agencyId }) {
+  const [row] = await db.$queryRawUnsafe(
+    'SELECT timezone, "pendingTimezone", "periodEnd" FROM "AutomationDailyQuotaCalendar" WHERE "agencyId"=$1',
+    agencyId);
+  const now = await dbAuthorityNow({ db });
+  if (!row) return { now, timezone: await configuredTimezone(db, agencyId) };
+  const switched = row.pendingTimezone && date(row.periodEnd) <= now;
+  return { now, timezone: switched ? row.pendingTimezone : row.timezone };
+}
 async function calendar(db, agencyId) {
   let rows = await db.$queryRawUnsafe('SELECT * FROM "AutomationDailyQuotaCalendar" WHERE "agencyId"=$1', agencyId);
   if (!rows[0]) {
@@ -278,4 +289,4 @@ async function findProvablyUnusedDailyQuotaGrants(input) {
       AND ($1::text IS NULL OR g."agencyId"=$1) AND ($2::text[] IS NULL OR g."creatorId"=ANY($2::text[]))
     ORDER BY g."unusedGateCanceledAt",g.id LIMIT $3`,agencyId,creatorIds,limit);
 }
-module.exports={readAutomationDay,followDailyFilter,followBudgetWait,DAILY_QUOTA_PROTOCOL:AUTOMATION_DAILY_QUOTA_PROTOCOL,AUTOMATION_DAILY_QUOTA_PROTOCOL,QUOTA_ACTIONS,readDailyQuota,readDailyQuotaBatch,reserveDailyQuota,queueDailyQuotaTimezoneChange,releaseUnusedDailyQuota,findProvablyUnusedDailyQuotaGrants};
+module.exports={readAutomationReportClock,readAutomationDay,followDailyFilter,followBudgetWait,DAILY_QUOTA_PROTOCOL:AUTOMATION_DAILY_QUOTA_PROTOCOL,AUTOMATION_DAILY_QUOTA_PROTOCOL,QUOTA_ACTIONS,readDailyQuota,readDailyQuotaBatch,reserveDailyQuota,queueDailyQuotaTimezoneChange,releaseUnusedDailyQuota,findProvablyUnusedDailyQuotaGrants};

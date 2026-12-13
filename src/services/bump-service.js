@@ -1,4 +1,5 @@
 "use strict";
+const { moduleQueueCounts } = require("./automation-queue-metrics");
 const { attachSchedulerFailureCause, inheritSchedulerFailureCauses } = require("./scheduler-failure-cause");
 
 const prisma = require("../prisma");
@@ -1332,20 +1333,23 @@ async function getBumpOverview({ agencyId, creatorId, db = prisma }) {
   const settings = control.modules.bumps.settings;
   const quota = await readDailyQuota({ db, agencyId, creatorId, quotaKind: "BUMPS_SEND", limit: settings.dailyLimit });
   const now = new Date(quota.serverNow);
-  const dayRange = { gte: new Date(quota.periodStart), lt: new Date(quota.periodEnd) };
+  // A zone switch may start the quota period after local midnight. Report the entire agency day.
+  const dayRange = { gte: new Date(quota.windowStart || quota.periodStart), lt: new Date(quota.periodEnd) };
   const snapshot = await currentSubscriberRun({ agencyId, creatorId, db });
   const snapshotSources = configuredSnapshotSources(settings);
-  const [templates, fanStates, queued, claimed, running, completed, failed, replied, canceled, readyDevices] = await Promise.all([
+  const moduleQueue = moduleQueueCounts(db, { agencyId, creatorId, moduleKey: BUMPS_MODULE_KEY }, now);
+  const [templates, fanStates, queued, claimed, running, completed, failed, replied, canceled, readyDevices, queueTotal] = await Promise.all([
     db.automationTask.count({ where: { agencyId, creatorId, type: "bump_online", deletedAt: null } }),
     db.automationBumpFanState.count({ where: { agencyId, creatorId } }),
-    db.automationDelivery.count({ where: { agencyId, creatorId, moduleKey: BUMPS_MODULE_KEY, status: { in: ["QUEUED", "RETRY_SCHEDULED"] } } }),
-    db.automationDelivery.count({ where: { agencyId, creatorId, moduleKey: BUMPS_MODULE_KEY, status: "CLAIMED" } }),
-    db.automationDelivery.count({ where: { agencyId, creatorId, moduleKey: BUMPS_MODULE_KEY, status: { in: ["RUNNING", "COMMITTING", "RECONCILE_REQUIRED"] } } }),
-    db.automationDelivery.count({ where: { agencyId, creatorId, moduleKey: BUMPS_MODULE_KEY, actionType: SEND_ACTION, status: "COMPLETED", finishedAt: dayRange } }),
-    db.automationDelivery.count({ where: { agencyId, creatorId, moduleKey: BUMPS_MODULE_KEY, status: "FAILED", updatedAt: dayRange } }),
+    moduleQueue("QUEUED"),
+    moduleQueue("CLAIMED"),
+    moduleQueue("STARTED"),
+    db.automationDelivery.count({ where: { agencyId, creatorId, moduleKey: BUMPS_MODULE_KEY, originKind: "AUTOMATION", actionType: SEND_ACTION, status: "COMPLETED", finishedAt: dayRange } }),
+    db.automationDelivery.count({ where: { agencyId, creatorId, originKind: "AUTOMATION", moduleKey: BUMPS_MODULE_KEY, ...require("./automation-result-filters").knownFailureWhere(), finishedAt: dayRange } }),
     db.bumpDeliveryStat.aggregate({ where: { agencyId, creatorId }, _sum: { replied: true } }),
     db.bumpDeliveryStat.aggregate({ where: { agencyId, creatorId }, _sum: { canceled: true } }),
     sessionWriteWorkerCount({ agencyId, creatorId, db }),
+    moduleQueue("TOTAL"),
   ]);
 
   const templateCounts = {};
@@ -1407,7 +1411,7 @@ async function getBumpOverview({ agencyId, creatorId, db = prisma }) {
       templateCounts,
       candidateCounts,
     },
-    metrics: { templates, fanStates, queued, claimed, running, sentToday: completed, failedToday: failed, replied: replied._sum.replied || 0, canceled: canceled._sum.canceled || 0 },
+    metrics: { templates, fanStates, queued, claimed, running, queueTotal, sentToday: completed, failedToday: failed, replied: replied._sum.replied || 0, canceled: canceled._sum.canceled || 0 },
   };
 }
 

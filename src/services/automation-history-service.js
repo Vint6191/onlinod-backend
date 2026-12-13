@@ -248,15 +248,10 @@ function normalizeRange({ from = null, to = null, months = 12 } = {}) {
   return { start, end };
 }
 
-async function getAutomationMetrics({ agencyId, creatorId, from = null, to = null, months = 12, db = null }) {
-  db = db || require("../prisma");
-  const { start, end } = normalizeRange({ from, to, months });
-  const [archived, liveRows, failures] = await runDbTransaction(db, tx => Promise.all([
-    tx.automationMonthlyAggregate.findMany({
-      where: { agencyId, creatorId, periodStart: { gte: monthStart(start), lte: end } },
-      orderBy: [{ periodStart: "asc" }, { moduleKey: "asc" }, { actionType: "asc" }],
-    }),
-    tx.$queryRawUnsafe(`SELECT "moduleKey",to_char("finishedAt" AT TIME ZONE 'UTC','YYYY-MM') period,
+// Both APIs use the same classification. The raw TIMESTAMP columns hold UTC.
+// Explicit conversions keep the database session timezone out of the buckets.
+function metricRows(tx, filter, start, end, timezone = null) {
+  return tx.$queryRawUnsafe(`SELECT "moduleKey",to_char(("finishedAt" AT TIME ZONE 'UTC') AT TIME ZONE $5, $6) period,
       count(*)::bigint total,
       count(*) FILTER(WHERE status='COMPLETED' AND NOT existing_like)::bigint completed,
       count(*) FILTER(WHERE status='FAILED' AND NOT unresolved)::bigint failed,
@@ -277,9 +272,136 @@ async function getAutomationMetrics({ agencyId, creatorId, from = null, to = nul
           status='COMPLETED' AND "actionType"='LIKE_POST' AND COALESCE("failureCode"='already_liked'
             OR result->>'code'='already_liked' OR result->>'validationCode'='already_liked',false) AS existing_like
         FROM "AutomationDelivery" WHERE "agencyId"=$1 AND "creatorId"=$2 AND "originKind"='AUTOMATION'
-        AND status IN ('COMPLETED','FAILED','SKIPPED','CANCELED') AND "finishedAt">=$3 AND "finishedAt"<=$4
+        AND status IN ('COMPLETED','FAILED','SKIPPED','CANCELED') AND "finishedAt">=($3::timestamptz AT TIME ZONE 'UTC')
+        AND "finishedAt"<=($4::timestamptz AT TIME ZONE 'UTC')
+        AND ($7::text IS NULL OR "moduleKey"=$7)
+        AND ($8::text IS NULL OR "actionType"=$8)
+        AND ($9::text IS NULL OR "claimedByDeviceId"=$9)
+        AND ($10::text IS NULL OR "fanId" ILIKE '%' || $10 || '%' OR "targetId" ILIKE '%' || $10 || '%')
       ) outcomes
-      GROUP BY "moduleKey",period`, agencyId,creatorId,start,end),
+      WHERE $11::text IS NULL OR $11 = CASE WHEN unresolved THEN 'UNKNOWN'
+        WHEN existing_like THEN 'ALREADY_LIKED' ELSE status END
+      GROUP BY "moduleKey",period`, filter.agencyId, filter.creatorId, start, end,
+    timezone || "UTC", timezone ? "YYYY-MM-DD" : "YYYY-MM",
+    filter.moduleKey || null, filter.actionType || null, filter.deviceId || null,
+    filter.fan || null, filter.status || null);
+}
+
+function archiveSpan(row) {
+  const start = monthStart(row.periodStart);
+  const end = new Date(Date.UTC(start.getUTCFullYear(), start.getUTCMonth() + 1, 1) - 1);
+  // Older aggregates may lack one or both bounds. Never infer a shorter
+  // covered interval than the one we can prove.
+  const first = row.firstAt ? new Date(row.firstAt) : start;
+  const last = row.lastAt ? new Date(row.lastAt) : end;
+  if (first >= start && last <= end && first <= last) return { first, last };
+  return { first: start, last: end };
+}
+
+function archiveCounters(row, status = null) {
+  // The archive stores the technical count as completed, and only new
+  // LIKE_POST reactions as liked. Unknown outcomes are never compacted.
+  const already = row.actionType === "LIKE_POST" ? Math.max(0, row.completed - row.liked) : 0;
+  const all = addCounters(counterShape(), { ...row, already, completed: row.completed - already });
+  if (!status) return all;
+  const outcome = { ALREADY_LIKED: "already", COMPLETED: "completed", FAILED: "failed",
+    UNKNOWN: "unknown", SKIPPED: "skipped", CANCELED: "canceled" }[status];
+  const filtered = counterShape();
+  filtered.total = filtered[outcome] = all[outcome];
+  if (outcome === "completed") {
+    for (const key of ["sent", "followed", "unfollowed", "liked", "commented"]) filtered[key] = all[key];
+  }
+  return filtered;
+}
+
+async function historyDays(tx, agencyId, period) {
+  const { now, timezone } = await require("./automation-daily-quota-service").readAutomationReportClock({ db: tx, agencyId });
+  // Generate local dates, then convert BOTH edges independently. Subtracting
+  // 24-hour durations would skip or duplicate data on 23/25-hour days.
+  const rows = await tx.$queryRawUnsafe(`
+    WITH agency AS (SELECT date_trunc('day', $1::timestamptz AT TIME ZONE $2) AS today)
+    SELECT to_char(d,'YYYY-MM-DD') AS day, d AT TIME ZONE $2 AS "from",
+      (d + interval '1 day') AT TIME ZONE $2 AS "toExclusive"
+    FROM agency, generate_series(CASE $3::text
+      WHEN 'today' THEN today WHEN 'week' THEN date_trunc('week', today)
+      WHEN 'month' THEN date_trunc('month', today)
+      WHEN 'last7' THEN today - interval '6 days'
+      WHEN 'last30' THEN today - interval '29 days' END,
+      today, interval '1 day') AS dates(d) ORDER BY d`, now, timezone, period);
+  if (!rows.length) throw adminError("AUTOMATION_HISTORY_PERIOD_INVALID", "Выберите период отчёта", 400);
+  const series = rows.map(row => ({ day: row.day, from: new Date(row.from),
+    toExclusive: new Date(row.toExclusive), summary: counterShape() }));
+  return { timezone, series, from: series[0].from, toExclusive: series.at(-1).toExclusive };
+}
+
+async function getAutomationHistoryPage({ db = null, period, ...input }) {
+  const { agencyId, creatorId, moduleKey, actionType, deviceId, status } = input;
+  if (!agencyId || !creatorId || input.view !== "history") {
+    throw adminError("AUTOMATION_HISTORY_SCOPE_REQUIRED", "Для отчёта выберите историю одной модели.", 400);
+  }
+  const fan = require("./automation-search").automationSearch(input.fan);
+  const filter = { ...input, fan };
+  return runDbTransaction(db || require("../prisma"), async tx => {
+    const calendar = await historyDays(tx, agencyId, period);
+    const { timezone, from, toExclusive, series } = calendar;
+    const page = await require("./automation-action-delivery-service").listActionDeliveries({
+      ...filter, db: tx, finishedAt: { gte: from, lt: toExclusive },
+    });
+    const through = new Date(toExclusive.getTime() - 1); // Prisma timestamp(3)
+    const live = await metricRows(tx, filter, from, through, timezone);
+    const archived = await tx.automationMonthlyAggregate.findMany({
+      where: { agencyId, creatorId, periodStart: { gte: monthStart(from), lte: through },
+        ...(moduleKey ? { moduleKey } : {}), ...(actionType ? { actionType } : {}) },
+    });
+
+    const summary = counterShape(), byModule = Object.create(null);
+    function include(key, counters) {
+      addCounters(summary, counters);
+      addCounters(byModule[key] ||= counterShape(), counters);
+    }
+    const days = new Map(series.map(day => [day.day, day]));
+    for (const row of live) {
+      include(row.moduleKey, row);
+      addCounters(days.get(row.period).summary, row);
+    }
+    if (summary.total !== page.count) {
+      throw adminError("AUTOMATION_HISTORY_COUNT_MISMATCH", "Итоги и список действий расходятся. Обновите отчёт.", 409);
+    }
+
+    let exact = true, archivedCount = 0;
+    for (const row of archived) {
+      const { first, last } = archiveSpan(row);
+      if (last < from || first >= toExclusive) continue;
+      const counters = archiveCounters(row, status);
+      if (!counters.total) continue;
+      // The archive has module/action dimensions, but no fan or device.
+      const covered = first >= from && last < toExclusive && !fan && !deviceId;
+      if (covered) {
+        include(row.moduleKey, counters);
+        archivedCount += counters.total;
+      } else exact = false;
+      for (const day of series) {
+        if (last < day.from || first >= day.toExclusive || !day.summary) continue;
+        if (covered && first >= day.from && last < day.toExclusive) addCounters(day.summary, counters);
+        else day.summary = null; // no invented per-day allocation of a monthly total
+      }
+    }
+    const coverage = { exact, chartExact: series.every(day => day.summary !== null),
+      archivedCount: exact ? archivedCount : null, detailComplete: exact && !archivedCount };
+    return { ...page, history: { ...calendar, period, coverage,
+      summary: exact ? summary : null, byModule: exact ? byModule : {} } };
+  }, { isolationLevel: "RepeatableRead", maxWait: 5000, timeout: 15000 });
+}
+
+async function getAutomationMetrics({ agencyId, creatorId, from = null, to = null, months = 12, db = null }) {
+  db = db || require("../prisma");
+  const { start, end } = normalizeRange({ from, to, months });
+  const [archived, liveRows, failures] = await runDbTransaction(db, tx => Promise.all([
+    tx.automationMonthlyAggregate.findMany({
+      where: { agencyId, creatorId, periodStart: { gte: monthStart(start), lte: end } },
+      orderBy: [{ periodStart: "asc" }, { moduleKey: "asc" }, { actionType: "asc" }],
+    }),
+    metricRows(tx, { agencyId, creatorId }, start, end),
     tx.automationDelivery.groupBy({
       by: ["moduleKey", "failureCode"],
       where: { agencyId, creatorId, originKind: "AUTOMATION", ...knownFailureWhere(), finishedAt: { gte: start, lte: end } },
@@ -297,15 +419,14 @@ async function getAutomationMetrics({ agencyId, creatorId, from = null, to = nul
   };
 
   const coarse = [];
+  let archivedMonths = 0;
   for (const row of archived) {
-    const periodStart = new Date(row.periodStart), periodEnd = new Date(Date.UTC(periodStart.getUTCFullYear(),periodStart.getUTCMonth()+1,1)-1);
-    // Old LIKE_POST aggregates had liked == completed. Their lost source
-    // detail cannot be reconstructed. Keep their published totals unchanged.
-    const already = row.actionType === "LIKE_POST" ? Math.max(0, row.completed - row.liked) : 0;
-    if (start <= periodStart && end >= periodEnd) add(row.moduleKey, periodStart.toISOString().slice(0,7), {
-      ...row, already, completed: row.completed - already,
-    });
-    else coarse.push({ moduleKey: row.moduleKey, actionType: row.actionType, from: periodStart, to: periodEnd });
+    const { first, last } = archiveSpan(row);
+    if (last < start || first > end) continue;
+    archivedMonths++;
+    if (start <= first && end >= last) {
+      add(row.moduleKey, monthStart(row.periodStart).toISOString().slice(0,7), archiveCounters(row));
+    } else coarse.push({ moduleKey: row.moduleKey, actionType: row.actionType, from: first, to: last });
   }
   for (const row of liveRows) add(row.moduleKey, row.period, row);
   const exact = coarse.length === 0;
@@ -319,7 +440,7 @@ async function getAutomationMetrics({ agencyId, creatorId, from = null, to = nul
     summary: exact ? summary : null,
     byModule: exact ? byModule : {},
     byMonth: Object.entries(exact ? byMonth : {}).sort(([a], [b]) => a.localeCompare(b)).map(([period, counters]) => ({ period, ...counters })),
-    archivedMonths: archived.length,
+    archivedMonths,
     recentFailureCodes: failures
       .map((row) => ({ moduleKey: row.moduleKey, failureCode: row.failureCode || "unknown", count: row._count._all }))
       .sort((a, b) => b.count - a.count || a.moduleKey.localeCompare(b.moduleKey))
@@ -336,9 +457,11 @@ async function listAutomationAudit({ agencyId, creatorId, moduleKey = null, curs
   if (cursor) {
     try {
       if (typeof cursor !== "string" || !cursor.startsWith("audit.v1.") || cursor.length > 2048) throw new Error();
-      after = JSON.parse(Buffer.from(cursor.slice(9),"base64url").toString("utf8"));
+      const bytes = Buffer.from(cursor.slice(9), "base64url");
+      if (bytes.toString("base64url") !== cursor.slice(9)) throw new Error();
+      after = JSON.parse(bytes.toString("utf8"));
       if (after.scope !== scope || typeof after.id !== "string" || !after.id || after.id.length > 180
-        || typeof after.at !== "string" || !Number.isFinite(Date.parse(after.at))) throw new Error();
+        || typeof after.at !== "string" || new Date(after.at).toISOString() !== after.at) throw new Error();
     } catch { throw Object.assign(new Error("Invalid audit cursor; reload from the first page"), { code:"AUTOMATION_AUDIT_CURSOR_INVALID",status:400 }); }
   }
   const where = {
@@ -346,7 +469,9 @@ async function listAutomationAudit({ agencyId, creatorId, moduleKey = null, curs
     action: { startsWith: "automation." },
     NOT: { action: { startsWith: "automation.mutation." } },
     OR: [
-      { targetId: creatorId },
+      { targetId: creatorId, NOT: { targetType: "template" } },
+      { targetId: creatorId, targetType: null },
+      { action: "automation.control.updated", targetType: "workspace", targetId: agencyId },
       { metadata: { path: ["creatorId"], equals: creatorId } },
     ],
     AND: after ? [{ OR: [{ createdAt: { lt: new Date(after.at) } }, { createdAt: new Date(after.at), id: { lt: after.id } }] }] : [],
@@ -384,5 +509,6 @@ module.exports = {
   compactAutomationDeliveries,
   normalizeRange,
   getAutomationMetrics,
+  getAutomationHistoryPage,
   listAutomationAudit,
 };

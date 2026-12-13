@@ -159,6 +159,23 @@ test("INT4.2A metrics stop using row-wide observedAt as required-field provenanc
   assert.match(followBack, /creatorFollowsFanAuthorityVersion/);
   assert.match(followBack, /fanSubscriptionActiveAuthorityVersion/);
   assert.match(refollow, /fanSubscriptionActiveAuthorityVersion[\s\S]*creatorFollowsFanAuthorityVersion[\s\S]*blockedAuthorityVersion/);
-  assert.match(likes, /fanSubscriptionActiveAuthorityVersion/);
+  // Likes eligibility moved from a separate SQL count to the shared evaluator.
+  // A recent row and lastSeenAt version must not stand in for subscription evidence.
+  const consumer = fs.readFileSync(path.join(__dirname, "fan-current-consumer-service.js"), "utf8");
+  assert.match(consumer, /fanSubscriptionActive:\s*"fanSubscriptionActiveAuthorityVersion"/);
+  assert.match(likes, /async function readLikeAdmissions\([\s\S]*?evaluateLikesCurrent\(current, settings, day\.now\)/);
+  assert.match(likes, /async function listLikeCandidates\([\s\S]*?projectLikeAdmissions\(page, context\)[\s\S]*?readyCount\+\+/);
+  const { evaluateLikesCurrent } = require("./fan-current-consumer-service");
+  const at = "2026-09-16T10:00:00.000Z";
+  const fan = currentWithFieldAuthority({
+    activeAt: at, activeVersion: version(at, "SUBSCRIBER_DIRECTORY", "active-v1"),
+    lastSeenAt: at, lastSeenVersion: version(at, "USER_PROFILE", "last-seen-v1"),
+  });
+  const evaluate = () => evaluateLikesCurrent(fan, { expiredSubscribers: true }, new Date(at));
+  assert.equal(evaluate().eligible, true);
+  fan.relationship.fieldAuthority.fanSubscriptionActive.authorityVersion = null;
+  assert.ok(fan.relationship.observedAt && fan.relationship.fieldAuthority.lastSeenAt.authorityVersion);
+  assert.equal(evaluate().eligible, false);
+  assert.equal(evaluate().code, "fan_current_field_provenance_unknown");
   assert.doesNotMatch(refollow.slice(refollow.indexOf("async function countCanonicalEligibleRefollowCandidates"), refollow.indexOf("async function listFollowAutomation")), /r\."observedAt" IS NOT NULL/);
 });

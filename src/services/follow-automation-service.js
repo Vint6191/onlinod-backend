@@ -1,4 +1,5 @@
 "use strict";
+const { moduleQueueCounts } = require("./automation-queue-metrics");
 const { inheritSchedulerFailureCauses } = require("./scheduler-failure-cause");
 
 const prisma = require("../prisma");
@@ -689,6 +690,7 @@ async function listFollowAutomation({ agencyId, creatorId, search = "", state = 
   };
   const day = await readAutomationDay({ db, agencyId });
   const { now } = day;
+  const moduleQueue = moduleQueueCounts(db, { agencyId, creatorId, moduleKey: FOLLOW_AUTOMATION_MODULE_KEY }, now);
   const [items, count, readyDevices, metrics] = await Promise.all([
     db.followAutomationCandidate.findMany({ where, orderBy: [{ updatedAt: "desc" }, { discoveredAt: "desc" }], skip, take }),
     db.followAutomationCandidate.count({ where }),
@@ -696,15 +698,16 @@ async function listFollowAutomation({ agencyId, creatorId, search = "", state = 
     Promise.all([
       db.followAutomationCandidate.count({ where: { agencyId, creatorId } }),
       countCanonicalEligibleRefollowCandidates({ agencyId, creatorId, settings, now, db }),
-      db.automationDelivery.count({ where: { agencyId, creatorId, moduleKey: FOLLOW_AUTOMATION_MODULE_KEY, actionType: UNFOLLOW_FAN_ACTION_TYPE, status: { in: ["QUEUED", "RETRY_SCHEDULED"] } } }),
-      db.automationDelivery.count({ where: { agencyId, creatorId, moduleKey: FOLLOW_AUTOMATION_MODULE_KEY, actionType: FOLLOW_FAN_ACTION_TYPE, status: { in: ["QUEUED", "RETRY_SCHEDULED"] } } }),
-      db.automationDelivery.count({ where: { agencyId, creatorId, moduleKey: FOLLOW_AUTOMATION_MODULE_KEY, status: { in: ["CLAIMED", "RUNNING", "COMMITTING", "RECONCILE_REQUIRED"] } } }),
+      moduleQueue("QUEUED", UNFOLLOW_FAN_ACTION_TYPE),
+      moduleQueue("QUEUED", FOLLOW_FAN_ACTION_TYPE),
+      moduleQueue("RUNNING"),
       db.followAutomationCandidate.count({ where: { agencyId, creatorId, state: "WAITING_RETURN" } }),
       db.followAutomationCandidate.count({ where: { agencyId, creatorId, state: "RETURNED" } }),
       db.followAutomationCandidate.count({ where: { agencyId, creatorId, state: "RECOVERY_REQUIRED" } }),
-      db.automationDelivery.count({ where: { agencyId, creatorId, moduleKey: FOLLOW_AUTOMATION_MODULE_KEY, status: "FAILED" } }),
+      db.automationDelivery.count({ where: { agencyId, creatorId, moduleKey: FOLLOW_AUTOMATION_MODULE_KEY, originKind: "AUTOMATION", ...require("./automation-result-filters").knownFailureWhere() } }),
       db.automationDelivery.count({ where: followDailyFilter({ agencyId, creatorId, moduleKey: "follow", day }) }),
       db.automationDelivery.count({ where: followDailyFilter({ agencyId, creatorId, moduleKey: "follow", day, month: true }) }),
+      moduleQueue("TOTAL"),
     ]),
   ]);
   const currentRows = await readFanCurrent(db, {
@@ -739,10 +742,10 @@ async function listFollowAutomation({ agencyId, creatorId, search = "", state = 
     ok: true, creatorId, control, settings, worker: { ready: readyDevices > 0, readyDevices },
     metrics: {
       candidates: metrics[0], eligible: metrics[1], queuedUnfollow: metrics[2], queuedFollow: metrics[3],
-      running: metrics[4], waitingReturn: metrics[5], returned: metrics[6], recoveryRequired: metrics[7],
+      queueTotal: metrics[11], running: metrics[4], waitingReturn: metrics[5], returned: metrics[6], recoveryRequired: metrics[7],
       failed: metrics[8], today: metrics[9], thisMonth: metrics[10],
     },
-    items: mapped, count, offset: skip, nextOffset: skip + mapped.length, hasMore: skip + mapped.length < count,
+    items: await require("./automation-status-service").presentCandidateDeliveries(db,agencyId,creatorId,"follow",mapped), count, offset: skip, nextOffset: skip + mapped.length, hasMore: skip + mapped.length < count,
   };
 }
 

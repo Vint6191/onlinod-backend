@@ -39,7 +39,7 @@ const { isOnlineBumpSend, commitOnlineBumpWrite } = require("./bump-write-window
 const { isMessageDelivery, preserveMessageSettlement, mintActionMessageSettlement } = require("./automation-message-settlement-service");
 const { isCommentDelivery, preserveCommentSettlement, mintActionCommentSettlement } = require("./automation-comment-settlement-service");
 const { CREATOR_WRITE_LANE_STATUSES } = require("./automation-delivery-statuses");
-const { deliveryRequiresReconciliation, unresolvedDeliveryWhere, deliveryOutcomeSnapshotWhere } = require("./automation-outcome-contract");
+const { MAX_RECONCILIATION_WAIT_MS, reconciliationStartedAt, reconciliationWindowExpired, deliveryRequiresReconciliation, unresolvedDeliveryWhere, deliveryOutcomeSnapshotWhere } = require("./automation-outcome-contract");
 const { claimPacingRetryAt, preservePlannedWriteFloor } = require("./automation-pacing-service");
 const { DAILY_QUOTA_PROTOCOL, followBudgetWait, readDailyQuota, reserveDailyQuota, releaseUnusedDailyQuota,
   findProvablyUnusedDailyQuotaGrants } = require("./automation-daily-quota-service");
@@ -96,7 +96,7 @@ const TERMINAL_STATUSES = ["COMPLETED", "FAILED", "SKIPPED", "CANCELED"];
 const DEFAULT_LEASE_MS = 3 * 60_000;
 const MIN_LEASE_MS = 30_000;
 const MAX_LEASE_MS = 10 * 60_000;
-const MAX_RECONCILIATION_WAIT_MS = 30 * 60_000;
+
 const ACTION_PROFILE_OBSERVATION_PURPOSE = "action_user_profile";
 const PROFILE_OBSERVATION_ACTION_TYPES = new Set([
   "FOLLOW_BACK",
@@ -154,18 +154,6 @@ function validationActionError(delivery, validation, fallbackCode, fallbackMessa
   return error;
 }
 
-function reconciliationStartedAt(delivery, now = new Date()) {
-  const result = object(delivery?.result);
-  // Legacy control-corrupted rows get one bounded opportunity to read the
-  // provider after adoption. Their original commit time stays intact.
-  const value = result.controlRecoveryVersion === 1 && result.controlRecoveredAt
-    ? result.controlRecoveredAt : delivery?.writeCommitAt || result.reconciliationStartedAt || delivery?.updatedAt || now;
-  const parsed = value instanceof Date ? value : new Date(value);
-  return Number.isFinite(parsed.getTime()) ? parsed : now;
-}
-function reconciliationWindowExpired(delivery, now = new Date()) {
-  return now.getTime() - reconciliationStartedAt(delivery, now).getTime() >= MAX_RECONCILIATION_WAIT_MS;
-}
 function clean(value, max = 1000) { const text = String(value ?? "").trim(); return text ? text.slice(0, max) : null; }
 function hashToken(token) { return crypto.createHash("sha256").update(String(token)).digest("hex"); }
 function tokenMatches(token, expectedHash) {
@@ -305,7 +293,7 @@ async function sweepExpiredAutomationLeases(input = new Date()) {
   // Repair old pause/cancel transitions without issuing another external write.
   // The original identity and proof remain; claiming this row grants only the
   // existing reconciliation path. CAS makes the bounded repair restart-safe.
-  const strandedControls = await client.automationDelivery.findMany({
+  const strandedControls = options.leaseMaintenance ? [] : await client.automationDelivery.findMany({
     where: { ...scopeWhere, status: { in: ["PAUSED", "CANCELED", "FAILED"] }, ...unresolvedDeliveryWhere(),
       AND:[{OR:[{failureCode:null},{failureCode:{not:followBackTarget.WAIT}},
         {moduleKey:{not:"follow_back"}},{status:{not:"PAUSED"}}]}] },
@@ -344,10 +332,10 @@ async function sweepExpiredAutomationLeases(input = new Date()) {
     if (repaired) changed += 1;
   }
   const rows = await client.automationDelivery.findMany({
-    where: { ...scopeWhere, status: { in: LEASED_STATUSES }, claimUntil: { lt: now } },
+    where: { ...scopeWhere, status: { in: LEASED_STATUSES }, OR: [{claimUntil:null}, {claimUntil:{lte:now}}] },
     select: {
       id: true, agencyId: true, creatorId: true, moduleKey: true, actionType: true, fanId: true, targetId: true,
-      payload: true, contentCollectionId: true, status: true, failureCode: true, failureCategory: true, writeCommitAt: true, writeCommitRevision: true,
+      payload: true, contentCollectionId: true, status: true, failureCode: true, failureCategory: true, writeCommitAt: true, writeCommitRevision: true, updatedAt: true,
       attempts: true, maxAttempts: true, result: true, leaseRevision: true, generation: true, notBefore: true,
     }, orderBy: [{ claimUntil: "asc" }, { id: "asc" }], take: 100,
   });
@@ -386,7 +374,7 @@ async function sweepExpiredAutomationLeases(input = new Date()) {
     const reconciliationLease = !committing && deliveryRequiresReconciliation(row);
     const mustReconcile = committing || reconciliationLease;
     if (mustReconcile && reconciliationWindowExpired(row, now)) {
-      if (await terminalizeUnresolved(row, { id: row.id, status: row.status, leaseRevision: row.leaseRevision, claimUntil: { lt: now } })) continue;
+      if (await terminalizeUnresolved(row, { id: row.id, status: row.status, leaseRevision: row.leaseRevision, OR: [{claimUntil:null}, {claimUntil:{lte:now}}] })) continue;
     }
     const failureCode = committing ? "write_outcome_unknown" : (reconciliationLease ? "reconciliation_lease_lost" : "lease_lost");
     const failureCategory = mustReconcile ? FAILURE_CATEGORIES.OUTCOME_UNKNOWN_RECONCILE : classifyAutomationFailure({ failureCode, deliveryStatus: row.status, provenNoEffect: true, endpointSemantics: automationActionWriteSemantics(row.actionType) });
@@ -410,7 +398,7 @@ async function sweepExpiredAutomationLeases(input = new Date()) {
           tx, row, isFollowRecoveryDelivery(row) || isSfsCleanupDelivery(row))) return null;
       }
       const updated = await tx.automationDelivery.updateMany({
-        where: { id: row.id, status: row.status, leaseRevision: row.leaseRevision, claimUntil: { lt: now } },
+        where: { id: row.id, status: row.status, leaseRevision: row.leaseRevision, OR: [{claimUntil:null}, {claimUntil:{lte:now}}] },
         data: { status: nextStatus, failureCode, failureCategory, lastError: mustReconcile ? "Action outcome must be reconciled after lost commit/reconciliation lease" : "Action lease expired", notBefore: terminal ? row.notBefore : retryAt, finishedAt: terminal ? now : null, claimedByDeviceId: null, claimedAt: null, claimUntil: null, leaseTokenHash: null, leaseRevision: { increment: 1 }, result: nextResult },
       });
       if (!updated.count) return null;
@@ -443,7 +431,7 @@ async function sweepExpiredAutomationLeases(input = new Date()) {
   for (const row of stranded) {
     if (reconciliationWindowExpired(row, now)) await terminalizeUnresolved(row, { id: row.id, status: "RECONCILE_REQUIRED", leaseRevision: row.leaseRevision, claimUntil: null });
   }
-  await cleanupBumpPotentialEffects({ db: client });
+  if (!options.leaseMaintenance) await cleanupBumpPotentialEffects({ db: client });
   return changed;
 }
 
@@ -2012,17 +2000,19 @@ async function releaseActionDelivery(input) {
   return { ok: true, delivery: updated };
 }
 
-async function listActionDeliveries({ agencyId, creatorId, creatorIds = null, moduleKey, actionType, status, view, deviceId, fan, offset = 0, limit = 100 }) {
+async function listActionDeliveries({ db = prisma, finishedAt = null, agencyId, creatorId, creatorIds = null, moduleKey, actionType, status, view, deviceId, fan, offset = 0, limit = 100 }) {
+  const { serverTime, queueStateWhere, deliveryPresentation } = require("./automation-status-service");
+  const now = await serverTime(db);
   const take = Math.max(1, Math.min(500, Number(limit) || 100));
   const skip = Math.max(0, Number(offset) || 0);
   const search = require("./automation-search").automationSearch(fan);
   const viewStatuses = view === "queue"
-    ? ["QUEUED", "CLAIMED", "RUNNING", "COMMITTING", "RECONCILE_REQUIRED", "RETRY_SCHEDULED", "PAUSED"]
+    ? require("./automation-delivery-statuses").ACTIVE_WRITE_WORKFLOW_STATUSES
     : view === "history" ? ["COMPLETED", "FAILED", "SKIPPED", "CANCELED"] : null;
   if (view && !viewStatuses) throw new ActionDeliveryError("DELIVERY_VIEW_INVALID", "Choose queue or history", 400);
   const selectedStatuses = status ? (Array.isArray(status) ? status : [status]) : null;
   const historyFilter = view === "history" && selectedStatuses;
-  const allowed = historyFilter ? [...viewStatuses, "UNKNOWN", "ALREADY_LIKED"] : viewStatuses;
+  const allowed = historyFilter ? [...viewStatuses, "UNKNOWN", "ALREADY_LIKED"] : view === "queue" ? [...viewStatuses, "WAITING"] : viewStatuses;
   if (allowed && selectedStatuses?.some(value => !allowed.includes(value))) {
     throw new ActionDeliveryError("DELIVERY_STATUS_VIEW_MISMATCH", "This status does not belong to the selected view", 400);
   }
@@ -2032,17 +2022,19 @@ async function listActionDeliveries({ agencyId, creatorId, creatorIds = null, mo
   const where = {
     agencyId,
     originKind: "AUTOMATION",
+    ...(finishedAt ? { finishedAt } : {}),
     ...(creatorId ? { creatorId } : Array.isArray(creatorIds) ? { creatorId: { in: creatorIds } } : {}),
     ...(moduleKey ? { moduleKey } : {}),
     ...(actionType ? { actionType } : {}),
     ...(historyFilter
       ? { AND: [{ OR: selectedStatuses.map(require("./automation-result-filters").historyStatusWhere) }] }
+      : view === "queue" && selectedStatuses ? { AND: [{ OR: selectedStatuses.map(s => queueStateWhere(s, now)) }] }
       : statusFilter ? { status: statusFilter } : {}),
     ...(deviceId ? { claimedByDeviceId: deviceId } : {}),
     ...(search ? { OR: [{ fanId: { contains: search, mode: "insensitive" } }, { targetId: { contains: search, mode: "insensitive" } }] } : {}),
   };
   const [items, count] = await Promise.all([
-    prisma.automationDelivery.findMany({
+    db.automationDelivery.findMany({
       where,
       orderBy: view === "history"
         ? [{ finishedAt: { sort: "desc", nulls: "last" } }, { updatedAt: "desc" }, { id: "desc" }]
@@ -2059,9 +2051,10 @@ async function listActionDeliveries({ agencyId, creatorId, creatorIds = null, mo
         createdAt: true, updatedAt: true, finishedAt: true,
       },
     }),
-    prisma.automationDelivery.count({ where }),
+    db.automationDelivery.count({ where }),
   ]);
-  await projectBumpPotentialEffects(prisma, items);
+  await projectBumpPotentialEffects(db, items);
+  for (const item of items) item.presentation = deliveryPresentation(item,now);
   return { ok: true, items, count, offset: skip, nextOffset: skip + items.length, hasMore: skip + items.length < count };
 }
 

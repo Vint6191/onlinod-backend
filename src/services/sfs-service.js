@@ -1,4 +1,5 @@
 "use strict";
+const { moduleQueueCounts } = require("./automation-queue-metrics");
 
 const crypto = require("node:crypto");
 const sequence = require("./sfs-comment-sequence");
@@ -802,8 +803,10 @@ async function listSfs({ agencyId, creatorId, search = "", state = null, offset 
     ] });
   const quotas = { follow: followQuota, commentLikes: commentLikesQuota,
     templates: templateQuotas.map(quota => ({ templateId: quota.key, ...quota })) };
-  const dayRange = { gte: new Date(followQuota.periodStart), lt: new Date(followQuota.periodEnd) };
+  // A zone switch may start the quota period after local midnight. Report the entire agency day.
+  const dayRange = { gte: new Date(followQuota.windowStart || followQuota.periodStart), lt: new Date(followQuota.periodEnd) };
   const { monthStart: month, now } = await readAutomationDay({ db, agencyId });
+  const moduleQueue = moduleQueueCounts(db, { agencyId, creatorId, moduleKey: SFS_MODULE_KEY }, now);
   const [items, count, ready, discovery, metricsRows] = await Promise.all([
     db.sfsTargetCandidate.findMany({ where, orderBy: [{ updatedAt: "desc" }, { discoveredAt: "desc" }], skip, take }),
     db.sfsTargetCandidate.count({ where }), sessionWriteWorkerCount({ agencyId, creatorId, db }),
@@ -812,16 +815,17 @@ async function listSfs({ agencyId, creatorId, search = "", state = null, offset 
       db.sfsTargetCandidate.count({ where: { agencyId, creatorId } }),
       db.sfsTargetCandidate.count({ where: { agencyId, creatorId, usedForever: true } }),
       db.sfsTargetCandidate.count({ where: { agencyId, creatorId, state: "RECOVERY_REQUIRED" } }),
-      db.automationDelivery.count({ where: { agencyId, creatorId, moduleKey: SFS_MODULE_KEY, status: "QUEUED" } }),
-      db.automationDelivery.count({ where: { agencyId, creatorId, moduleKey: SFS_MODULE_KEY, status: { in: ["CLAIMED", "RUNNING", "COMMITTING", "RECONCILE_REQUIRED"] } } }),
-      db.automationDelivery.count({ where: { agencyId, creatorId, moduleKey: SFS_MODULE_KEY, actionType: SFS_COMMENT_POST_ACTION_TYPE, status: "COMPLETED", finishedAt: dayRange } }),
-      db.automationDelivery.count({ where: { agencyId, creatorId, moduleKey: SFS_MODULE_KEY, actionType: SFS_LIKE_COMMENT_ACTION_TYPE, status: "COMPLETED", finishedAt: dayRange } }),
-      db.automationDelivery.count({ where: { agencyId, creatorId, moduleKey: SFS_MODULE_KEY, actionType: SFS_UNFOLLOW_TARGET_ACTION_TYPE, status: "COMPLETED", finishedAt: dayRange } }),
-      db.automationDelivery.count({ where: { agencyId, creatorId, moduleKey: SFS_MODULE_KEY, actionType: SFS_UNFOLLOW_TARGET_ACTION_TYPE, status: "COMPLETED", finishedAt: { gte: month } } }),
-      db.automationDelivery.count({ where: { agencyId, creatorId, moduleKey: SFS_MODULE_KEY, status: "FAILED" } }),
+      moduleQueue("QUEUED"),
+      moduleQueue("RUNNING"),
+      db.automationDelivery.count({ where: { agencyId, creatorId, moduleKey: SFS_MODULE_KEY, originKind: "AUTOMATION", actionType: SFS_COMMENT_POST_ACTION_TYPE, status: "COMPLETED", finishedAt: dayRange } }),
+      db.automationDelivery.count({ where: { agencyId, creatorId, moduleKey: SFS_MODULE_KEY, originKind: "AUTOMATION", actionType: SFS_LIKE_COMMENT_ACTION_TYPE, status: "COMPLETED", finishedAt: dayRange } }),
+      db.automationDelivery.count({ where: { agencyId, creatorId, moduleKey: SFS_MODULE_KEY, originKind: "AUTOMATION", actionType: SFS_UNFOLLOW_TARGET_ACTION_TYPE, status: "COMPLETED", finishedAt: dayRange } }),
+      db.automationDelivery.count({ where: { agencyId, creatorId, moduleKey: SFS_MODULE_KEY, originKind: "AUTOMATION", actionType: SFS_UNFOLLOW_TARGET_ACTION_TYPE, status: "COMPLETED", finishedAt: { gte: month } } }),
+      db.automationDelivery.count({ where: { agencyId, creatorId, moduleKey: SFS_MODULE_KEY, originKind: "AUTOMATION", ...require("./automation-result-filters").knownFailureWhere() } }),
+      moduleQueue("TOTAL"),
     ]),
   ]);
-  const [candidates, used, recoveryRequired, queued, running, commentsToday, likesToday, targetsToday, targetsMonth, failed] = metricsRows;
+  const [candidates, used, recoveryRequired, queued, running, commentsToday, likesToday, targetsToday, targetsMonth, failed, queueTotal] = metricsRows;
   const currentByFan = await readFanCurrentMap(db, { agencyId, creatorId, fanIds: items.map((item) => item.targetUserId).filter(Boolean) });
   const episodeBlocks = await readSfsEpisodeBlocks(db, { agencyId, creatorId, candidates: items });
   const decisionRows = items.map((item) => {
@@ -843,8 +847,8 @@ async function listSfs({ agencyId, creatorId, search = "", state = null, offset 
   });
   return {
     ok: true, creatorId, control, settings, quotas, worker: { ready: ready > 0, readyDevices: ready }, discovery,
-    metrics: { candidates, used, recoveryRequired, queued, running, commentsToday, likesToday, targetsToday, targetsMonth, failed },
-    items: decisionRows,
+    metrics: { candidates, used, recoveryRequired, queued, running, commentsToday, likesToday, targetsToday, targetsMonth, failed, queueTotal },
+    items: await require("./automation-status-service").presentCandidateDeliveries(db,agencyId,creatorId,"sfs",decisionRows),
     count, offset: skip, nextOffset: skip + items.length, hasMore: skip + items.length < count,
   };
 }

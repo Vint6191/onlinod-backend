@@ -13,6 +13,7 @@ const {
 } = require("../services/subscriber-directory-service");
 
 const router = express.Router();
+router.use(require("../middleware/automation-read-snapshot").automationReadSnapshot);
 attachAutomationAudit(router);
 router.param("creatorId", automationCreatorParamRequired());
 

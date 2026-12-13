@@ -1,5 +1,5 @@
 "use strict";
-const { activeTypeSql } = require("./follow-back-rules");
+const { moduleQueueCounts } = require("./automation-queue-metrics");
 const { readAutomationDay } = require("./automation-daily-quota-service");
 const { dbAuthorityNow } = require("./db-time-authority-service");
 const { likeDailyBalance, checkLikeDailyAdmission } = require("./likes-daily-admission");
@@ -395,6 +395,57 @@ async function currentBlockedFans({ agencyId, creatorId, fanIds, db }) {
   return new Set(hidden.map((row) => row.fanId));
 }
 
+// This is the common, side-effect-free admission path. It is also used for
+// reads, which must never schedule a refresh or edit candidate state.
+function likePostBlock(row, { settings, snapshot, control, day }) {
+  const decision = manualLikeDecision(row);
+  if (decision) return decision.toLowerCase();
+  if (!snapshot?.currentRunId) return "snapshot_not_ready";
+  if (row.snapshotRunId !== snapshot.currentRunId || row.state === "STALE") return "snapshot_stale";
+  if (!["ELIGIBLE", "DISCOVERED"].includes(row.state)) return "eligibility_unavailable";
+  if (control.effective?.workspaceEnabled === false) return "workspace_disabled";
+  if (control.effective?.creatorEnabled === false) return "creator_disabled";
+  if (control.effective?.likesEnabled === false) return "module_disabled";
+  if (row.cooldownUntil && row.cooldownUntil > day.now) return "like_cooldown";
+  if (row.canToggleFavorite === false || row.canViewMedia === false) return "unavailable_post";
+  if (settings.onlyUnliked && row.isFavorite === true) return "already_liked";
+  return likeContentTooOld(row, settings, day.now) ? "content_too_old" : null;
+}
+
+function likeDeliveryBlock(candidate, existing, active) {
+  if (active) return "active_delivery";
+  if (!existing) return null;
+  // A new generation may adopt a retired row from a previous generation.
+  // The inverse would roll the delivery back to an obsolete owner.
+  if (existing.generation > candidate.generation) return "stale_generation";
+  if (deliveryRequiresReconciliation(existing) ||
+      existing.failureCode === "outcome_unresolved_do_not_retry" || existing.result?.outcomeState === "UNRESOLVED_DO_NOT_RETRY" ||
+      (existing.status === "CANCELED" && existing.generation === candidate.generation && existing.failureCode === "canceled"))
+    return "protected_delivery";
+  if (existing.status === "COMPLETED") return "already_liked";
+  return ["FAILED", "SKIPPED", "CANCELED"].includes(existing.status) ? null : "terminal_delivery";
+}
+
+async function readLikeAdmissions(page, context) {
+  const { db, agencyId, creatorId, balance, day, settings } = context;
+  const fanIds = [...new Set(page.map(row => row.ownerFanId).filter(Boolean))];
+  const [currentByFan, blocked] = await Promise.all([
+    readFanCurrentMap(db, { agencyId, creatorId, fanIds }),
+    currentBlockedFans({ agencyId, creatorId, fanIds, db }),
+    balance.load(fanIds),
+  ]);
+  return page.map(candidate => {
+    const current = currentByFan.get(candidate.ownerFanId) || null;
+    const postBlock = likePostBlock(candidate, context);
+    if (postBlock) return { candidate, current, code: postBlock, postBlock };
+    if (blocked.has(candidate.ownerFanId)) return { candidate, current, code: "blocked", blocked: true };
+    const eligibility = evaluateLikesCurrent(current, settings, day.now);
+    if (!eligibility.eligible) return { candidate, current, code: eligibility.code, refresh: eligibility.refreshRequired === true };
+    const code = balance.reason(candidate.ownerFanId);
+    return { candidate, current, code: code || eligibility.code, eligible: !code };
+  });
+}
+
 async function planLikesLocked({ db, agencyId, creatorId, userId = null, candidateIds = [], source = "manual", manual = true, priority = 60 }) {
   const control = await assertAutomationEnabled({ agencyId, creatorId, moduleKey: LIKES_MODULE_KEY, db });
   const settings = normalizeLikesSettings(control.modules.likes.settings);
@@ -422,49 +473,31 @@ async function planLikesLocked({ db, agencyId, creatorId, userId = null, candida
     runId: snapshot.currentRunId, consumerKey: "likes:planning", limit: take, findPage, keyOf: (row) => row.contentId, stableAcrossPublications: true });
   // Filter after bounded indexed enumeration, so an ineligible prefix cannot
   // force an unbounded scan or hide the rest of the current publication.
-  const candidates = page.filter((row) => !manualLikeDecision(row) && ["ELIGIBLE", "DISCOVERED"].includes(row.state)
-    && (!row.cooldownUntil || row.cooldownUntil <= now)
-    && row.canToggleFavorite !== false && row.canViewMedia !== false
-    && (!settings.onlyUnliked || row.isFavorite !== true)
-    && !likeContentTooOld(row, settings, now));
-  const blocked = await currentBlockedFans({ agencyId, creatorId, fanIds: [...new Set(candidates.map((row) => row.ownerFanId))], db });
+  const checked = await readLikeAdmissions(page, { db, agencyId, creatorId, control, settings, snapshot, day, balance });
   const skipped = {};
   const refreshFanIds = new Set();
-  if (blocked.size) {
-    const blockedRows = candidates.filter((candidate) => blocked.has(candidate.ownerFanId));
+  const blockedRows = checked.filter(row => row.blocked).map(row => row.candidate);
+  if (blockedRows.length) {
     await db.automationContentCandidate.updateMany({
       where: { agencyId, creatorId, contentType: "post", OR: blockedRows.map(likeSnapshotWhere) },
       data: { state: "BLOCKED", skipReason: "blocked", eligibilityReason: "blocked", latestError: "blocked" },
     });
-    skipped.blocked = candidates.filter((candidate) => blocked.has(candidate.ownerFanId)).length;
   }
-  const available = candidates.filter((candidate) => !blocked.has(candidate.ownerFanId));
-  const currentByFan = await readFanCurrentMap(db, {
-    agencyId,
-    creatorId,
-    fanIds: [...new Set(available.map((candidate) => candidate.ownerFanId).filter(Boolean))],
-  });
   const currentEligible = [];
-  for (const candidate of available) {
-    const eligibility = evaluateLikesCurrent(currentByFan.get(String(candidate.ownerFanId || "")) || null, settings, now);
-    if (!eligibility.eligible) {
-      skipped[eligibility.code] = (skipped[eligibility.code] || 0) + 1;
-      if (eligibility.refreshRequired === true && candidate.ownerFanId) refreshFanIds.add(String(candidate.ownerFanId));
+  for (const { candidate, eligible, code, refresh, postBlock } of checked) {
+    if (postBlock) continue;
+    if (!eligible) {
+      skipped[code] = (skipped[code] || 0) + 1;
+      if (refresh && candidate.ownerFanId) refreshFanIds.add(candidate.ownerFanId);
       continue;
     }
     currentEligible.push(candidate);
   }
-  await balance.load(currentEligible.map(candidate => candidate.ownerFanId));
   const targets = new Map();
   let selected = currentEligible;
   if (!ids.length) {
     const byFan = new Map();
     for (const candidate of currentEligible) {
-      const reason = balance.reason(candidate.ownerFanId);
-      if (reason) {
-        skipped[reason] = (skipped[reason] || 0) + 1;
-        continue;
-      }
       const list = byFan.get(candidate.ownerFanId) || [];
       list.push(candidate);
       byFan.set(candidate.ownerFanId, list);
@@ -496,13 +529,12 @@ async function planLikesLocked({ db, agencyId, creatorId, userId = null, candida
     if (active) { skipped.active_delivery = (skipped.active_delivery || 0) + 1; continue; }
     if (!idempotencyKey) { skipped.invalid_target = (skipped.invalid_target || 0) + 1; continue; }
     const existing = assertAutomationDeliveryAdoption(await db.automationDelivery.findUnique({ where: { idempotencyKey } }), { agencyId, creatorId, moduleKey: LIKES_MODULE_KEY, actionType: LIKE_POST_ACTION_TYPE });
-    if (existing && (deliveryRequiresReconciliation(existing) ||
-      existing.failureCode === "outcome_unresolved_do_not_retry" || existing.result?.outcomeState === "UNRESOLVED_DO_NOT_RETRY" ||
-      (existing.status === "CANCELED" && existing.generation === candidate.generation && existing.failureCode === "canceled"))) {
-      skipped.protected_delivery = (skipped.protected_delivery || 0) + 1;
+    const block = likeDeliveryBlock(candidate, existing, active);
+    if (block && block !== "already_liked") {
+      skipped[block] = (skipped[block] || 0) + 1;
       continue;
     }
-    if (existing?.status === "COMPLETED") {
+    if (block === "already_liked") {
       await db.automationContentCandidate.updateMany({ where: likeSnapshotWhere(candidate), data: {
         state: "ALREADY_LIKED", isFavorite: true, latestDeliveryId: existing.id, latestActionType: LIKE_POST_ACTION_TYPE,
         latestStatus: existing.status, latestError: null,
@@ -752,33 +784,95 @@ async function prepareLikeRetry({ delivery, db = prisma }) {
   await updateLikeCandidateFromDelivery({ delivery, state: "QUEUED", status: "QUEUED", failureCode: null, db, manualRetry: true });
 }
 
-async function countCanonicalEligibleLikeCandidates({ agencyId, creatorId, settings, now, db = prisma }) {
-  const allowActive = settings?.activeSubscribers === true;
-  const allowExpired = settings?.expiredSubscribers === true;
-  const allowFree = settings?.freeSubscribers === true;
-  const allowPaid = settings?.paidSubscribers === true;
-  if (!allowActive && !allowExpired) return 0;
-  const rows = await db.$queryRawUnsafe(
-    `
-    SELECT COUNT(*)::bigint AS "count"
-    FROM "AutomationContentCandidate" c
-    JOIN "CreatorFanRelationshipCurrent" r
-      ON r."creatorId" = c."creatorId" AND r."onlyFansUserId" = c."ownerFanId"
-    WHERE c."agencyId" = $1
-      AND c."creatorId" = $2
-      AND c."contentType" = 'post'
-      AND c."state" IN ('ELIGIBLE', 'DISCOVERED') AND c."manualDecision" IS NULL
-      AND (c."decisionRevision" > 0 OR COALESCE(c."latestError", '') NOT IN ('block','ignore','canceled'))
-      AND r."fanSubscriptionActiveAuthorityVersion" IS NOT NULL
-      AND (c."publishedAt" IS NULL OR c."publishedAt" >= $5)
-      AND CASE
-        WHEN r."fanSubscriptionActive" IS FALSE THEN $4
-        ELSE $3 AND (r."fanSubscriptionActive" IS TRUE OR $4) AND (${activeTypeSql})
-      END
-    `,
-    agencyId, creatorId, allowActive, allowExpired, likeAgeCutoff(settings, now), allowFree, allowPaid,
-  );
-  return Number(rows?.[0]?.count || 0);
+// Resolve ownership for a whole read page. The planner performs the same check
+// against live rows under the write fence immediately before reserving a slot.
+async function projectLikeAdmissions(page, context) {
+  const { db, agencyId, creatorId, day } = context;
+  const checked = await readLikeAdmissions(page, context);
+  const posts = checked.filter(row => row.eligible).map(row => row.candidate.contentId);
+  const key = contentId => likeDeliveryIdempotencyKey({ creatorId, contentId });
+  const authority = { agencyId, creatorId, moduleKey: LIKES_MODULE_KEY, actionType: LIKE_POST_ACTION_TYPE };
+  const deliveries = posts.length ? await db.automationDelivery.findMany({
+    where: { ...authority, OR: [
+      { idempotencyKey: { in: posts.map(key).filter(Boolean) } },
+      { targetId: { in: posts }, status: { in: ACTIVE_DELIVERY_STATUSES } },
+    ] },
+    select: { idempotencyKey: true, targetId: true, generation: true, status: true, failureCode: true,
+      failureCategory: true, result: true, originKind: true },
+  }) : [];
+  const active = new Set(deliveries.filter(row => ACTIVE_DELIVERY_STATUSES.includes(row.status)).map(row => row.targetId));
+  const byKey = new Map(deliveries.map(row => [row.idempotencyKey, row]));
+  return checked.map(({ candidate, current, code, eligible }) => {
+    const existing = byKey.get(key(candidate.contentId));
+    if (eligible) {
+      const block = !key(candidate.contentId) ? "invalid_target" :
+        existing && existing.originKind !== "AUTOMATION" ? "automation_idempotency_conflict" :
+        likeDeliveryBlock(candidate, existing, active.has(candidate.contentId));
+      if (block) { code = block; eligible = false; }
+    }
+    return {
+      ...candidate, state: manualLikeDecision(candidate) || candidate.state,
+      eligible: eligible === true, currentEligibility: code,
+      eligibilityUntil: code === "like_cooldown" ? candidate.cooldownUntil
+        : ["daily_limit", "fan_daily_limit"].includes(code) ? day.end : null,
+      platformIdentity: current?.platformIdentity || null,
+      relationship: current?.relationship || null,
+      value: current?.value || null,
+    };
+  });
+}
+
+async function listLikeCandidates({ where, offset, limit, context }) {
+  const { db, snapshot, balance, control, settings, day } = context;
+  const readyOnly = where.state === "ELIGIBLE";
+  const selected = [];
+  let readyCount = 0;
+  // Use the same indexed current-publication order as planning. Do not
+  // materialize all IDs or fetch post metadata for a count. The SQL filter
+  // only narrows the input. The decision always comes from readLikeAdmissions.
+  if (snapshot?.currentRunId && balance.capacity && control.effective.likesEnabled) {
+    let after = null;
+    const take = 500;
+    for (;;) {
+      const page = await db.automationContentCandidate.findMany({
+        where: {
+          ...where, state: { in: ["ELIGIBLE", "DISCOVERED"] }, manualDecision: null,
+          snapshotRunId: snapshot.currentRunId,
+          ...(after !== null ? { contentId: { gt: after } } : {}),
+          AND: [
+            { OR: [{ publishedAt: null }, { publishedAt: { gte: likeAgeCutoff(settings, day.now) } }] },
+            { OR: [{ cooldownUntil: null }, { cooldownUntil: { lte: day.now } }] },
+          ],
+        },
+        select: {
+          id: true, contentId: true, state: true, snapshotRunId: true, generation: true,
+          ownerFanId: true, manualDecision: true, latestError: true, decisionRevision: true,
+          publishedAt: true, cooldownUntil: true, canToggleFavorite: true, canViewMedia: true, isFavorite: true,
+        },
+        orderBy: { contentId: "asc" }, take,
+      });
+      if (!page.length) break;
+      for (const item of await projectLikeAdmissions(page, context)) {
+        if (!item.eligible) continue;
+        if (readyOnly && readyCount >= offset && selected.length < limit) selected.push(item);
+        readyCount++;
+      }
+      if (page.length < take) break;
+      after = page.at(-1).contentId;
+    }
+  }
+  if (readyOnly) {
+    const rows = selected.length ? await db.automationContentCandidate.findMany({
+      where: { agencyId: context.agencyId, creatorId: context.creatorId, id: { in: selected.map(row => row.id) } },
+    }) : [];
+    const full = new Map(rows.map(row => [row.id, row]));
+    return { items: selected.map(row => ({ ...full.get(row.id), ...row })), count: readyCount, readyCount };
+  }
+  const [items, count] = await Promise.all([
+    db.automationContentCandidate.findMany({ where, orderBy: [{ publishedAt: "desc" }, { discoveredAt: "desc" }, { id: "desc" }], skip: offset, take: limit }),
+    db.automationContentCandidate.count({ where }),
+  ]);
+  return { items: await projectLikeAdmissions(items, context), count, readyCount };
 }
 
 async function listLikes({ agencyId, creatorId, search = "", state = null, offset = 0, limit = 100, db = prisma }) {
@@ -796,55 +890,39 @@ async function listLikes({ agencyId, creatorId, search = "", state = null, offse
       { ownerFanId: { contains: query, mode: "insensitive" } },
     ] } : {}),
   };
-  const {now, start, end, monthStart} = await readAutomationDay({ db, agencyId });
-  const [items, count, metrics, worker, lastJob] = await Promise.all([
-    db.automationContentCandidate.findMany({ where, orderBy: [{ publishedAt: "desc" }, { discoveredAt: "desc" }], skip: offset, take: limit }),
-    db.automationContentCandidate.count({ where }),
+  const day = await readAutomationDay({ db, agencyId });
+  const { now, start, end, monthStart } = day;
+  const [snapshot, balance] = await Promise.all([
+    currentSnapshot({ db, agencyId, creatorId }),
+    likeDailyBalance({ db, agencyId, creatorId, day, settings }),
+  ]);
+  const context = { db, agencyId, creatorId, control, settings, snapshot, day, balance };
+  const moduleQueue = moduleQueueCounts(db, { agencyId, creatorId, moduleKey: LIKES_MODULE_KEY }, now);
+  const [{ items: publicItems, count, readyCount }, metrics, worker, lastJob] = await Promise.all([
+    listLikeCandidates({ where, offset, limit, context }),
     Promise.all([
       db.automationContentCandidate.count({ where: { agencyId, creatorId, contentType: "post" } }),
-      countCanonicalEligibleLikeCandidates({ agencyId, creatorId, settings, now, db }),
-      db.automationDelivery.count({ where: { agencyId, creatorId, moduleKey: LIKES_MODULE_KEY, status: "QUEUED" } }),
-      db.automationDelivery.count({ where: { agencyId, creatorId, moduleKey: LIKES_MODULE_KEY, status: "CLAIMED" } }),
-      db.automationDelivery.count({ where: { agencyId, creatorId, moduleKey: LIKES_MODULE_KEY, status: { in: ["RUNNING", "COMMITTING", "RECONCILE_REQUIRED"] } } }),
+      moduleQueue("QUEUED"),
+      moduleQueue("CLAIMED"),
+      moduleQueue("STARTED"),
       db.automationDelivery.count({ where: { agencyId, creatorId, moduleKey: LIKES_MODULE_KEY, originKind: "AUTOMATION", ...freshLikeWhere(), finishedAt: { gte: start, lt: end } } }),
       db.automationDelivery.count({ where: { agencyId, creatorId, moduleKey: LIKES_MODULE_KEY, originKind: "AUTOMATION", ...freshLikeWhere(), finishedAt: { gte: monthStart, lt: end } } }),
-      db.automationDelivery.count({ where: { agencyId, creatorId, moduleKey: LIKES_MODULE_KEY, status: "FAILED" } }),
-      db.automationDelivery.count({ where: { agencyId, creatorId, moduleKey: LIKES_MODULE_KEY, status: "SKIPPED" } }),
+      db.automationDelivery.count({ where: { agencyId, creatorId, moduleKey: LIKES_MODULE_KEY, originKind: "AUTOMATION", ...require("./automation-result-filters").knownFailureWhere() } }),
+      db.automationDelivery.count({ where: { agencyId, creatorId, moduleKey: LIKES_MODULE_KEY, originKind: "AUTOMATION", status: "SKIPPED" } }),
+      moduleQueue("TOTAL"),
     ]),
     sessionWriteWorkerCount({ agencyId, creatorId, now, db }),
     db.jobInstance.findFirst({ where: { agencyId, creatorId, jobKey: LIKES_DISCOVERY_JOB_KEY }, orderBy: { createdAt: "desc" }, select: { id: true, status: true, progress: true, lastError: true, createdAt: true, completedAt: true } }),
   ]);
-  const currentByFan = await readFanCurrentMap(db, {
-    agencyId,
-    creatorId,
-    fanIds: items.map((item) => item.ownerFanId).filter(Boolean),
-  });
-  const publicItems = items.map((item) => {
-    const current = currentByFan.get(String(item.ownerFanId || "")) || null;
-    const audience = likeContentTooOld(item, settings, now)
-      ? { eligible: false, code: "content_too_old" }
-      : evaluateLikesCurrent(current, settings, now);
-    const decision = manualLikeDecision(item);
-    const workflowEligible = !decision && (item.state === "ELIGIBLE" || item.state === "DISCOVERED");
-    return {
-      ...item,
-      state: decision || item.state,
-      eligible: workflowEligible && audience.eligible === true,
-      currentEligibility: audience.code,
-      platformIdentity: current?.platformIdentity || null,
-      relationship: current?.relationship || null,
-      value: current?.value || null,
-    };
-  });
   return {
     ok: true, creatorId, control, settings,
     worker: { ready: worker > 0, readyDevices: worker },
     discovery: lastJob,
     metrics: {
-      candidates: metrics[0], eligible: metrics[1], queued: metrics[2], claimed: metrics[3], running: metrics[4],
-      likedToday: metrics[5], likedThisMonth: metrics[6], failed: metrics[7], skipped: metrics[8],
+      candidates: metrics[0], eligible: readyCount, queued: metrics[1], claimed: metrics[2], running: metrics[3],
+      queueTotal: metrics[8], likedToday: metrics[4], likedThisMonth: metrics[5], failed: metrics[6], skipped: metrics[7],
     },
-    items: publicItems, count, offset, nextOffset: offset + publicItems.length, hasMore: offset + publicItems.length < count,
+    items: await require("./automation-status-service").presentCandidateDeliveries(db,agencyId,creatorId,"likes",publicItems), count, offset, nextOffset: offset + publicItems.length, hasMore: offset + publicItems.length < count,
   };
 }
 

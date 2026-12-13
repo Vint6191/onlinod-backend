@@ -1,4 +1,5 @@
 "use strict";
+const { recordAutomationChange } = require("./automation-change-audit");
 const { permissions } = require("./human-control-command-contract");
 const { setAutomationControl, getAutomationControlSnapshot } = require("./automation-control-service");
 const { lockAutomationWriteCommitFence } = require("./automation-write-commit-fence-service");
@@ -114,6 +115,9 @@ async function apply(tx, agencyId, userId, member, c, context, deviceId) {
       db: tx,
       _commitFenceHeld: true,
     });
+    await recordAutomationChange({
+      db: tx, agencyId, userId, scope: p.scope, previous: row, current: value.control,
+    });
     return { ...value, humanReference: { changedDeliveries: value.changedDeliveries, changedJobs: value.changedJobs, withdrawal: value.withdrawal } };
   }
   if (c.action === "automation.template") {
@@ -168,6 +172,9 @@ async function apply(tx, agencyId, userId, member, c, context, deviceId) {
         db: tx,
       });
     }
+    await recordAutomationChange({
+      db: tx, agencyId, userId, scope: "template", previous: row, current: value.item || null,
+    });
     return { humanReference: { taskId: value.item?.id || row?.id, deleted: p.operation === "delete", withdrawal: value.withdrawal } };
   }
   if (c.action === "traffic.cost") {

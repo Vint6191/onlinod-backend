@@ -11,7 +11,7 @@ const { withRealtimeIngestGenerationFence } = require("../services/realtime-inge
 const { canUsePermission } = require("../services/team-access-control");
 const { automationCreatorParamRequired, allowedCreatorScope } = require("../middleware/automation-permissions");
 const { attachAutomationAudit } = require("../middleware/automation-audit");
-const { getAutomationMetrics, listAutomationAudit } = require("../services/automation-history-service");
+const { getAutomationMetrics, getAutomationHistoryPage, listAutomationAudit } = require("../services/automation-history-service");
 const { automationAudit, compactControl } = require("../services/automation-audit-service");
 const {
   getAutomationControlSnapshot,
@@ -73,6 +73,7 @@ const {
 } = require("../services/follow-automation-service");
 
 const router = express.Router();
+router.use(require("../middleware/automation-read-snapshot").automationReadSnapshot);
 
 router.use((req, res, next) => {
   const suppliedDeviceId = req.body && typeof req.body === "object" ? req.body.deviceId : null;
@@ -156,7 +157,7 @@ router.get("/audit/:creatorId", automationLogsRequired, async (req, res) => {
   try {
     const query = z.object({
       moduleKey: z.string().max(80).optional(),
-      cursor: z.string().datetime().optional(),
+      cursor: z.string().min(1).max(2048).optional(),
       limit: z.coerce.number().int().min(1).max(250).optional(),
     }).parse(req.query || {});
     return res.json(await listAutomationAudit({
@@ -637,6 +638,7 @@ router.post("/likes/:creatorId/candidates/:candidateId/action", seniorRequired, 
 });
 
 const deliveryQuerySchema = z.object({
+  period: z.enum(["today", "week", "month", "last7", "last30"]).optional(),
   view: z.enum(["queue", "history"]).optional(),
   creatorId: z.string().max(160).optional(),
   moduleKey: z.string().max(80).optional(),
@@ -700,14 +702,21 @@ router.post("/sfs/:creatorId/candidates/:candidateId/action", seniorRequired, as
   }
 });
 
-router.get("/deliveries", async (req, res) => {
+router.get("/deliveries", (req, res, next) =>
+  req.query?.period == null ? next() : automationLogsRequired(req, res, next), async (req, res) => {
   try {
     const query = deliveryQuerySchema.parse(req.query || {});
+    if (query.period && (query.view !== "history" || !query.creatorId?.trim())) {
+      return res.status(400).json({ ok: false, code: "AUTOMATION_HISTORY_SCOPE_REQUIRED", error: "Для отчёта выберите историю одной модели." });
+    }
     const scope = await allowedCreatorScope({
       agencyId: req.auth.agencyId,
       member: req.auth.membership || req.member,
       requestedCreatorId: query.creatorId || null,
     });
+    if (query.period) {
+      return res.json(await getAutomationHistoryPage({ ...query, agencyId: req.auth.agencyId, creatorIds: scope.creatorIds }));
+    }
     return res.json(await listActionDeliveries({
       agencyId: req.auth.agencyId,
       creatorId: query.creatorId || null,

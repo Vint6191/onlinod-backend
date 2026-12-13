@@ -216,7 +216,43 @@ async function processAutomationControlBatch({db=require("../prisma"),agencyId=n
   });
 }
 
+// No Desktop heartbeat or claim is needed. Visit one scoped creator per tick,
+// advancing even when a pause owns a row or one creator needs intervention.
+// A restart can safely repeat a page: the existing sweep rechecks each CAS.
+async function processAutomationLeaseBatch({db, after=null, onScope=()=>{}}) {
+  const { MAX_RECONCILIATION_WAIT_MS } = require("./automation-outcome-contract");
+  const now = await require("./automation-status-service").serverTime(db);
+  const cutoff = new Date(+now - MAX_RECONCILIATION_WAIT_MS);
+  const scope = await db.automationDelivery.findFirst({
+    where: {
+      originKind:"AUTOMATION",
+      OR: [
+        {status:{in:["CLAIMED","RUNNING","COMMITTING"]}, OR:[{claimUntil:null},{claimUntil:{lte:now}}]},
+        {status:"RECONCILE_REQUIRED",claimUntil:null,
+          OR:[{writeCommitAt:{lte:cutoff}},{writeCommitAt:null,updatedAt:{lte:cutoff}}]},
+      ],
+      ...(after ? {AND:[{OR:[{agencyId:{gt:after.agencyId}},
+        {agencyId:after.agencyId,creatorId:{gt:after.creatorId}}]}]} : {}),
+    },
+    select:{agencyId:true,creatorId:true},orderBy:[{agencyId:"asc"},{creatorId:"asc"}],
+  });
+  onScope(scope);
+  if (!scope) return {changed:0,scope:null};
+  const changed = await require("./automation-action-delivery-service").sweepExpiredAutomationLeases({
+    db, now, agencyId:scope.agencyId, creatorIds:[scope.creatorId], leaseMaintenance:true,
+  });
+  return {changed,scope};
+}
+
 function startAutomationControlWorker({db, onError}) {
+  let leaseTimer=null, leaseBusy=null, after=null;
+  const scheduleLease=ms=>{if(!stopped){leaseTimer=setTimeout(leaseTick,ms);leaseTimer.unref?.();}};
+  function leaseTick(){
+    if(stopped)return;
+    const wrapped=Boolean(after);
+    leaseBusy=processAutomationLeaseBatch({db,after,onScope:scope=>{after=scope;}})
+      .then(r=>scheduleLease(r.scope || wrapped ? 2000 : 30000),e=>{scheduleLease(30000);onError(e)});
+  }
   let stopped=false,timer=null,busy=null;
   const schedule=ms=>{if(!stopped){timer=setTimeout(tick,ms);timer.unref?.();}};
   function tick(){
@@ -224,7 +260,8 @@ function startAutomationControlWorker({db, onError}) {
     busy=processAutomationControlBatch({db}).then(r=>schedule(r?20:2000),e=>{schedule(2000);onError(e)});
   }
   schedule(1000);
-  return async()=>{stopped=true;clearTimeout(timer);await busy;};
+  scheduleLease(15000);
+  return async()=>{stopped=true;clearTimeout(timer);clearTimeout(leaseTimer);await Promise.all([busy,leaseBusy]);};
 }
 module.exports={ambiguousRunningUnfollow,currentTransition,enqueueControl,pausePending,admitAutomationJob,RESUME_ELIGIBLE_DELIVERIES_SQL,
-  processAutomationControlBatch,startAutomationControlWorker};
+  processAutomationControlBatch,processAutomationLeaseBatch,startAutomationControlWorker};
