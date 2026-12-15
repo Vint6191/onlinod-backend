@@ -1,6 +1,6 @@
 {
   "source": "@nod/shared",
-  "version": "1.2.0",
-  "sourceSHA256": "6232567dba604ba3a283d7612997629ecbeb6552c95a8284f30c873007bcacc8",
-  "artifactSHA256": "ce6a4439047f83ed042a9cdde59fd353e85fa6057dce998c35d14fd756a02154"
+  "version": "1.3.0",
+  "sourceSHA256": "31eb0e829141a1e2a808f1758dcc5a98d603d2b3ff33cf02268b3f8a111421a8",
+  "artifactSHA256": "85f4dbc771dce5f7fb3298ba5de7bdb1a59812a277aa17a81f8c7e5798414820"
 }

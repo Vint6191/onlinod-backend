@@ -263,11 +263,13 @@ async function readCanonicalCapacityInputs({ db, now = new Date() } = {}) {
       SELECT
         COUNT(*) FILTER (WHERE "requestedRevision" > "satisfiedRevision")::bigint AS "unsatisfiedDemands",
         MIN("lastRequestedAt") FILTER (WHERE "requestedRevision" > "satisfiedRevision") AS "oldestRequestedAt"
-      FROM "CreatorFanRefreshDemand"
+      FROM "CreatorFanRefreshDemand" d
+      WHERE d."status"<>'CANCELLED' AND EXISTS (SELECT 1 FROM "CreatorAccount" c JOIN "Agency" a ON a.id=c."agencyId" WHERE c.id=d."creatorId" AND c."agencyId"=d."agencyId" AND c."deletedAt" IS NULL AND a."deletedAt" IS NULL)
     ), jobs AS (
       SELECT COUNT(*)::bigint AS "pendingJobs"
-      FROM "JobInstance"
+      FROM "JobInstance" j
       WHERE "jobKey"='fan_data_point_refresh' AND "status" IN ('SCHEDULED','CLAIMED')
+        AND EXISTS (SELECT 1 FROM "CreatorAccount" c JOIN "Agency" a ON a.id=c."agencyId" WHERE c.id=j."creatorId" AND c."agencyId"=j."agencyId" AND c."deletedAt" IS NULL AND a."deletedAt" IS NULL)
     ), background_other AS (
       SELECT
         COUNT(*)::bigint AS "backgroundOtherPendingJobs",
@@ -283,10 +285,13 @@ async function readCanonicalCapacityInputs({ db, now = new Date() } = {}) {
         FROM source_directory WHERE "baselineVerifiedAt" IS NOT NULL AND
           ("campaignDirectoryDiscoveryRequestedRevision">"campaignDirectoryDiscoveryCompletedRevision" OR "observationDueAt" IS NULL OR "observationDueAt"<=$1)
         UNION ALL
-        SELECT "creatorId",0,COUNT(*)::bigint FROM "CreatorFanRefreshDemand" WHERE "requestedRevision">"satisfiedRevision" GROUP BY "creatorId"
+        SELECT "creatorId",0,COUNT(*)::bigint FROM "CreatorFanRefreshDemand" d WHERE "requestedRevision">"satisfiedRevision"
+          AND d."status"<>'CANCELLED' AND EXISTS (SELECT 1 FROM "CreatorAccount" c JOIN "Agency" a ON a.id=c."agencyId" WHERE c.id=d."creatorId" AND c."agencyId"=d."agencyId" AND c."deletedAt" IS NULL AND a."deletedAt" IS NULL)
+          GROUP BY "creatorId"
         UNION ALL
-        SELECT "creatorId",0,0 FROM "JobInstance" WHERE ("jobKey"=ANY($3::text[]) AND "status" IN ('SCHEDULED','CLAIMED','PAUSED'))
-          OR ("jobKey"='fan_data_point_refresh' AND "status" IN ('SCHEDULED','CLAIMED'))
+        SELECT "creatorId",0,0 FROM "JobInstance" j WHERE ("jobKey"=ANY($3::text[]) AND "status" IN ('SCHEDULED','CLAIMED','PAUSED'))
+          OR ("jobKey"='fan_data_point_refresh' AND "status" IN ('SCHEDULED','CLAIMED')
+            AND EXISTS (SELECT 1 FROM "CreatorAccount" c JOIN "Agency" a ON a.id=c."agencyId" WHERE c.id=j."creatorId" AND c."agencyId"=j."agencyId" AND c."deletedAt" IS NULL AND a."deletedAt" IS NULL))
       ) d GROUP BY "creatorId"
     ), creator_capacity AS (${creatorCapacitySummarySql('SELECT * FROM creator_demands')}), usage AS (${CREATOR_USAGE_SQL})
     SELECT directory.*, fan.*, jobs."pendingJobs", background_other.*, usage.*, creator_capacity.*

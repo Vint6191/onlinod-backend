@@ -1,4 +1,5 @@
 "use strict";
+const { parseFanDate: dateOrNull } = require("./fan-date");
 const { performance } = require("node:perf_hooks");
 const { runDbTransaction } = require("./db-transaction-service");
 const { readPublishedSubscriberDirectory } = require("./published-subscriber-summary");
@@ -59,11 +60,6 @@ function valueAvailability(raw) {
 }
 function boolOrNull(value) {
   return typeof value === "boolean" ? value : null;
-}
-function dateOrNull(value) {
-  if (!value) return null;
-  const date = new Date(value);
-  return Number.isFinite(date.getTime()) ? date : null;
 }
 function object(value) {
   return value && typeof value === "object" && !Array.isArray(value) ? value : {};

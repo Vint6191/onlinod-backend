@@ -135,9 +135,11 @@ async function campaignDirectoryDiscoveryClaimAvailable(db, candidateParams = nu
           END >= 1
           AND NULLIF(BTRIM(COALESCE("params"->>'campaignDirectoryReuseGeneration', '')), '') IS NOT NULL
         ) AS discovery
-      FROM "JobInstance"
+      FROM "JobInstance" j
       WHERE "jobKey" = 'fetch_campaigns'
         AND "status" = 'CLAIMED'
+        AND EXISTS (SELECT 1 FROM "CreatorAccount" c JOIN "Agency" a ON a.id=c."agencyId"
+          WHERE c.id=j."creatorId" AND c."agencyId"=j."agencyId" AND c."deletedAt" IS NULL AND a."deletedAt" IS NULL)
         AND "leaseUntil" > (SELECT clock_timestamp() AT TIME ZONE 'UTC')
     ), classified AS (
       SELECT *, NOT (COALESCE("params"->>'analyticsSyncKind', '') = 'catchup'

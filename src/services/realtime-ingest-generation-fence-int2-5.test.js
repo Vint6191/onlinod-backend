@@ -113,7 +113,10 @@ test("INT2.5 routes fence each durable realtime commit without replacing busines
   const runtimeEnd = bump.indexOf("\nasync function planConfiguredBumpSources", runtimeStart);
   const runtime = bump.slice(runtimeStart, runtimeEnd);
   assert.match(runtime, /const runCommit = typeof commitFence === "function"/);
-  assert.match(runtime, /recordOnlineObservations\([\s\S]*db: commitDb/);
+  assert.match(runtime, /await runCommit\(\(commitDb\) => planBumpsWithObservation\(\{[^}]*db: commitDb,/);
+  const planner = bump.slice(bump.indexOf("async function planBumpsWithObservation"), bump.indexOf("async function recordDetailedObservations"));
+  assert.match(planner, /await runDbTransaction\(db, async \(scoped\) => \{[\s\S]*?await lockSfsScope\(scoped,/);
+  assert.match(planner, /withDbAdvisoryXactLock\(\{ db: scoped,[^\n]*work: async \(tx\) => \{\s*if \(presence\) \{\s*const observed = await recordOnlineObservations\(\{[^}]*db: tx \}\)/);
   assert.match(runtime, /markBumpReply\([\s\S]*db: commitDb/);
   assert.match(runtime, /recordDetailedObservations\([\s\S]*db: commitDb/);
 

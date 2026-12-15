@@ -1,8 +1,9 @@
 "use strict";
 const { createHash } = require("node:crypto");
 const { isCommitTransaction } = require("./db-commit-kernel");
+const { parseFanDate } = require("./fan-date");
 function onlineObservationWindow(observedAt, ttlMs) {
-  const observed = observedAt instanceof Date ? observedAt : observedAt ? new Date(observedAt) : null;
+  const observed = parseFanDate(observedAt);
   const ttl = Number(ttlMs);
   if (!observed || !Number.isFinite(observed.getTime()) || !Number.isSafeInteger(ttl) || ttl <= 0) return null;
   const expiresAt = new Date(observed.getTime() + ttl);

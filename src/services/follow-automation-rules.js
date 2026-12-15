@@ -6,7 +6,7 @@ function refollowUnfollowKey({ creatorId, fanId, generation }) {
 function refollowFollowKey({ creatorId, fanId, generation }) {
   return `refollow_follow:${creatorId}:${fanId}:${generation}`;
 }
-function evaluateRefollowCandidate(candidate, settings, now = new Date()) {
+function evaluateRefollowCandidate(candidate, settings, now = new Date(), { relationshipReread = false } = {}) {
   if (!candidate) return { eligible: false, code: "invalid_target" };
   if (candidate.blocked || candidate.ofBlocked) return { eligible: false, code: "blocked" };
   if (candidate.ignored) return { eligible: false, code: "ignored" };
@@ -28,7 +28,7 @@ function evaluateRefollowCandidate(candidate, settings, now = new Date()) {
     return { eligible: false, code: Number(candidate.nudgeCount || 0) > 0 ? "fan_returned" : "fan_active" };
   }
   if (candidate.fanSubscriptionActive !== false) return { eligible: false, code: "subscription_state_unknown" };
-  if (candidate.creatorFollowsFan !== true) return { eligible: false, code: "creator_not_following" };
+  if (!relationshipReread && candidate.creatorFollowsFan !== true) return { eligible: false, code: "creator_not_following" };
   if (candidate.cooldownUntil && candidate.cooldownUntil > now) return { eligible: false, code: "cooldown" };
   if (Number(candidate.nudgeCount || 0) >= Number(settings.maxNudgesPerFan ?? require("./automation-settings-contract").automationRule("follow","maxNudgesPerFan").default)) {
     return { eligible: false, code: "max_refollow_nudges_reached" };

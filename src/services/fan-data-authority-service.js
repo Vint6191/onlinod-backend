@@ -1,6 +1,7 @@
 "use strict";
 const { attachSchedulerFailureCause, inheritSchedulerFailureCauses } = require("./scheduler-failure-cause");
 
+const { parseFanDate: date, FIRST_VALID_FAN_TIME } = require("./fan-date");
 const { exactFanId, boundedFanIds } = require("./fan-data-input");
 const { valueFieldAuthority } = require("./fan-value-field-authority");
 const { requireUsdCurrency } = require("./usd-money-contract");
@@ -45,11 +46,6 @@ function text(value, max = 500) {
 function onlyFansUserId(value) {
   // OF ids are domain identifiers, not JavaScript numbers. Keep them opaque.
   return exactFanId(value);
-}
-function date(value) {
-  if (value instanceof Date && Number.isFinite(value.getTime())) return value;
-  const parsed = new Date(value);
-  return Number.isFinite(parsed.getTime()) ? parsed : null;
 }
 function sourcePriority(source) {
   return IDENTITY_SOURCE_PRIORITY[String(source || "UNKNOWN").toUpperCase()] || 0;
@@ -247,20 +243,25 @@ async function ensureFanRecord(tx, observation) {
   }
 }
 
-async function projectFanActivity(tx, fanId, activityObservedAt) {
+async function projectFanActivity(tx, fan, activityObservedAt) {
   const activityAt = date(activityObservedAt);
   if (!activityAt || typeof tx.creatorFan.updateMany !== "function") return;
+  const fanId = fan.id;
+  // Advance the upper bound first: a row with both bounds at the epoch
+  // must satisfy CreatorFan_seen_range_check after each individual write.
   await tx.creatorFan.updateMany({
-    where: { id: fanId, firstSeenAt: { gt: activityAt } },
-    data: { firstSeenAt: activityAt },
+    where: { id: fanId, lastSeenAt: { lt: activityAt } },
+    data: { lastSeenAt: activityAt },
   });
   await tx.creatorFan.updateMany({
     where: { id: fanId, OR: [{ lastActivityObservedAt: null }, { lastActivityObservedAt: { lt: activityAt } }] },
     data: { lastActivityObservedAt: activityAt },
   });
+  const earliest = [date(fan.lastSeenAt), date(fan.lastActivityObservedAt)]
+    .reduce((min, at) => at && at < min ? at : min, activityAt);
   await tx.creatorFan.updateMany({
-    where: { id: fanId, lastSeenAt: { lt: activityAt } },
-    data: { lastSeenAt: activityAt },
+    where: { id: fanId, OR: [{ firstSeenAt: { gt: earliest } }, { firstSeenAt: { lt: new Date(FIRST_VALID_FAN_TIME) } }] },
+    data: { firstSeenAt: earliest },
   });
 }
 
@@ -271,7 +272,7 @@ async function projectFanIdentity(tx, observation) {
   const source = text(observation.source, 80) || "UNKNOWN";
   await lockFanAuthorityScope(tx, observation.creatorId, [externalId]);
   const fan = await ensureFanRecord(tx, observation);
-  await projectFanActivity(tx, fan.id, observation.activityObservedAt);
+  await projectFanActivity(tx, fan, observation.activityObservedAt);
 
   // Presence is temporal telemetry, never canonical identity authority. Keep this
   // fail-safe at the projector boundary so a stale caller cannot reintroduce F13.
@@ -499,7 +500,7 @@ async function projectEventFanIdentities(tx, observations, receivedAt) {
   const fans = await projectFanIdentityBatch(tx, normalized);
   for (const [key, group] of grouped) {
     const fan = fans.get(key);
-    if (fan && group.lastActivity && +group.lastActivity !== +group.firstActivity) await projectFanActivity(tx, fan.id, group.lastActivity);
+    if (fan && group.lastActivity && +group.lastActivity !== +group.firstActivity) await projectFanActivity(tx, fan, group.lastActivity);
   }
   return { fans, ambiguousFields };
 }
@@ -617,7 +618,7 @@ async function projectFanValue(tx, observation) {
   // Presence may update temporal activity elsewhere, but it cannot be a money
   // authority. This guards canonical value even if an obsolete caller survives.
   if (source === "PRESENCE_HINT") {
-    await projectFanActivity(tx, fan.id, observation.activityObservedAt ?? observation.lastActivityAt);
+    await projectFanActivity(tx, fan, observation.activityObservedAt ?? observation.lastActivityAt);
     const current = await tx.creatorFanValueCurrent.findUnique({ where });
     return { record: current, replay: true, fanRecordId: fan.id };
   }
@@ -1248,7 +1249,12 @@ async function applyGenericFanObservationBulkSql(tx, rows, scope) {
         )
       )
       UPDATE "CreatorFan" f SET
-        "firstSeenAt" = CASE WHEN i."activityMin" IS NOT NULL THEN LEAST(f."firstSeenAt", i."activityMin") ELSE f."firstSeenAt" END,
+        "firstSeenAt" = CASE
+          WHEN i."activityMin" IS NULL THEN f."firstSeenAt"
+          WHEN f."firstSeenAt" < TIMESTAMP '1971-01-01' THEN LEAST(
+            i."activityMin", CASE WHEN f."lastSeenAt" >= TIMESTAMP '1971-01-01' THEN f."lastSeenAt" END,
+            CASE WHEN f."lastActivityObservedAt" >= TIMESTAMP '1971-01-01' THEN f."lastActivityObservedAt" END)
+          ELSE LEAST(f."firstSeenAt", i."activityMin") END,
         "lastSeenAt" = CASE WHEN i."activityMax" IS NOT NULL AND i."activityMax" > f."lastSeenAt" THEN i."activityMax" ELSE f."lastSeenAt" END,
         "lastActivityObservedAt" = CASE WHEN i."activityMax" IS NOT NULL AND (f."lastActivityObservedAt" IS NULL OR i."activityMax" > f."lastActivityObservedAt") THEN i."activityMax" ELSE f."lastActivityObservedAt" END,
         "identityCompleteness" = CASE
@@ -1792,7 +1798,63 @@ async function readFanCurrent(db, { agencyId, creatorId, onlyFansUserIds }) {
   }));
 }
 
+// Keep maintenance writes behind the same canonical writer as ingestion.
+// Identifiers and fragments are constants here. A cursor contributes only
+// a bound id and a bounded page size. Never target immutable scan snapshots.
+const DATE_REPAIR_TARGETS = Object.freeze({
+  CreatorFan: {
+    where: `f."firstSeenAt" < TIMESTAMP '1971-01-01' OR f."lastSeenAt" < TIMESTAMP '1971-01-01'
+          OR f."lastActivityObservedAt" < TIMESTAMP '1971-01-01'`,
+    set: `
+      "firstSeenAt" = CASE WHEN f."firstSeenAt" >= TIMESTAMP '1971-01-01' THEN f."firstSeenAt"
+        ELSE COALESCE(LEAST(
+          CASE WHEN f."lastSeenAt" >= TIMESTAMP '1971-01-01' THEN f."lastSeenAt" END,
+          CASE WHEN f."lastActivityObservedAt" >= TIMESTAMP '1971-01-01' THEN f."lastActivityObservedAt" END),
+          CASE WHEN f."createdAt" >= TIMESTAMP '1971-01-01' THEN f."createdAt" END) END,
+      "lastSeenAt" = CASE WHEN f."lastSeenAt" >= TIMESTAMP '1971-01-01' THEN f."lastSeenAt"
+        ELSE COALESCE(GREATEST(
+          CASE WHEN f."firstSeenAt" >= TIMESTAMP '1971-01-01' THEN f."firstSeenAt" END,
+          CASE WHEN f."lastActivityObservedAt" >= TIMESTAMP '1971-01-01' THEN f."lastActivityObservedAt" END),
+          CASE WHEN f."createdAt" >= TIMESTAMP '1971-01-01' THEN f."createdAt" END) END,
+      "lastActivityObservedAt" = CASE WHEN f."lastActivityObservedAt" >= TIMESTAMP '1971-01-01'
+        THEN f."lastActivityObservedAt" END`,
+  },
+  AutomationBumpFanState: {
+    where: `f."lastOnlineAt" < TIMESTAMP '1971-01-01'`,
+    set: '"lastOnlineAt" = NULL',
+  },
+  CreatorFanRelationshipCurrent: {
+    where: `f."lastSeenAt" < TIMESTAMP '1971-01-01'`,
+    // A repaired unknown is not an observed null (hidden presence).
+    set: '"lastSeenAt" = NULL, "lastSeenAtAuthorityVersion" = NULL',
+  },
+  FollowBackCandidate: { where: `f."lastSeenAt" < TIMESTAMP '1971-01-01'`, set: '"lastSeenAt" = NULL' },
+  FollowAutomationCandidate: { where: `f."lastSeenAt" < TIMESTAMP '1971-01-01'`, set: '"lastSeenAt" = NULL' },
+});
+
+async function repairFanDatePage(db, { index, afterId, limit }) {
+  const tables = Object.keys(DATE_REPAIR_TARGETS);
+  const table = tables[index];
+  if (!table) throw new Error("FAN_DATE_REPAIR_CURSOR_INVALID");
+  const target = DATE_REPAIR_TARGETS[table];
+  // Fetch the next physical page, not 100 matches beyond an unbounded
+  // prefix. Filter and compute from the live target row under UPDATE.
+  const [page] = await db.$queryRawUnsafe(`
+    WITH page AS MATERIALIZED (
+      SELECT id FROM "${table}" WHERE id > $1::text ORDER BY id LIMIT $2::int
+    ), repaired AS (
+      UPDATE "${table}" f SET ${target.set}
+      FROM page WHERE f.id = page.id AND (${target.where})
+      RETURNING f.id
+    )
+    SELECT count(*)::int AS processed, max(id) AS "afterId",
+           (SELECT count(*)::int FROM repaired) AS repaired
+    FROM page`, afterId, limit);
+  return { ...page, lastTable: index === tables.length - 1 };
+}
+
 module.exports = {
+  repairFanDatePage,
   IDENTITY_SOURCE_PRIORITY,
   VALUE_AVAILABILITY,
   FAN_DATA_OBSERVATION_BATCH_MAX,

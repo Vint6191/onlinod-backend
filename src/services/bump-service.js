@@ -10,6 +10,7 @@ const { lockSfsScope } = require("./sfs-mutation-authority-service");
 const { runWithAutomationWriteCommitFence } = require("./automation-write-commit-fence-service");
 const { projectFanObservationBatch, scheduleFanDataPointRefresh, scheduleDurableFanDataRefreshDebt, fanDataPointRefreshDecisionDurable, FAN_DATA_OBSERVATION_BATCH_MAX } = require("./fan-data-authority-service");
 const { dbAuthorityNow } = require("./db-time-authority-service");
+const { preparePresenceObservations } = require("./presence-observation-service");
 const { onlineObservationFresh } = require("./bump-write-window-service");
 const { readDailyQuota } = require("./automation-daily-quota-service");
 const { ensureBumpPotentialEffect, resolveBumpPotentialEffect, bumpPotentialEffectDeadline } = require("./bump-potential-effect-service");
@@ -76,7 +77,7 @@ function storedDuration(key, value, fallback) {
   const n = Number(value);
   return Number.isFinite(n) ? Math.max(rule.min, Math.min(rule.max, Math.floor(n))) : fallback ?? rule.default;
 }
-function date(value) { const d = value instanceof Date ? value : new Date(value || 0); return Number.isFinite(d.getTime()) ? d : null; }
+const { parseFanDate: date } = require("./fan-date");
 function sourceKey(value) { const key = clean(value, 80) || "manual"; return SOURCE_KEYS.has(key) ? key : "manual"; }
 function randomBetween(min, max) { if (max <= min) return min; return min + Math.floor(Math.random() * (max - min + 1)); }
 function sourcePriority(source, manual = false) {
@@ -253,7 +254,15 @@ async function scheduleBumpCurrentRefresh({
   });
 }
 
-async function planBumps({ agencyId, creatorId, userId = null, source = "manual", fanIds = [], limit = null, manual = false, db = prisma, scheduleFanRefresh = (args) => scheduleFanDataPointRefresh({ ...args, db }) }) {
+async function planBumps(input) {
+  return planBumpsWithObservation(input);
+}
+
+// Runtime presence is admitted inside the planner's existing transaction.
+// Take the ordinary creator and planner locks before any presence or fan row.
+// A failed plan must roll back its frame receipt as well as its delivery.
+async function planBumpsWithObservation({ agencyId, creatorId, userId = null, source = "manual", fanIds = [], limit = null, manual = false, db = prisma, scheduleFanRefresh = (args) => scheduleFanDataPointRefresh({ ...args, db }) }, presence = null) {
+  let onlineObserved = 0;
   const normalizedSource = sourceKey(source);
   await requireCreator(agencyId, creatorId, db);
   const result = await runDbTransaction(db, async (scoped) => {
@@ -262,6 +271,16 @@ async function planBumps({ agencyId, creatorId, userId = null, source = "manual"
     // Later delivery inserts therefore cannot invert their Creator FK row lock.
     await lockSfsScope(scoped, { agencyId, creatorId });
     return withDbAdvisoryXactLock({ db: scoped, key: `p11:bumps:${agencyId}:${creatorId}`, work: async (tx) => {
+    if (presence) {
+      const observed = await recordOnlineObservations({ ...presence, agencyId, creatorId, db: tx });
+      onlineObserved = observed.count;
+      if (!onlineObserved) return { planned: 0 };
+      const snapshot = await getAutomationControlSnapshot({ agencyId, creatorId, db: tx });
+      const bumps = snapshot.modules.bumps.settings;
+      if (!snapshot.effective.bumpsEnabled || !bumps.automatic || !bumps.onlineEnabled) return { planned: 0 };
+      fanIds = observed.fanIds;
+      limit = fanIds.length;
+    }
     const control = await assertAutomationEnabled({ agencyId, creatorId, moduleKey: BUMPS_MODULE_KEY, db: tx });
     const settings = control.modules.bumps.settings;
     const { bumpSourceEnabled, sourceRevision } = require("./automation-withdrawal-service");
@@ -420,6 +439,7 @@ async function planBumps({ agencyId, creatorId, userId = null, source = "manual"
     };
   }, options: { timeout: 30_000 } });
   }, { timeout: 30_000 });
+  if (presence) result.onlineObserved = onlineObserved;
   const fanRefresh = await scheduleBumpCurrentRefresh({
     agencyId,
     creatorId,
@@ -457,6 +477,7 @@ async function recordDetailedObservations({
         metadata: stripPrivateRelationshipMetadata(raw?.metadata),
         dialogId: clean(raw?.dialogId, 160),
         fanObservation: object(raw?.fanObservation),
+        ...(raw?.presenceReceipts ? { presenceReceipts: raw.presenceReceipts } : {}),
       });
     }
     if (byFan.size >= 5000) break;
@@ -515,10 +536,12 @@ async function recordDetailedObservations({
       create: {
         agencyId, creatorId, fanId: row.fanId, dialogId,
         ...(updateLastOnlineAt ? { lastOnlineAt: row.observedAt } : {}),
+        ...(row.presenceReceipts ? { presenceReceipts: row.presenceReceipts } : {}),
         metadata: mergedMetadata,
       },
       update: {
         dialogId,
+        ...(row.presenceReceipts ? { presenceReceipts: row.presenceReceipts } : {}),
         metadata: mergedMetadata,
       },
     });
@@ -531,15 +554,30 @@ async function recordDetailedObservations({
   return { ok: true, count: rows.length, fanIds: ids, authorityProjected };
 }
 
-async function recordOnlineObservations({ agencyId, creatorId, fanIds, observedAt = new Date(), metadata = {}, sourceDeviceId = null, db = prisma }) {
-  const ids = [...new Set((Array.isArray(fanIds) ? fanIds : []).map((x) => clean(x, 160)).filter(Boolean))].slice(0, 5000);
-  const at = date(observedAt) || new Date();
+async function recordOnlineObservations({
+  agencyId, creatorId, events = null, fanIds = [], observedAt = null,
+  metadata = {}, sourceDeviceId = null, presenceReceivedAt = null, db = prisma,
+}) {
+  // HTTP already holds the realtime commit fence. Direct service callers
+  // must also keep the sequence check, receipt and projections together.
+  if (typeof db.$transaction === "function") {
+    return runDbTransaction(db, tx => recordOnlineObservations({
+      agencyId, creatorId, events, fanIds, observedAt, metadata, sourceDeviceId, presenceReceivedAt, db: tx,
+    }));
+  }
+  const receivedAt = date(presenceReceivedAt) || await dbAuthorityNow({ db, fallbackNow: new Date() });
+  const frames = events ?? [{ fanIds, createdAt: observedAt }];
+  const observations = await preparePresenceObservations({
+    agencyId, creatorId, frames, receivedAt, sourceDeviceId, db,
+    controls: () => getAutomationControlSnapshot({ agencyId, creatorId, db }),
+  });
+  if (!observations.length) return { ok: true, count: 0, fanIds: [], authorityProjected: 0 };
   return recordDetailedObservations({
-    agencyId,
-    creatorId,
-    observations: ids.map((fanId) => ({
+    agencyId, creatorId,
+    observations: observations.map(({ fanId, observedAt: at, presenceReceipts }) => ({
       fanId,
       observedAt: at,
+      presenceReceipts,
       metadata,
       // Presence is temporal activity evidence only; it must not manufacture
       // identity or subscription relationship facts.
@@ -1102,11 +1140,10 @@ async function triggerPendingReplyScan({ agencyId, creatorId, limit = 100, db = 
   return { ok: true, scheduled: changed.count, at: now };
 }
 
-async function processRuntimeEvents({ agencyId, creatorId, events = [], userId = null, sourceDeviceId = null, db = prisma, commitFence = null, reconcileOnly = false }) {
+async function processRuntimeEvents({ agencyId, creatorId, events = [], userId = null, sourceDeviceId = null, presenceReceivedAt = null, db = prisma, commitFence = null, reconcileOnly = false }) {
   const rows = Array.isArray(events) ? events.slice(0, 500) : [];
   const summary = { ok: true, received: rows.length, onlineObserved: 0, replies: 0, planned: 0, ignored: 0, errors: [] };
-  const onlineIds = new Set();
-  let onlineObservedAt = null;
+  const presenceFrames = [];
   const subscriptionByFan = new Map();
   const replies = [];
   const runCommit = typeof commitFence === "function"
@@ -1117,12 +1154,7 @@ async function processRuntimeEvents({ agencyId, creatorId, events = [], userId =
     const type = clean(event?.type, 80);
     if (type === "presence_online") {
       if (reconcileOnly) { summary.ignored += 1; continue; }
-      for (const fanId of event.fanIds || event.onlineIds || []) {
-        const normalized = clean(fanId, 160);
-        if (normalized) onlineIds.add(normalized);
-      }
-      const observedAt = date(event.createdAt || event.ts) || new Date();
-      if (!onlineObservedAt || observedAt > onlineObservedAt) onlineObservedAt = observedAt;
+      presenceFrames.push(event);
     } else if (type === "chat_message_received") {
       replies.push(event);
     } else if (type === "subscription_created") {
@@ -1135,32 +1167,16 @@ async function processRuntimeEvents({ agencyId, creatorId, events = [], userId =
   }
 
   try {
-    if (onlineIds.size) {
-      const observed = await runCommit((commitDb) => recordOnlineObservations({
-        agencyId,
-        creatorId,
-        fanIds: [...onlineIds],
-        observedAt: onlineObservedAt || new Date(),
-        metadata: { source: "ws" },
-        sourceDeviceId,
-        db: commitDb,
+    if (presenceFrames.length) {
+      const result = await runCommit((commitDb) => planBumpsWithObservation({
+        agencyId, creatorId, userId, source: "online", db: commitDb,
+      }, {
+        events: presenceFrames, presenceReceivedAt, metadata: { source: "ws" }, sourceDeviceId,
       }));
-      summary.onlineObserved += Number(observed?.count || 0);
-      const plannedCount = await runCommit(async (commitDb) => {
-        const control = await getAutomationControlSnapshot({ agencyId, creatorId, db: commitDb });
-        if (!control.effective.bumpsEnabled || !control.modules.bumps.settings.automatic || !control.modules.bumps.settings.onlineEnabled) return 0;
-        const planned = await planBumps({
-          agencyId,
-          creatorId,
-          userId,
-          source: "online",
-          fanIds: observed.fanIds,
-          limit: observed.fanIds.length,
-          db: commitDb,
-        });
-        return Number(planned.planned || 0);
-      });
-      summary.planned += Number(plannedCount || 0);
+      // A commit fence may still reject the whole unit after its callback.
+      summary.onlineObserved += result.onlineObserved;
+      if (!result.onlineObserved) summary.ignored += presenceFrames.length;
+      summary.planned += result.planned;
     }
   } catch (error) {
     summary.errors.push({ type: "presence_online", code: error?.code || "event_failed", error: String(error?.message || error).slice(0, 500) });

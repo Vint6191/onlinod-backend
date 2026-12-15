@@ -120,7 +120,9 @@ async function resumeDeliveriesForControl(db, rows) {
       SELECT * FROM jsonb_to_recordset($1::jsonb) AS o(id text,"leaseRevision" int)
     ) UPDATE "AutomationDelivery" d SET
       status=CASE WHEN ${exhausted} OR d."controlPausedFrom"='RETRY_SCHEDULED' THEN 'RETRY_SCHEDULED' ELSE 'QUEUED' END,
-      "failureCode"=CASE WHEN ${exhausted} THEN 'control_outcome_recovery' END,
+      "failureCode"=CASE WHEN ${exhausted} THEN 'control_outcome_recovery'
+        WHEN d.result->'relationshipRecovery'->>'phase'='WAIT' THEN 'FOLLOW_RELATIONSHIP_REFRESH_PENDING'
+        WHEN d.result->'relationshipRecovery'->>'phase'='READ' THEN 'FOLLOW_RELATIONSHIP_UNKNOWN' END,
       "failureCategory"=CASE WHEN ${exhausted} THEN 'OUTCOME_UNKNOWN_RECONCILE' ELSE d."failureCategory" END,
       result=CASE WHEN ${exhausted} THEN coalesce(d.result,'{}'::jsonb)||jsonb_build_object('outcomeState','RECONCILE_REQUIRED') ELSE d.result END,
       "controlPausedFrom"=NULL,"lastError"=NULL,"lastCheckedAt"=clock_timestamp() AT TIME ZONE 'UTC',
@@ -228,6 +230,7 @@ async function processAutomationLeaseBatch({db, after=null, onScope=()=>{}}) {
       originKind:"AUTOMATION",
       OR: [
         {status:{in:["CLAIMED","RUNNING","COMMITTING"]}, OR:[{claimUntil:null},{claimUntil:{lte:now}}]},
+        {status:"RETRY_SCHEDULED",failureCode:"FOLLOW_RELATIONSHIP_REFRESH_PENDING",notBefore:{lte:now}},
         {status:"RECONCILE_REQUIRED",claimUntil:null,
           OR:[{writeCommitAt:{lte:cutoff}},{writeCommitAt:null,updatedAt:{lte:cutoff}}]},
       ],
@@ -241,7 +244,8 @@ async function processAutomationLeaseBatch({db, after=null, onScope=()=>{}}) {
   const changed = await require("./automation-action-delivery-service").sweepExpiredAutomationLeases({
     db, now, agencyId:scope.agencyId, creatorIds:[scope.creatorId], leaseMaintenance:true,
   });
-  return {changed,scope};
+  const recovered=await require("./unfollow-relationship-recovery").processRelationshipRecovery({db,now,...scope});
+  return {changed:changed+recovered,scope};
 }
 
 function startAutomationControlWorker({db, onError}) {

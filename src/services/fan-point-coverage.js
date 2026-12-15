@@ -141,6 +141,10 @@ async function scheduleFanPoint({ db, agencyId, creatorId, params, priority, now
   if (!ids.length) return { created: false, reason: "no_fan_ids", refreshScheduled: false, outcomes: [] };
   const { createPlannedJob } = require("./job-planning-repository");
   return runDbTransaction(db, async tx => {
+    if (!await require("./fan-refresh-retirement-service").lockRefreshCreator(tx, creatorId, agencyId)) {
+      return decision(ids.map(fanId => ({ fanId, reason: "creator_retired", jobId: null,
+        refreshScheduled: false, retryAt: null })), false);
+    }
     // Share NOD_263 admission order even when no insertion proves necessary.
     await lockDbAdvisoryXact({ db: tx, key: FAN_DATA_REFRESH_SCHEDULE_LOCK_KEY });
     const at = now ?? await dbAuthorityNow({ db: tx });

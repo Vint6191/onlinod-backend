@@ -13,6 +13,7 @@ async function requestExpiredCampaignValues({ tx, agencyId, creatorId, fanIds, n
   if (!ids.length) return { requested: 0 };
   if (!agencyId || !creatorId || ids.length > MAX_FANS || !Number.isFinite(+now)
     || !Number.isSafeInteger(freshnessMs) || freshnessMs < 60_000) throw new Error("CAMPAIGN_VALUE_REFRESH_SCOPE_INVALID");
+  if (!await require("./fan-refresh-retirement-service").lockRefreshCreator(tx, creatorId, agencyId)) return { requested: 0, signaled: false, reason: "creator_retired" };
   // Demand cutoffs are inclusive, whereas the live TTL expires at equality.
   const cutoff = new Date(+now - freshnessMs + 1);
   const ceiling = new Date(+now + COLLECTION_FUTURE_SKEW_TOLERANCE_MS);
@@ -33,8 +34,9 @@ async function requestExpiredCampaignValues({ tx, agencyId, creatorId, fanIds, n
       "phase3_utc_timestamp"($5::timestamptz),"phase3_utc_timestamp"($5::timestamptz)
     FROM candidates c ORDER BY c."onlyFansUserId"
     ON CONFLICT("creatorId","onlyFansUserId") DO UPDATE SET
-      "requestedFreshnessCutoffAt"=CASE WHEN d."status" IN ('QUEUED','FAILED') THEN d."requestedFreshnessCutoffAt" ELSE GREATEST(d."requestedFreshnessCutoffAt",EXCLUDED."requestedFreshnessCutoffAt") END,
+      "requestedFreshnessCutoffAt"=CASE WHEN d."status" IN ('QUEUED','FAILED') THEN d."requestedFreshnessCutoffAt" WHEN d."status"='CANCELLED' THEN EXCLUDED."requestedFreshnessCutoffAt" ELSE GREATEST(d."requestedFreshnessCutoffAt",EXCLUDED."requestedFreshnessCutoffAt") END,
       "requestedRevision"=CASE WHEN d."status" IN ('QUEUED','FAILED') THEN d."requestedRevision" ELSE d."requestedRevision"+1 END,
+      "lastOutcome"=CASE WHEN d."status"='CANCELLED' THEN NULL ELSE d."lastOutcome" END,
       "status"=CASE WHEN d."status"='FAILED' THEN d."status" ELSE 'QUEUED' END,
       "activeRefreshJobId"=CASE WHEN d."status" IN ('QUEUED','FAILED') THEN d."activeRefreshJobId" ELSE NULL END,
       "activeRefreshRevision"=CASE WHEN d."status" IN ('QUEUED','FAILED') THEN d."activeRefreshRevision" ELSE NULL END,
@@ -46,6 +48,7 @@ async function requestExpiredCampaignValues({ tx, agencyId, creatorId, fanIds, n
       "updatedAt"=CASE WHEN d."status" IN ('QUEUED','FAILED') THEN d."updatedAt" ELSE EXCLUDED."updatedAt" END
     RETURNING "status","activeRefreshJobId","nextRetryAt","quarantinedAt"
   `, agencyId, creatorId, ids, cutoff, now, ceiling);
+  if (rows.length) await require("./fan-refresh-retirement-service").publishRefreshWrite(tx, creatorId);
   const dates = rows.flatMap(row => row.activeRefreshJobId ? []
     : row.status === "QUEUED" ? [+now]
     : !row.quarantinedAt && row.nextRetryAt ? [Math.max(+now, +new Date(row.nextRetryAt))] : []);

@@ -103,7 +103,7 @@ router.post("/observations", async (req, res) => {
           throw wrapped;
         }
       }
-      return projectFanObservationBatch(tx, {
+      const projected = await projectFanObservationBatch(tx, {
         agencyId: creator.agencyId,
         creatorId: creator.id,
         sourceDeviceId,
@@ -114,6 +114,10 @@ router.post("/observations", async (req, res) => {
         receivedAt,
         causalObservedAt,
       });
+      await require("../services/unfollow-relationship-recovery").rememberObservation(
+        tx, scope.delivery, items, causalObservedAt,
+      );
+      return projected;
     });
     return res.json({ ok: true, creatorId: creator.id, ...result });
   } catch (error) {

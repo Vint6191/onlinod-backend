@@ -12,7 +12,26 @@ function loadBumpWithStubs(captures) {
     if (parent?.filename?.endsWith("bump-service.js")) {
       if (request === "../prisma") return {};
       if (request === "./automation-delivery-adoption-guard") return { assertAutomationDeliveryAdoption: () => {} };
-      if (request === "./db-transaction-service") return { withDbAdvisoryXactLock: async ({ work }) => work({}) };
+      if (request === "./db-transaction-service") return {
+        runDbTransaction: async (db, work) => {
+          assert.ok(db.automationBumpFanState);
+          captures.transaction = db;
+          return work(db);
+        },
+        withDbAdvisoryXactLock: async ({ db, key, work }) => {
+          assert.equal(db, captures.transaction);
+          assert.equal(key, "p11:bumps:agency-1:creator-1");
+          assert.equal(captures.locked, db);
+          return work(db);
+        },
+      };
+      if (request === "./sfs-mutation-authority-service") return {
+        lockSfsScope: async (db, scope) => {
+          assert.equal(db, captures.transaction);
+          assert.deepEqual(scope, { agencyId: "agency-1", creatorId: "creator-1" });
+          captures.locked = db;
+        },
+      };
       if (request === "./automation-write-commit-fence-service") return { runWithAutomationWriteCommitFence: async ({ work }) => work({}) };
       if (request === "./automation-pacing-service") return { nextAutomationWriteSlot: async () => new Date() };
       if (request === "./custom-content-delivery-service") return { classifyProgrammaticCustomMediaProvenance: async () => ({ ok: true, customMediaIds: [] }) };
@@ -41,6 +60,7 @@ function loadBumpWithStubs(captures) {
       };
       if (request === "./fan-data-authority-service") return {
         fanDataPointRefreshDecisionDurable: require("./fan-data-authority-service").fanDataPointRefreshDecisionDurable,
+        scheduleDurableFanDataRefreshDebt: require("./fan-data-authority-service").scheduleDurableFanDataRefreshDebt,
         FAN_DATA_OBSERVATION_BATCH_MAX: 500,
         projectFanObservationBatch: async (_db, args) => {
           captures.authority.push(args);

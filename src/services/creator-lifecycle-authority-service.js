@@ -73,6 +73,7 @@ async function retireCreatorWithinTransaction({
     await require('./sfs-retirement-guard').assertSfsRetirable({db:tx,agencyId:agency,creatorId:creator});
   }
 
+  if (!current.deletedAt) await require("./fan-refresh-retirement-service").fenceRefreshWrites(tx, creator);
   const scope = await retireCreatorCurrentAccess({ tx, agencyId: agency, creatorId: creator });
   // creatorId on TeamShiftCreator is durable historical attribution; creatorRefId
   // is the current operational edge. Soft removal must sever that live edge too,
@@ -94,9 +95,13 @@ async function retireCreatorWithinTransaction({
   });
   await tx.deviceCreatorBinding.updateMany({ where: { creatorId: creator }, data: { status: "REVOKED" } });
   await tx.jobInstance.updateMany({
-    where: { creatorId: creator, status: { in: ["SCHEDULED", "PUBLISHING", "CLAIMED", "FAILED"] } },
+    where: { creatorId: creator, OR: [
+      { status: { in: ["SCHEDULED", "PUBLISHING", "CLAIMED", "FAILED"] } },
+      { jobKey: "fan_data_point_refresh", status: "PAUSED" },
+    ] },
     data: { status: "CANCELLED", completedAt: retiredAt, leaseUntil: null, leaseTokenHash: null, claimedAt: null, claimedByDeviceId: null },
   });
+  await require("./fan-refresh-retirement-service").closeRetiredFanRefresh(tx, agency, creator);
   if (typeof tx.fanObservationReadLease?.deleteMany === "function") {
     await tx.fanObservationReadLease.deleteMany({ where: { creatorId: creator } });
   }

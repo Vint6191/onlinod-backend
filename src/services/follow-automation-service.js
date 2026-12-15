@@ -237,10 +237,14 @@ async function planFollowAutomationLocked({ db, agencyId, creatorId, userId, fan
   if (!directory?.currentRunId) throw Object.assign(new Error("Subscriber snapshot is not ready"), { code: "snapshot_not_ready", status: 409 });
   const day = await readAutomationDay({db, agencyId});
   const { now } = day;
+  const relationshipWaits = ["FOLLOW_RELATIONSHIP_UNKNOWN", "FOLLOW_RELATIONSHIP_REFRESH_PENDING"];
   const [completedToday, activeCycles] = await Promise.all([
     db.automationDelivery.count({where: followDailyFilter({agencyId,creatorId,moduleKey:"follow",day})}),
     db.followAutomationCandidate.count({
-      where: { agencyId, creatorId, phase: { in: ["UNFOLLOW", "FOLLOW", "RECOVERY"] } },
+      where: { agencyId, creatorId, phase: { in: ["UNFOLLOW", "FOLLOW", "RECOVERY"] },
+        // A profile-only wait is local to this target, and has not spent its
+        // place. The ordinary daily limit is checked at both claim and commit.
+        OR: [{ latestError: null }, { NOT: { latestError: { in: relationshipWaits } } }] },
     }),
   ]);
   let capacity = Math.max(0, settings.dailyLimit - completedToday - activeCycles);
@@ -272,6 +276,12 @@ async function planFollowAutomationLocked({ db, agencyId, creatorId, userId, fan
     for (const selectedCandidate of candidates) {
       const candidate = await lockFollowCandidate(db, { agencyId, creatorId, fanId: selectedCandidate.fanId });
       if (!candidate) continue;
+      // This delivery already owns the bounded reread. A new planning request
+      // must neither replace its projected reason nor add another refresh.
+      if (candidate.phase === "UNFOLLOW" && relationshipWaits.includes(candidate.latestError)) {
+        skip(candidate.latestError);
+        continue;
+      }
       const pendingEpisode = await db.automationDelivery.findFirst({ where: {
         agencyId, creatorId, moduleKey: FOLLOW_AUTOMATION_MODULE_KEY, targetId: candidate.fanId,
         status: { in: ["COMMITTING", "RECONCILE_REQUIRED"] },
@@ -443,7 +453,11 @@ async function validateFollowAutomationDelivery({ delivery, control, now = new D
     fanIds: [delivery.targetId || delivery.fanId],
   });
   const current = currentByFan.get(String(delivery.targetId || delivery.fanId || "")) || null;
-  const eligibility = evaluateRefollowCurrent(candidate, current, settings, now, { phase: "IDLE" });
+  // Only claim/retry may admit a profile reread. validate/prepare on a
+  // RUNNING lease use the ordinary strict write policy and field fence.
+  const relationshipReread = ["QUEUED","RETRY_SCHEDULED","FAILED","CANCELED"].includes(delivery.status)
+    && ["READ","RESUMED","EXHAUSTED"].includes(delivery.result?.relationshipRecovery?.phase);
+  const eligibility = evaluateRefollowCurrent(candidate, current, settings, now, { phase: "IDLE", relationshipReread });
   if (!eligibility.eligible) {
     const retryable = eligibility.retryable === true || eligibility.code === "cooldown";
     return {
@@ -590,6 +604,10 @@ async function finalizeFollowAutomationTerminal({ delivery, status, failureCode,
     const candidate = await db.followAutomationCandidate.findFirst({ where: followCandidateOwnerWhere(delivery) });
     if (!candidate) return { projectionApplied: false, reason: "stale_owner" };
     throw Object.assign(new Error("A refollow recovery action cannot be canceled"), { code: "UNSAFE_RECOVERY_CANCEL", status: 409 });
+  }
+  if (status === "CANCELED" && delivery.result?.relationshipRecovery?.phase === "EXHAUSTED") {
+    return db.followAutomationCandidate.updateMany({where:followCandidateOwnerWhere(delivery),
+      data:{state:"CANCELED",phase:"IDLE",latestStatus:"CANCELED",latestError:"canceled",eligibilityReason:"canceled"}});
   }
   return finalizeFollowAutomationFailure({ delivery, failureCode: failureCode || status.toLowerCase(), retryable: false, db });
 }

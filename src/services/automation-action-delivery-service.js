@@ -1,4 +1,5 @@
 "use strict";
+const relation = require("./unfollow-relationship-recovery");
 const { safeRetryGuard, retryConflict } = require("./automation-safe-retry");
 const followBackTarget = require("./follow-back-target-service");
 const { likeProjectionWhere, likeSnapshotWhere } = require("./like-decision");
@@ -376,14 +377,17 @@ async function sweepExpiredAutomationLeases(input = new Date()) {
     if (mustReconcile && reconciliationWindowExpired(row, now)) {
       if (await terminalizeUnresolved(row, { id: row.id, status: row.status, leaseRevision: row.leaseRevision, OR: [{claimUntil:null}, {claimUntil:{lte:now}}] })) continue;
     }
-    const failureCode = committing ? "write_outcome_unknown" : (reconciliationLease ? "reconciliation_lease_lost" : "lease_lost");
-    const failureCategory = mustReconcile ? FAILURE_CATEGORIES.OUTCOME_UNKNOWN_RECONCILE : classifyAutomationFailure({ failureCode, deliveryStatus: row.status, provenNoEffect: true, endpointSemantics: automationActionWriteSemantics(row.actionType) });
+    const exhaustedCleanup = !mustReconcile && isSfsCleanupDelivery(row) && row.attempts >= row.maxAttempts;
+    const failureCode = exhaustedCleanup ? relation.EXHAUSTED : committing ? "write_outcome_unknown" : (reconciliationLease ? "reconciliation_lease_lost" : "lease_lost");
+    const failureCategory = exhaustedCleanup ? FAILURE_CATEGORIES.TERMINAL : mustReconcile ? FAILURE_CATEGORIES.OUTCOME_UNKNOWN_RECONCILE : classifyAutomationFailure({ failureCode, deliveryStatus: row.status, provenNoEffect: true, endpointSemantics: automationActionWriteSemantics(row.actionType) });
     const safetySaga = mustPreserveRefollowSaga(row, failureCode) || isSfsCleanupDelivery(row);
-    const terminal = !mustReconcile && !safetySaga && row.attempts >= row.maxAttempts;
+    const terminal = exhaustedCleanup || (!mustReconcile && !safetySaga && row.attempts >= row.maxAttempts);
     const retryAt = new Date(now.getTime() + retryDelayMs(row.attempts || 1, failureCode));
     const nextStatus = mustReconcile ? "RECONCILE_REQUIRED" : (terminal ? "FAILED" : "RETRY_SCHEDULED");
     const nextResult = {
-      ...object(row.result), failureCode, failureCategory, outcomeState: mustReconcile ? "RECONCILE_REQUIRED" : "PROVEN_NO_EFFECT", leaseExpiredAt: now.toISOString(),
+      ...object(row.result), failureCode, failureCategory,
+      ...(exhaustedCleanup ? {relationshipRecovery:{phase:"EXHAUSTED",lastCause:"lease_lost"}} : {}),
+      outcomeState: mustReconcile ? "RECONCILE_REQUIRED" : "PROVEN_NO_EFFECT", leaseExpiredAt: now.toISOString(),
       ...(mustReconcile ? { reconciliationStartedAt: object(row.result).reconciliationStartedAt || row.writeCommitAt?.toISOString?.() || now.toISOString() } : {}),
       ...(row.actionType === "SEND_MESSAGE" && mustReconcile ? { phase: "send" } : {}),
     };
@@ -455,6 +459,7 @@ const ACTION_FAIR_CANDIDATES_SQL = `/* phase4_action_fairness */
       SELECT d.* FROM "AutomationDelivery" d
       WHERE d."agencyId"=$1 AND d."creatorId"=scope.id AND d."originKind"='AUTOMATION'
         AND d."status" IN ('QUEUED','RETRY_SCHEDULED','RECONCILE_REQUIRED')
+        AND d."failureCode" IS DISTINCT FROM 'FOLLOW_RELATIONSHIP_REFRESH_PENDING'
         AND d."actionType"=ANY($3::text[]) AND d."notBefore"<=($4::timestamptz AT TIME ZONE 'UTC') AND d."claimUntil" IS NULL
         AND NOT EXISTS (SELECT 1 FROM "AutomationDelivery" busy WHERE busy."agencyId"=d."agencyId" AND busy."creatorId"=d."creatorId"
           AND busy."id"<>d."id" AND busy."status" IN ('CLAIMED','RUNNING','COMMITTING','RECONCILE_REQUIRED'))
@@ -831,7 +836,7 @@ async function applySfsValidationTransition(delivery, validation, now = new Date
     const control = await getAutomationControlSnapshot({ agencyId: delivery.agencyId, creatorId: delivery.creatorId, db: tx });
     validation = await validateSfsDelivery({ delivery, control, now, db: tx });
     if (validation.ok !== false) return false;
-    const status = validation.terminal === true ? (validation.code === "already_unfollowed" ? "COMPLETED" : "SKIPPED") : "RETRY_SCHEDULED";
+    const status = validation.terminal === true ? "SKIPPED" : "RETRY_SCHEDULED";
     const retryAt = validation.retryAt || new Date(now.getTime() + 30_000);
     if (executionAccess?.userId) await lockDeliveryExecutionAccess({ db: tx, delivery, userId: executionAccess.userId });
     if (validation.code === "template_predecessor_pending" && ["CLAIMED","RUNNING"].includes(current.status)) {
@@ -841,7 +846,6 @@ async function applySfsValidationTransition(delivery, validation, now = new Date
       where: { id: delivery.id, status: { in: PRECOMMIT_EXECUTABLE_STATUSES }, leaseRevision: delivery.leaseRevision },
       data: {
         status,
-        ...(status === "COMPLETED" ? {result:{...object(delivery.result),code:validation.code,idempotent:true}} : {}),
         notBefore: status === "RETRY_SCHEDULED" ? retryAt : delivery.notBefore,
         failureCode: validation.code || "sfs_validation_failed",
         lastError: validation.code || "SFS validation failed",
@@ -855,9 +859,8 @@ async function applySfsValidationTransition(delivery, validation, now = new Date
     });
     if (!changed.count) return false;
     const latest = await tx.automationDelivery.findUnique({ where: { id: delivery.id } });
-    if (["COMPLETED", "SKIPPED"].includes(status)) {
-      if (status === "COMPLETED") await finalizeSfsSuccess({ delivery: latest, outcomeCode: validation.code, result: { idempotent: true }, db: tx, now });
-      else await finalizeSfsTerminal({ delivery: latest, status, failureCode: validation.code, db: tx });
+    if (status === "SKIPPED") {
+      await finalizeSfsTerminal({ delivery: latest, status, failureCode: validation.code, db: tx });
     }
     return true;
   }, { timeout: 30_000 });
@@ -885,6 +888,12 @@ async function claimActionDelivery({ userId, deviceId, leaseMs, actionTypes = ["
       try {
         control = await assertDeliveryControl(candidate);
       } catch {
+        continue;
+      }
+      if (isSfsCleanupDelivery(candidate) && candidate.attempts >= candidate.maxAttempts) {
+        // Old builds left over-budget cleanups in the ready queue. Select
+        // those rows to close them, never to grant an unbounded new lease.
+        await relation.stopLegacyCleanup(prisma,candidate,now);
         continue;
       }
       if (candidate.actionType === "FOLLOW_BACK") {
@@ -1784,10 +1793,18 @@ async function completeActionDelivery(input) {
     return { ok: true, duplicate: true, delivery };
   }
   const now = await dbAuthorityNow({db: prisma, fallbackNow: new Date()});
-  const clientResult = preserveBumpPotentialEffect(delivery, object(input.result));
+  const clientResult = preserveBumpPotentialEffect(delivery, relation.untrustedResult(object(input.result)));
   const effectTime = buildAutomationEffectTimeEvidence(delivery, clientResult, now);
   const result = preserveCommentSettlement(delivery, preserveMessageSettlement(delivery, sanitizeAutomationSettlementResult(clientResult, effectTime)));
   const outcomeCode = clean(input.outcomeCode, 120) || clean(result.code, 120) || null;
+  const preflightReceipt = relation.mandatory(delivery) && input.status !== "SKIPPED" &&
+    (String(outcomeCode).toLowerCase() === "already_unfollowed" || String(result.code).toLowerCase() === "already_unfollowed");
+  if (preflightReceipt) {
+    const proof = relation.evidence(delivery,result);
+    if (!proof) return failActionDelivery({ ...input, failureCode:relation.UNKNOWN,
+      result:{phase:"unfollow_preflight"}, error:relation.UNKNOWN });
+    result.relationshipProof = proof;
+  }
   // Preserve the accepted SFS outcome in the durable receipt used by cleanup
   // handoff and retirement, including clients that send outcomeCode separately.
   if(delivery.moduleKey===SFS_MODULE_KEY&&outcomeCode)result.code=outcomeCode.trim().toLowerCase();
@@ -1827,6 +1844,7 @@ async function completeActionDelivery(input) {
     const changed = await tx.automationDelivery.updateMany({
       where: {
         id: delivery.id,
+        ...(preflightReceipt ? {result:{equals:delivery.result}} : {}),
         // Preparing a send preserves the lease revision. Bind the outcome to
         // the observed write generation too, so a pre-commit result cannot
         // erase a capability minted while this request waited for its locks.
@@ -1894,33 +1912,45 @@ async function completeActionDelivery(input) {
 
 async function failActionDelivery(input) {
   const delivery = await requireLease({ ...input, allowCommittedSettlement: true });
-  const now = new Date();
-  const failureCode = clean(input.failureCode, 120) || "unknown";
-  const lastError = clean(input.error, 2000) || failureCode;
+  const now = await dbAuthorityNow({db:prisma,fallbackNow:new Date()});
+  const clientCode = clean(input.failureCode, 120) || "unknown";
+  // WAIT and EXHAUSTED are state-machine decisions, never client commands.
+  const requested = [relation.WAIT,relation.EXHAUSTED].includes(clientCode) ? "unknown" : clientCode;
+  if (delivery.actionType === UNFOLLOW_FAN_ACTION_TYPE && delivery.status === "RUNNING" &&
+      input.result?.phase === "unfollow_preflight" && input.result?.status === 404 && input.result?.endpointKey === "users.profile") {
+    // Legacy Follow clients sent an exact profile 404 to the failure route.
+    return completeActionDelivery({...input,status:"COMPLETED",outcomeCode:"already_unfollowed",
+      result:{code:"already_unfollowed",status:404,endpointKey:"users.profile",preflight:true,idempotent:true}});
+  }
+  const plan = relation.failurePlan(delivery,requested,now);
+  const failureCode = plan?.code || requested;
+  const lastError = plan?.code || clean(input.error, 2000) || failureCode;
   const reportedFailureCategory = normalizeFailureCategory(input.failureCategory);
-  const inputResult = preserveBumpPotentialEffect(delivery, object(input.result));
+  const inputResult = preserveBumpPotentialEffect(delivery, relation.untrustedResult(object(input.result)));
   const endpointSemantics = automationActionWriteSemantics(delivery.actionType);
   const idempotent = endpointSemantics === "IDEMPOTENT_WRITE";
   const reachedWire = delivery.status === "COMMITTING" || Boolean(delivery.writeCommitAt);
   // History absence is not provider acknowledgement of a failed POST. A
   // client readback flag must never release the immutable unknown send lane.
   const provenNoEffect = !reachedWire;
-  const failureCategory = reachedWire && !idempotent
+  const failureCategory = plan ? (plan.retryable ? FAILURE_CATEGORIES.DEFINITE_NO_WRITE_RETRYABLE : FAILURE_CATEGORIES.TERMINAL)
+    : reachedWire && !idempotent
     ? FAILURE_CATEGORIES.OUTCOME_UNKNOWN_RECONCILE
     : classifyAutomationFailure({
       failureCode, deliveryStatus: delivery.status, provenNoEffect, idempotent, endpointSemantics,
       writeReachedWire: reachedWire, outcomeState: reachedWire ? "ON_WIRE_UNKNOWN" : "PRE_WIRE_FAILURE",
       transportCode: inputResult.transportCode || inputResult.originalCode || null,
     });
-  const safetyRecovery = mustPreserveRefollowSaga(delivery, failureCode) || isSfsCleanupDelivery(delivery);
+  const safetyRecovery = mustPreserveRefollowSaga(delivery, failureCode);
   const reconcile = failureCategory === FAILURE_CATEGORIES.OUTCOME_UNKNOWN_RECONCILE;
   const categoryRetryable = SAFE_RETRY_CATEGORIES.includes(failureCategory) || reconcile;
-  const retryable = categoryRetryable && (reconcile || (object(delivery.result).stopAfterReconciliation !== true
+  const retryable = plan ? plan.retryable : categoryRetryable && (reconcile || (object(delivery.result).stopAfterReconciliation !== true
     && (safetyRecovery || delivery.attempts < delivery.maxAttempts)));
   const nextStatus = reconcile ? "RECONCILE_REQUIRED" : (retryable ? "RETRY_SCHEDULED" : "FAILED");
-  const nextNotBefore = (retryable || reconcile) ? new Date(now.getTime() + retryDelayMs(delivery.attempts, failureCode, input.retryAfterMs)) : delivery.notBefore;
+  const nextNotBefore = (retryable || reconcile) ? new Date(now.getTime() + (plan?.delay ?? retryDelayMs(delivery.attempts, failureCode, input.retryAfterMs))) : delivery.notBefore;
   const result = preserveCommentSettlement(delivery, preserveMessageSettlement(delivery, {
     ...object(delivery.result), ...inputResult,
+    ...(plan ? {relationshipRecovery:plan.state} : {}),
     reportedEndpointSemantics: inputResult.endpointSemantics || null, reportedIdempotent: inputResult.idempotent === true, reportedProvenNoEffect: inputResult.provenNoEffect === true,
     endpointSemantics, writeReachedWire: reachedWire, provenNoEffect, failureCode, failureCategory, reportedFailureCategory,
     outcomeState: reconcile ? "RECONCILE_REQUIRED" : (provenNoEffect ? "PROVEN_NO_EFFECT" : "TERMINAL"),
@@ -1935,6 +1965,7 @@ async function failActionDelivery(input) {
       where: { id: delivery.id, status: delivery.status, writeCommitRevision: delivery.writeCommitRevision, claimedByDeviceId: input.deviceId, leaseTokenHash: hashToken(input.leaseToken), leaseRevision: input.leaseRevision },
       data: {
         status: nextStatus, failureCode, failureCategory, reportedFailureCategory, lastError, result, notBefore: nextNotBefore,
+        ...(plan?.refund ? {attempts:Math.max(0,delivery.attempts-1)} : {}),
         finishedAt: retryable || reconcile ? null : now, claimedByDeviceId: null, claimedAt: null, claimUntil: null, leaseTokenHash: null,
         leaseRevision: { increment: 1 }, lastCheckedAt: now,
       },
@@ -1965,6 +1996,14 @@ async function failActionDelivery(input) {
     }
     return current;
   }, { timeout: 30_000 });
+  if (plan?.code === relation.WAIT) {
+    // The durable marker is also the retry path after a process or DB interruption.
+    await relation.recoverOne(prisma,updated,now);
+    const current=await prisma.automationDelivery.findUnique({where:{id:updated.id}});
+    const pending = ["QUEUED","RETRY_SCHEDULED"].includes(current.status);
+    return {ok:true,retryable:pending,retryAt:pending ? current.notBefore : null,
+      failureCategory:current.failureCategory,delivery:current};
+  }
   return { ok: true, retryable, retryAt: (retryable || reconcile) ? nextNotBefore : null, failureCategory, delivery: updated };
 }
 
@@ -2149,7 +2188,7 @@ async function retryActionDelivery({ agencyId, actorUserId, deliveryId, db = pri
   if (delivery.moduleKey === SFS_MODULE_KEY) {
     const validation = await validateSfsDelivery({ delivery, control, now: retryAt, db });
     if (validation.refreshRequired === true) await refresh(validation);
-    if (validation.ok === false && validation.terminal === true && !["already_unfollowed", "already_followed"].includes(validation.code)) {
+    if (validation.ok === false && validation.terminal === true && validation.code !== "already_followed") {
       throw unsafeRetry(validation.code || "validation_failed", `SFS delivery is no longer valid: ${validation.code || "validation_failed"}`);
     }
     if (validation.ok === false && validation.code === "already_followed") {
@@ -2233,7 +2272,8 @@ async function retryActionDelivery({ agencyId, actorUserId, deliveryId, db = pri
         claimUntil: null,
         leaseTokenHash: null,
         leaseRevision: { increment: 1 },
-        result: { ...object(delivery.result), retriedAt: retryAt.toISOString() },
+        result: { ...relation.untrustedResult(object(delivery.result)), retriedAt: retryAt.toISOString(),
+          ...(relation.mandatory(delivery) && delivery.result?.relationshipRecovery ? {relationshipRecovery:{phase:"READ",reads:0}} : {}) },
       },
     });
     if (!changed.count) throw expectedRetry ? retryConflict() : new ActionDeliveryError("DELIVERY_CHANGED", "Delivery changed before retry");
@@ -2243,8 +2283,13 @@ async function retryActionDelivery({ agencyId, actorUserId, deliveryId, db = pri
       if (!prepared?.changed) throw unsafeRetry("bump_episode_superseded", "Bump fan state no longer permits retry");
     }
     if (latest?.moduleKey === "likes") await prepareLikeRetry({ delivery: latest, db: tx });
-    if (latest?.moduleKey === FOLLOW_AUTOMATION_MODULE_KEY) await prepareFollowAutomationRetry({ delivery: latest, db: tx });
-    if (latest?.moduleKey === SFS_MODULE_KEY) await prepareSfsRetry({ delivery: latest, db: tx });
+    if (latest?.moduleKey === FOLLOW_AUTOMATION_MODULE_KEY || latest?.moduleKey === SFS_MODULE_KEY) {
+      const prepare = latest.moduleKey === SFS_MODULE_KEY ? prepareSfsRetry : prepareFollowAutomationRetry;
+      const owner = await prepare({delivery:latest,db:tx});
+      if (relation.mayClose(delivery) && !(owner?.changed || owner?.count)) {
+        throw unsafeRetry("stale_candidate","The original relationship step no longer owns that candidate");
+      }
+    }
     await updateModuleCandidateProgress(latest, "QUEUED", null, tx);
     if (deferredRefresh) await scheduleValidationFanRefresh(delivery, deferredRefresh, "retry", tx);
     return latest;
@@ -2260,8 +2305,9 @@ async function cancelActionDelivery({ agencyId, actorUserId, deliveryId, reason 
   if (delivery.status === "COMMITTING" || deliveryRequiresReconciliation(delivery)) {
     throw new ActionDeliveryError("DELIVERY_COMMIT_IN_FLIGHT", "Committed write must settle or reconcile before cancellation");
   }
-  if (TERMINAL_STATUSES.includes(delivery.status)) return { ok: true, duplicate: true, delivery };
-  if (isSfsCleanupDelivery(delivery)) {
+  const closeExhausted = relation.mayClose(delivery);
+  if (TERMINAL_STATUSES.includes(delivery.status) && !closeExhausted) return { ok: true, duplicate: true, delivery };
+  if (isSfsCleanupDelivery(delivery) && !closeExhausted) {
     throw new ActionDeliveryError("UNSAFE_SFS_CLEANUP_CANCEL", "An SFS safety unfollow cannot be canceled");
   }
   if (delivery.moduleKey === FOLLOW_AUTOMATION_MODULE_KEY && delivery.actionType === FOLLOW_FAN_ACTION_TYPE) {

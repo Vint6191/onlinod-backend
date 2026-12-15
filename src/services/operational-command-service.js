@@ -342,7 +342,7 @@ async function applyObserved(db, agencyId, creatorId, userId, p, commandId, obse
         where: { agencyId, creatorId, id: input.deliveryId, originKind: "AUTOMATION" },
       });
       if (!row) throw fail("DELIVERY_NOT_FOUND", "Delivery not found", 404);
-      const terminalCancel = p.operation === "cancel" && ["COMPLETED","SKIPPED","FAILED","CANCELED"].includes(row.status);
+      const terminalCancel = p.operation === "cancel" && !require("./unfollow-relationship-recovery").mayClose(row) && ["COMPLETED","SKIPPED","FAILED","CANCELED"].includes(row.status);
       if (!terminalCancel && ((input.expectedLeaseRevision != null && row.leaseRevision !== input.expectedLeaseRevision) ||
           (input.expectedGeneration != null && row.generation !== input.expectedGeneration))) throw versionConflict(p.family, observed);
       value = await owner[

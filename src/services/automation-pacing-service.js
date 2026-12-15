@@ -55,7 +55,13 @@ async function latestPlanned({ db, scope, now, deferred, recovery }) {
     where: {
       ...scope, status: { in: ACTIVE_WRITE_STATUSES },
       OR: [{ actionType: { not: "DELETE_MESSAGE" } }, { notBefore: { lte: now } }],
-      AND: [{ OR: [{ actionType: { not: "SFS_UNFOLLOW_TARGET" } }, { notBefore: { lte: now } }] }],
+      AND: [
+        { OR: [{ actionType: { not: "SFS_UNFOLLOW_TARGET" } }, { notBefore: { lte: now } }] },
+        // A pending profile read has no write slot. On re-entry the action is
+        // checked against actual prior writes at both claim and commit.
+        { OR: [{ status:{not:"RETRY_SCHEDULED"} },{ failureCode:null },
+          { failureCode:{notIn:["FOLLOW_RELATIONSHIP_REFRESH_PENDING","FOLLOW_RELATIONSHIP_UNKNOWN"]} }] },
+      ],
     },
     orderBy: [{ notBefore: "desc" }, { createdAt: "desc" }, { id: "desc" }],
     select: { id: true, actionType: true, status: true, notBefore: true, claimedAt: true, payload: true },

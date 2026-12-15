@@ -317,6 +317,9 @@ async function withFanRefreshAdmission(input, work, reuseDemand = false) {
   if (!creatorId) throw Object.assign(new Error("FAN_DATA_REFRESH_SCOPE_REQUIRED"), { code: "FAN_DATA_REFRESH_SCOPE_REQUIRED", status: 400 });
   return runDbTransaction(db, async tx => {
     if (currentCommitContext()?.isolationLevel === "RepeatableRead") throw Object.assign(new Error("FAN_DATA_ADMISSION_ISOLATION_UNSUPPORTED"), { code: "FAN_DATA_ADMISSION_ISOLATION_UNSUPPORTED" });
+    if (!await require("./fan-refresh-retirement-service").lockRefreshCreator(tx, creatorId, input.agencyId || identity?.agencyId)) {
+      throw Object.assign(new Error("CREATOR_RETIRED"), { code: "CREATOR_RETIRED", status: 409 });
+    }
     // Recheck current state after acquiring the global scheduling lock. Keeping
     // the count and write in this transaction makes the limit cross-worker.
     await lockDbAdvisoryXact({ db: tx, key: FAN_DATA_REFRESH_SCHEDULE_LOCK_KEY });
@@ -345,6 +348,7 @@ async function withFanRefreshAdmission(input, work, reuseDemand = false) {
           maxPendingGlobal: FAN_DATA_REFRESH_MAX_PENDING_JOBS, maxPendingCreator: FAN_DATA_REFRESH_MAX_PENDING_JOBS_PER_CREATOR },
       });
     }
+    if (!replayCreate && !alreadyPending) await require("./fan-refresh-retirement-service").publishRefreshWrite(tx, creatorId);
     return work({ ...input, ...(identity && !input.job ? { job: identity } : {}), db: tx, params: { ...params, fanIds: ids } });
   });
 }

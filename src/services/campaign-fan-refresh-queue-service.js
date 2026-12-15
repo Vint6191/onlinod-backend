@@ -2,6 +2,7 @@
 const { runDbTransaction } = require("./db-transaction-service");
 
 
+const { lockRefreshCreator, publishRefreshWrite } = require("./fan-refresh-retirement-service");
 const crypto = require("node:crypto");
 const { CAMPAIGN_FAN_VALUE_FRESHNESS_MS, COLLECTION_FUTURE_SKEW_TOLERANCE_MS } = require("./analytics-freshness-policy");
 const { dbAuthorityNow } = require("./db-time-authority-service");
@@ -91,6 +92,10 @@ async function signalCampaignFanRefreshPromotion({ db, agencyId, creatorId, dueA
   const signalReason = clean(reason, 64) || "QUEUED_DEBT";
   if (!scopedCreatorId || !scopedAgencyId) return { signaled: false, reason: "scope_required" };
 
+  if (db?.fanConsumerCursor && typeof db.$transaction === "function") {
+    return runDbTransaction(db, tx => signalCampaignFanRefreshPromotion({ db: tx, agencyId, creatorId, dueAt, reason }));
+  }
+
   // Production PostgreSQL must merge concurrent signals atomically. A previous
   // read -> JS LEAST -> Prisma upsert sequence could overwrite an earlier dueAt
   // with a later one, and it gave a claimed worker no causal evidence that new
@@ -100,7 +105,10 @@ async function signalCampaignFanRefreshPromotion({ db, agencyId, creatorId, dueA
     const rows = await db.$queryRawUnsafe(`
       INSERT INTO "CampaignFanRefreshPromotionSignal" (
         "id","agencyId","creatorId","dueAt","reason","revision","attempts","createdAt","updatedAt"
-      ) VALUES ($1,$2,$3,$4,$5,1,0,NOW(),NOW())
+      ) SELECT $1,$2,$3,$4,$5,1,0,NOW(),NOW()
+        FROM "CreatorAccount" c JOIN "Agency" a ON a.id=c."agencyId"
+        WHERE c.id=$3 AND c."agencyId"=$2 AND c."deletedAt" IS NULL AND a."deletedAt" IS NULL
+        FOR KEY SHARE OF c
       ON CONFLICT ("creatorId") DO UPDATE SET
         "agencyId" = EXCLUDED."agencyId",
         "dueAt" = LEAST("CampaignFanRefreshPromotionSignal"."dueAt", EXCLUDED."dueAt"),
@@ -111,6 +119,8 @@ async function signalCampaignFanRefreshPromotion({ db, agencyId, creatorId, dueA
       RETURNING "dueAt", "revision"
     `, campaignPromotionSignalId(scopedCreatorId), scopedAgencyId, scopedCreatorId, effectiveDueAt, signalReason);
     const row = Array.isArray(rows) ? rows[0] || null : null;
+    if (!row) return { signaled: false, reason: "creator_retired" };
+    await publishRefreshWrite(db, scopedCreatorId);
     return { signaled: true, dueAt: asDate(row?.dueAt) || effectiveDueAt, revision: Number(row?.revision || 0) || null };
   }
 
@@ -118,6 +128,7 @@ async function signalCampaignFanRefreshPromotion({ db, agencyId, creatorId, dueA
   // semantic tests/in-memory adapters may not. Keep behavior functional there,
   // but do not treat this branch as the concurrency authority proof.
   if (db?.campaignFanRefreshPromotionSignal?.upsert) {
+    if (!await lockRefreshCreator(db, scopedCreatorId, scopedAgencyId)) return { signaled: false, reason: "creator_retired" };
     const existing = await db.campaignFanRefreshPromotionSignal.findUnique?.({ where: { creatorId: scopedCreatorId } });
     const nextDueAt = existing?.dueAt && asDate(existing.dueAt) && asDate(existing.dueAt) < effectiveDueAt ? asDate(existing.dueAt) : effectiveDueAt;
     const row = await db.campaignFanRefreshPromotionSignal.upsert({
@@ -986,6 +997,7 @@ async function recoverFailedCampaignFanRefreshDemands({ db, now = null, creatorI
       }), { maxWait: 30_000, timeout: 60_000 });
     }
     if (!_campaignLockHeld) await acquireCampaignTransactionLock(db, scopedCreatorId);
+    if (!await lockRefreshCreator(db, scopedCreatorId)) return { recovered: 0, requeuedWork: 0, reason: "creator_retired" };
     return recoverFailedCampaignFanRefreshDemandsSetBased({ db, now, creatorId: scopedCreatorId, force, maxDemands });
   }
   const effectiveNow = asDate(now) || await dbAuthorityNow({ db, fallbackNow: new Date() });
@@ -1029,6 +1041,7 @@ async function repairFailedCampaignFanRefreshDemands({ db, creatorId, now = null
   if (!scopedCreatorId) return { recovered: 0, requeuedWork: 0, reason: "creator_required" };
   const work = async (tx) => {
     await acquireCampaignTransactionLock(tx, scopedCreatorId);
+    if (!await lockRefreshCreator(tx, scopedCreatorId)) return { recovered: 0, requeuedWork: 0, promotedJobs: 0, promotedFans: 0, promotionSignaled: false, reason: "creator_retired" };
     const repaired = await recoverFailedCampaignFanRefreshDemands({
       db: tx, creatorId: scopedCreatorId, now, force: true, maxDemands,
       _transactionWrapped: true, _campaignLockHeld: true,
@@ -1080,9 +1093,10 @@ async function advanceCampaignFanRefreshDemandsSetBased({ db, agencyId, creatorI
     ), demand_update AS (
       UPDATE "CreatorFanRefreshDemand" d
       SET "agencyId" = $3,
-          "requestedFreshnessCutoffAt" = GREATEST(d."requestedFreshnessCutoffAt", $4),
+          "requestedFreshnessCutoffAt" = CASE WHEN d."status"='CANCELLED' THEN $4 ELSE GREATEST(d."requestedFreshnessCutoffAt", $4) END,
+          "lastOutcome" = CASE WHEN d."status"='CANCELLED' THEN NULL ELSE d."lastOutcome" END,
           "requestedRevision" = CASE
-            WHEN d."requestedFreshnessCutoffAt" < $4 THEN d."requestedRevision" + 1
+            WHEN d."status"='CANCELLED' OR d."requestedFreshnessCutoffAt" < $4 THEN d."requestedRevision" + 1
             ELSE d."requestedRevision"
           END,
           "status" = CASE WHEN d."status"='FAILED' THEN 'FAILED' ELSE 'QUEUED' END,
@@ -1184,6 +1198,7 @@ async function scheduleDemandRefreshJob({ db, job, demands, scheduledAt, planner
   const creatorId = clean(job?.creatorId, 180);
   const agencyId = clean(job?.agencyId, 180);
   if (!creatorId || !agencyId) throw new Error("CAMPAIGN_FAN_REFRESH_DEMAND_JOB_SCOPE_INVALID");
+  if (!await lockRefreshCreator(db, creatorId, agencyId)) return null;
   const revisions = rows.map((row) => `${row.fanId}:${row.revision}`).sort();
   const fanSetHash = crypto.createHash("sha256").update(revisions.join("\n")).digest("hex").slice(0, 24);
   const setBasedBinding = supportsSetBasedCampaignFanRefreshQueue(db);
@@ -1280,6 +1295,9 @@ async function enqueueUniqueCampaignFanRefreshes({ db, job, scanRunId, scanStart
   }
   if (!_campaignLockHeld) await acquireCampaignTransactionLock(db, creatorId);
 
+  if (!await lockRefreshCreator(db, creatorId, agencyId)) {
+    return { expected: 0, alreadyFresh: 0, queued: 0, scheduled: 0, coalesced: 0, fanIds: [], reason: "creator_retired" };
+  }
   const params = job?.params && typeof job.params === "object" && !Array.isArray(job.params) ? job.params : {};
   const coverageAuthority = {
     delegated: Number(params.campaignFreshnessCoverageVersion || 0) >= 1 || Boolean(clean(collectorVersion, 80)),
@@ -1331,6 +1349,7 @@ async function enqueueUniqueCampaignFanRefreshes({ db, job, scanRunId, scanStart
   const needsJob = [];
   const demandRows = new Map();
   if (stale.length) {
+    await publishRefreshWrite(db, creatorId);
     // Establish the unique creator/fan demand without relying on a recoverable
     // unique-violation inside the surrounding PostgreSQL transaction.
     if (typeof db.creatorFanRefreshDemand?.createMany !== "function") {
@@ -1376,14 +1395,15 @@ async function enqueueUniqueCampaignFanRefreshes({ db, job, scanRunId, scanStart
         const existing = demandByFan.get(row.onlyFansUserId);
         if (!existing?.id) throw new Error("CAMPAIGN_FAN_REFRESH_DEMAND_CREATE_FAILED");
         const currentCutoff = asDate(existing.requestedFreshnessCutoffAt);
-        const raisesTarget = !currentCutoff || cutoff.getTime() > currentCutoff.getTime();
+        const raisesTarget = existing.status === "CANCELLED" || !currentCutoff || cutoff.getTime() > currentCutoff.getTime();
         const revision = Math.max(1, Number(existing.requestedRevision || 1)) + (raisesTarget ? 1 : 0);
         const active = Boolean(existing.activeRefreshJobId && ACTIVE_JOB_STATUSES.has(String(existing?.activeRefreshJob?.status || "")));
         const demand = await db.creatorFanRefreshDemand.update({
           where: { id: existing.id },
           data: {
             agencyId, creatorId, onlyFansUserId: row.onlyFansUserId,
-            requestedFreshnessCutoffAt: maxDate(existing.requestedFreshnessCutoffAt, cutoff) || cutoff,
+            requestedFreshnessCutoffAt: existing.status === "CANCELLED" ? cutoff : maxDate(existing.requestedFreshnessCutoffAt, cutoff) || cutoff,
+            ...(existing.status === "CANCELLED" ? { lastOutcome: null } : {}),
             requestedRevision: revision,
             status: existing.status === DEMAND_STATUS.FAILED ? DEMAND_STATUS.FAILED : DEMAND_STATUS.QUEUED,
             lastRequestedAt: scheduledAt,
@@ -1468,6 +1488,7 @@ async function promoteQueuedCampaignFanRefreshDemands({ db, creatorId, now = nul
   }
   if (!db?.creatorFanRefreshDemand?.findMany || !db?.jobInstance) return { promotedJobs: 0, promotedFans: 0, reason: "adapter_unsupported" };
   if (!_campaignLockHeld) await acquireCampaignTransactionLock(db, scopedCreatorId);
+  if (!await lockRefreshCreator(db, scopedCreatorId)) return { promotedJobs: 0, promotedFans: 0, reason: "creator_retired" };
   const effectiveNow = asDate(now) || await dbAuthorityNow({ db, fallbackNow: new Date() });
   const limit = Math.max(1, Math.min(16, Number(maxJobs) || 4));
   // Literal eligibility predicates retain the partial-index plan even after
@@ -1527,7 +1548,9 @@ async function claimCampaignFanRefreshPromotionSignal({ db, now = new Date() } =
       WITH candidate AS (
         SELECT s."id"
         FROM "CampaignFanRefreshPromotionSignal" s
-        WHERE s."dueAt" <= $1
+        JOIN "CreatorAccount" c ON c.id=s."creatorId" AND c."agencyId"=s."agencyId"
+        JOIN "Agency" a ON a.id=c."agencyId"
+        WHERE c."deletedAt" IS NULL AND a."deletedAt" IS NULL AND s."dueAt" <= $1
           AND COALESCE(s."claimUntil", '-infinity'::timestamp) <= $1
         ORDER BY s."dueAt" ASC, s."creatorId" ASC
         FOR UPDATE OF s SKIP LOCKED
@@ -1626,6 +1649,7 @@ async function runCampaignFanRefreshPromotionMaintenance({
         // The signal token itself is revalidated against PostgreSQL time only after
         // creator authority is held; every final signal mutation is token-guarded.
         await acquireCampaignTransactionLock(tx, creatorId);
+        if (!await lockRefreshCreator(tx, creatorId, agencyId)) return { stale: true };
         const authorityNow = await dbAuthorityNow({ db: tx, fallbackNow });
         const [current] = await tx.$queryRawUnsafe(`SELECT * FROM "CampaignFanRefreshPromotionSignal"
           WHERE "id"=$1 AND "claimToken"=$2 AND "claimUntil">"phase3_utc_timestamp"($3::timestamptz) AND "revision"=$4`,

@@ -7,6 +7,7 @@ const { withoutMarker } = require("./automation-result-filters");
 
 const leased = ["CLAIMED", "RUNNING", "COMMITTING"];
 const pending = ["QUEUED", "RETRY_SCHEDULED"];
+const relationshipWait = "FOLLOW_RELATIONSHIP_REFRESH_PENDING";
 const serverTime = db => dbAuthorityNow({db, fallbackNow: new Date()});
 const time = value => value ? new Date(value).getTime() : NaN;
 
@@ -47,6 +48,12 @@ function deliveryPresentation(row, now) {
   if (inFlight) return live
     ? make("RUNNING",row.status === "COMMITTING" ? "write_in_progress" : "lease_active",row.claimUntil,"lease")
     : make("WAITING","lease_expired");
+  // This notBefore is the next maintenance poll. It never grants a worker
+  // permission to claim. Keep the queue, module count and history in sync.
+  if (pending.includes(row.status) && code === relationshipWait) {
+    const end = time(row.result?.relationshipRecovery?.deadline);
+    return end > 0 ? make("WAITING", code, end, "reconciliation") : make("WAITING", code);
+  }
   if (pending.includes(row.status)) return time(row.notBefore) > +now
     ? make("WAITING",waitingReason(row),row.notBefore,"wait") : make("QUEUED");
   return Object.hasOwn(AUTOMATION_STATUS_LABELS,row.status) ? make(row.status,code) : make("UNRECOGNIZED",row.status);
@@ -62,8 +69,10 @@ function queueStateWhere(status, now) {
     withoutMarker("outcomeState","RECONCILE_REQUIRED")]};
   switch (status) {
     case "RUNNING": return {AND:[active,{OR:[normal,{status:"COMMITTING"}]}]};
-    case "WAITING": return {OR:[{status:{in:pending},notBefore:{gt:now}},{AND:[expired,normal]}]};
-    case "QUEUED": return {status:{in:pending},notBefore:{lte:now}};
+    case "WAITING": return {OR:[{status:{in:pending},OR:[{notBefore:{gt:now}},{failureCode:relationshipWait}]},
+      {AND:[expired,normal]}]};
+    case "QUEUED": return {status:{in:pending},notBefore:{lte:now},
+      OR:[{failureCode:null},{failureCode:{not:relationshipWait}}]};
     case "RECONCILE_REQUIRED": return {OR:[{status},{AND:[{status:"COMMITTING"},expired]},
       {AND:[{status:{in:["CLAIMED","RUNNING"]}},unresolvedDeliveryWhere()]}]};
     default: return {status};

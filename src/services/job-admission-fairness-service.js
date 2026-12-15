@@ -110,6 +110,7 @@ async function activeTurn(db,{kind,candidate,live,limit,perCreator=1,initialLimi
               OR coalesce(m."assignedCreators"->'creatorIds',m."assignedCreators"->'ids') ? b."creatorId")
             AND b."agencyId"=j."agencyId" AND b."creatorId"=j."creatorId"
             AND a."deletedAt" IS NULL AND a.status='READY'
+            AND EXISTS (SELECT 1 FROM "Agency" org WHERE org.id=a."agencyId" AND org."deletedAt" IS NULL)
             AND b.status='ACTIVE' AND b."sessionReadReady"
             AND b."lastSeenAt" BETWEEN c.at - $6::int * interval '1 millisecond' AND c.at + $7::int * interval '1 millisecond'
             AND d."lastSeenAt" BETWEEN c.at - interval '5 minutes' AND c.at + $7::int * interval '1 millisecond'

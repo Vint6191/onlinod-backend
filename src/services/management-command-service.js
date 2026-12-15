@@ -365,11 +365,11 @@ async function executeManagementCommand({ db, agencyId, userId, actorMember, dev
       }
       return { ok: true, commandId: c.commandId, action: c.action, replayed: false, resultUnavailable: false, result };
     },
-    // Only reviewed database-only planning controls may replay a known rolled
-    // back serialization conflict. The whole authority/expectedRevision check,
-    // audit and receipt run again; the original intent is never rewritten.
-    // Job/control hints are emitted by the commit kernel only after success.
-    { profile: "SECRET_WRITE", authority: { kind: "MANAGEMENT_COMMAND", agencyId, userId }, maxAttempts: replayablePlanningControl ? 3 : 1 }
+    // Planning controls and creator retirement are database-only. If the
+    // refresh writer fence rejects a stale Serializable snapshot, rerun the
+    // complete command, including the original expectedUpdatedAt, permissions,
+    // lifecycle checks, audit and receipt. Hints wait for a successful commit.
+    { profile: "SECRET_WRITE", authority: { kind: "MANAGEMENT_COMMAND", agencyId, userId }, maxAttempts: replayablePlanningControl || (!cancel && c.action === "creator.retire") ? 3 : 1 }
   );
 }
 module.exports = { executeManagementCommand };

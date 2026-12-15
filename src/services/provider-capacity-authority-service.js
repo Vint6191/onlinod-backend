@@ -30,8 +30,10 @@ async function fanDataRefreshClaimAvailable(db, creatorId, candidate = null) {
       EXISTS (SELECT 1 FROM "JobCapacityTurn" WHERE kind='fan-wait' AND "agencyId"=$2::text
         AND "lastGrantAt" > (clock_timestamp() AT TIME ZONE 'UTC') - interval '60 seconds') AS signaled,
       min("leaseUntil") FILTER (WHERE "creatorId"=$1) AS "creatorExpiry"
-    FROM "JobInstance"
+    FROM "JobInstance" j
     WHERE "jobKey" = 'fan_data_point_refresh'
+      AND EXISTS (SELECT 1 FROM "CreatorAccount" c JOIN "Agency" a ON a.id=c."agencyId"
+        WHERE c.id=j."creatorId" AND c."agencyId"=j."agencyId" AND c."deletedAt" IS NULL AND a."deletedAt" IS NULL)
       AND "status" = 'CLAIMED'
       AND "leaseUntil" > (SELECT clock_timestamp() AT TIME ZONE 'UTC')
   `, scopedCreatorId, candidate?.agencyId || null);

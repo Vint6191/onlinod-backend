@@ -13,10 +13,23 @@ function clean(value, max = 240) {
   const text = String(value ?? "").trim();
   return text ? text.slice(0, max) : null;
 }
+const { parseFanDate } = require("./fan-date");
 function isoOrNull(value) {
-  if (!value) return null;
-  const date = value instanceof Date ? value : new Date(value);
-  return Number.isFinite(date.getTime()) ? date.toISOString() : null;
+  return parseFanDate(value)?.toISOString() ?? null;
+}
+
+// Missing or malformed timing is different from a legacy provider event.
+// Never downgrade a packet carrying partial timing into a legacy event.
+function presenceTiming(event) {
+  const { presenceRunId, presenceSequence, receivedAge } = event;
+  if (!["receivedAt", "receivedAge", "presenceRunId", "presenceSequence"].some(key => Object.hasOwn(event, key))) {
+    return { createdAt: isoOrNull(event.createdAt) };
+  }
+  if (typeof presenceRunId !== "string" || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(presenceRunId)
+    || !Number.isSafeInteger(presenceSequence) || presenceSequence <= 0
+    || !Number.isSafeInteger(receivedAge) || receivedAge < 0) return null;
+  // The Desktop receivedAt is diagnostic only. No local timestamp is used.
+  return { presenceRunId, presenceSequence, receivedAge };
 }
 function idList(value, maxItems = 5_000) {
   const source = Array.isArray(value) ? value : [];
@@ -64,13 +77,9 @@ function sanitizeAutomationRuntimeEvent(raw) {
 
   if (type === "presence_online") {
     const fanIds = idList(event.fanIds || event.onlineIds);
-    if (!fanIds.length) return null;
-    return compact({
-      type,
-      source,
-      fanIds,
-      createdAt: isoOrNull(event.createdAt || event.ts),
-    });
+    const timing = presenceTiming(event);
+    if (!fanIds.length || !timing) return null;
+    return compact({ type, source, fanIds, ...timing });
   }
 
   if (type === "chat_message_received") {
@@ -112,6 +121,7 @@ function sanitizeAutomationRuntimeEvents(events, maxItems = 500) {
 
 module.exports = {
   SUPPORTED_RUNTIME_EVENT_TYPES,
+  presenceTiming,
   sanitizeAutomationRuntimeEvent,
   sanitizeAutomationRuntimeEvents,
 };

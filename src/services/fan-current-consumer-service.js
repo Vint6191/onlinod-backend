@@ -333,7 +333,10 @@ function refollowRefreshRequired(code, refreshFields, freshnessClass = FAN_CURRE
 }
 
 function evaluateRefollowCurrent(candidate, current, settings, now = new Date(), options = {}) {
-  const requiredFields = refollowRequiredFields(current);
+  // A bounded reread of a previously admitted action must be allowed to
+  // collect the missing edge. Physical writes still require that exact edge.
+  const readOnly = options.relationshipReread === true;
+  const requiredFields = refollowRequiredFields(current).filter(key => !readOnly || key !== "creatorFollowsFan");
   const freshness = classifyRelationshipFreshness(current, { now, ...(options.freshnessPolicy || {}), requiredFields });
   const rel = relationship(current);
   if (!rel || freshness.refreshRequired === true) {
@@ -352,7 +355,7 @@ function evaluateRefollowCurrent(candidate, current, settings, now = new Date(),
   }
   // The creator-follow edge is only required when the fan is currently expired.
   // A returned/active fan is already terminally ineligible for a new UNFOLLOW cycle.
-  if (rel.fanSubscriptionActive === false && (rel.creatorFollowsFan === null || rel.creatorFollowsFan === undefined)) {
+  if (!readOnly && rel.fanSubscriptionActive === false && (rel.creatorFollowsFan === null || rel.creatorFollowsFan === undefined)) {
     return refollowRefreshRequired(
       "creator_follow_state_unknown",
       ["creatorFollowsFan"],
@@ -375,7 +378,7 @@ function evaluateRefollowCurrent(candidate, current, settings, now = new Date(),
   }
   const decision = refollowDecisionCandidate(candidate, current, options);
   if (!decision) return refollowRefreshRequired("fan_current_unknown", ["fanSubscriptionActive", "creatorFollowsFan"]);
-  return evaluateRefollowCandidate(decision, settings, now);
+  return evaluateRefollowCandidate(decision, settings, now, { relationshipReread: readOnly });
 }
 
 

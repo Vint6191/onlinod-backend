@@ -12,7 +12,7 @@ const { directoryDiscoveryDeadline } = require("./analytics-observation-time");
 const { ID, GENERATION, assertCapacityProjectionCatalog } = require("./provider-capacity-catalog-contract");
 const SOURCE = Object.freeze({
   directory: { table: "CreatorCampaignCollectionState", columns: '"id","creatorId","baselineVerifiedAt","campaignDirectoryDiscoveryRequestedRevision","campaignDirectoryDiscoveryCompletedRevision","campaignDirectoryDiscoveryDueAt","campaignDirectoryCampaignCount","campaignDirectoryVerifiedAt","campaignDirectoryRequestedAt"' },
-  fan: { table: "CreatorFanRefreshDemand", columns: '"id","creatorId","requestedRevision","satisfiedRevision","lastRequestedAt"' },
+  fan: { table: "CreatorFanRefreshDemand", columns: '"id","creatorId","status","requestedRevision","satisfiedRevision","lastRequestedAt"' },
   job: { table: "JobInstance", columns: '"id","creatorId","jobKey","status","scheduledAt"' },
 });
 const OTHER_KEYS = CLAIMABLE_DESKTOP_JOB_KEYS.filter((key) => !["fetch_campaigns", "fan_data_point_refresh"].includes(key));
@@ -39,7 +39,7 @@ function contributionFor(kind, row, now) {
     return c;
   }
   if (kind === "fan") {
-    if (integer(row.requestedRevision) <= integer(row.satisfiedRevision)) return null;
+    if (row.status === "CANCELLED" || integer(row.requestedRevision) <= integer(row.satisfiedRevision)) return null;
     c.itemCount = 1n; c.oldestAt = date(row.lastRequestedAt); return c;
   }
   if (kind !== "job") throw failure("CAPACITY_SOURCE_KIND_INVALID");
@@ -105,7 +105,13 @@ async function repairDirty(db, now, size) {
     if (!ids.length) continue;
     // Dirty keys are locked until commit. A concurrent canonical mutation waits
     // at its trigger, then recreates its key after our delete; no lost wakeup.
-    const rows = await db.$queryRawUnsafe(`SELECT ${source.columns} FROM "${source.table}" WHERE "id"=ANY($1::text[])`, ids);
+    // Rebuild only the dirty keys. Legacy refresh rows can still exist on a
+    // retired creator until the one-shot repair reaches that creator.
+    const live = `EXISTS (SELECT 1 FROM "CreatorAccount" c JOIN "Agency" a ON a.id=c."agencyId"
+      WHERE c.id=x."creatorId" AND c."agencyId"=x."agencyId" AND c."deletedAt" IS NULL AND a."deletedAt" IS NULL)`;
+    const filter = kind === "fan" ? ` AND ${live}`
+      : kind === "job" ? ` AND (x."jobKey"<>'fan_data_point_refresh' OR ${live})` : "";
+    const rows = await db.$queryRawUnsafe(`SELECT ${source.columns} FROM "${source.table}" x WHERE "id"=ANY($1::text[])${filter}`, ids);
     const before = await db.$queryRawUnsafe(`SELECT * FROM "ProviderCapacityContribution" WHERE "kind"=$1 AND "sourceId"=ANY($2::text[])`, kind, ids);
     const after = rows.map((row) => contributionFor(kind, row, now)).filter(Boolean);
     const deltas = bucketDeltas(before, after);

@@ -623,7 +623,8 @@ async function validateSfsDelivery({ delivery, control, now = new Date(), db = p
   if (!candidate) return { ok: false, terminal: true, code: "invalid_target" };
   if (candidate.generation !== delivery.generation) return { ok: false, terminal: true, code: "stale_candidate" };
   if (isSfsCleanupDelivery(delivery)) {
-    if (candidate.completedAt || candidate.state === "COMPLETED") return { ok: false, terminal: true, code: "already_unfollowed" };
+    // A candidate flag is not proof of the result of another delivery.
+    if (candidate.completedAt || candidate.state === "COMPLETED") return { ok: false, terminal: true, code: "cycle_completed" };
     const cleanupOwnership = await resolveSfsCleanupOwnership({ delivery, candidate, db });
     if (!cleanupOwnership.owned) {
       return { ok: false, terminal: true, code: "cleanup_effect_ownership_unproven", candidate, cleanupOwnership };
@@ -753,7 +754,7 @@ async function finalizeSfsFailure({ delivery, failureCode, retryable, db = prism
   if (!authority) return null;
   const cleanup = isSfsCleanupDelivery(delivery);
   return db.sfsTargetCandidate.updateMany({ where: authority.where, data: {
-    state: cleanup && !retryable ? "RECOVERY_REQUIRED" : retryable ? "RETRY_SCHEDULED" : "FAILED",
+    state: cleanup && !retryable && failureCode !== "FOLLOW_RELATIONSHIP_RECOVERY_EXHAUSTED" ? "RECOVERY_REQUIRED" : retryable ? "RETRY_SCHEDULED" : "FAILED",
     phase: cleanup ? "UNFOLLOW" : delivery.actionType === SFS_FOLLOW_TARGET_ACTION_TYPE ? "FOLLOW" : "ACTIONS",
     latestDeliveryId: delivery.id, latestActionType: delivery.actionType, latestStatus: retryable ? "RETRY_SCHEDULED" : "FAILED", latestError: failureCode, metadata: authority.metadata,
   } });
@@ -776,7 +777,8 @@ async function finalizeSfsTerminal({ delivery, status, failureCode, db = prisma,
     } });
   }
   return db.sfsTargetCandidate.updateMany({ where: authority.where, data: {
-    state: isSfsCleanupDelivery(delivery) ? "RECOVERY_REQUIRED" : status,
+    state: isSfsCleanupDelivery(delivery) && delivery.result?.relationshipRecovery?.phase !== "EXHAUSTED"
+      ? "RECOVERY_REQUIRED" : status,
     latestDeliveryId: delivery.id, latestActionType: delivery.actionType, latestStatus: status, latestError: failureCode, metadata: authority.metadata,
   } });
 }

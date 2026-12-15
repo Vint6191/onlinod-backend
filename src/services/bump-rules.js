@@ -7,7 +7,7 @@ const { normalizeUsdCurrency } = require("./usd-money-contract");
 
 function object(value) { return value && typeof value === "object" && !Array.isArray(value) ? value : {}; }
 function int(value, fallback, min, max) { const n = Number(value); return Number.isFinite(n) ? Math.max(min, Math.min(max, Math.floor(n))) : fallback; }
-function date(value) { const d = value instanceof Date ? value : new Date(value || 0); return Number.isFinite(d.getTime()) ? d : null; }
+const { parseFanDate: date } = require("./fan-date");
 
 function htmlText(value = "") {
   const raw = String(value || "");

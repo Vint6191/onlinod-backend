@@ -4842,6 +4842,7 @@ model AutomationBumpFanState {
   cooldownUntil         DateTime?
   templateCooldownUntil DateTime?
   lastOnlineAt          DateTime?
+  presenceReceipts      Json?
   sendGeneration        Int       @default(0)
   ignored               Boolean   @default(false)
   blocked               Boolean   @default(false)

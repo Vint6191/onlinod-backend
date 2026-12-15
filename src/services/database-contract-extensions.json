@@ -1,5 +1,5 @@
 {
-  "version": "nod_current_v57_job_coverage",
+  "version": "nod_current_v58_presence_receipts",
   "migrations": [
     {
       "migration": "20261014000000_notification_source_ledger",
@@ -256,6 +256,10 @@
     {
       "migration": "20261213190000_job_coverage",
       "checksum": "94f95e4f60dd3f63e113730d35add9a6dfbe7536f4e5df374f7be25a0cf3a65f"
+    },
+    {
+      "migration": "20261213220000_presence_receipts",
+      "checksum": "23fabe908bb21245801be86820a35b8a4000dfb2f66bd87dc0f941bc464840e6"
     }
   ],
   "extension": {
@@ -6191,6 +6195,14 @@
         "name": "code",
         "data_type": "text",
         "udt_name": "text",
+        "is_nullable": "YES",
+        "column_default": null
+      },
+      {
+        "table": "AutomationBumpFanState",
+        "name": "presenceReceipts",
+        "data_type": "jsonb",
+        "udt_name": "jsonb",
         "is_nullable": "YES",
         "column_default": null
       }

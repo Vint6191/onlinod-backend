@@ -32,7 +32,10 @@ async function readDemand(db, creatorId, agencyId) {
           WHEN j."status" = 'PUBLISHING' THEN j."updatedAt" > c.at - $3::int * interval '1 millisecond'
           ELSE false END AS waiting
       FROM "JobInstance" j CROSS JOIN clock c
+      JOIN "CreatorAccount" owner ON owner.id=j."creatorId" AND owner."agencyId"=j."agencyId"
+      JOIN "Agency" org ON org.id=owner."agencyId"
       WHERE j."jobKey"='fan_data_point_refresh'
+        AND owner."deletedAt" IS NULL AND org."deletedAt" IS NULL
         AND j."status" IN ('SCHEDULED','CLAIMED','PUBLISHING')
         AND (j."status"<>'CLAIMED' OR j."leaseUntil">c.at)
     ), grouped AS (

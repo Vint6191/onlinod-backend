@@ -493,14 +493,15 @@ async function handleBumpRuntimeEvents(req, res) {
           status: 403,
         });
       }
-      return binding;
+      return authorityNow;
     };
 
     // Fast admission rejects stale reporters before event classification. Every
     // durable event section repeats this check inside a member-generation
     // transaction so accessEpoch cannot change between admission and commit.
+    let presenceReceivedAt;
     try {
-      await assertRealtimeBinding(prisma);
+      presenceReceivedAt = await assertRealtimeBinding(prisma);
     } catch (error) {
       return res.status(Number(error?.status) || 403).json({ ok: false, code: error?.code || "RUNTIME_EVENT_DEVICE_NOT_READY", error: error?.message || "Runtime event device is not ready" });
     }
@@ -522,6 +523,7 @@ async function handleBumpRuntimeEvents(req, res) {
       userId: req.auth.userId,
       sourceDeviceId: input.deviceId,
       events: safeEvents,
+      presenceReceivedAt,
       commitFence,
     }));
   } catch (error) {
