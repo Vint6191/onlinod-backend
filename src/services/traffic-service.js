@@ -55,7 +55,7 @@ async function scheduleTrafficRefresh({ db = prisma, userId, creatorId }) {
   if (!isCommitTransaction(db)) throw fail("MANAGEMENT_COMMAND_REQUIRED", 410);
   const { creator, member } = await assertTrafficViewer({ db, userId, creatorId });
   if (!await canUsePermission({ db, member, key: "traffic.refresh" })) throw fail("TRAFFIC_REFRESH_FORBIDDEN", 403);
-  const result = await require("./campaign-scan-control-service").startManualCampaignScan({ db, creator, requestedByUserId: userId });
+  const result = await require("./campaign-scan-control-service").startManualCampaignScan({ db, creator, requestedByUserId: userId, intent: "legacy" });
   return { ok: true, ...result, jobId: result.job?.id || null, providerAuthority: "CAMPAIGNS" };
 }
 module.exports = { assertTrafficViewer, markTrafficFanValueDirty, projectCanonicalSubscriptionCompatibility, scheduleTrafficRefresh,

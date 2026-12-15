@@ -142,9 +142,17 @@ test("INT4.2B planning carries exact Refollow refresh fields out of the advisory
   const source = fs.readFileSync(path.join(__dirname, "follow-automation-service.js"), "utf8");
   const locked = source.slice(source.indexOf("async function planFollowAutomationLocked"), source.indexOf("async function scheduleRefollowCurrentRefresh"));
   const outer = source.slice(source.indexOf("async function planFollowAutomation(input)"), source.indexOf("async function ensureAutomaticFollowAutomation"));
-  assert.match(locked, /const refreshFields = new Set\(\)/);
-  assert.match(locked, /eligibility\.refreshFields[\s\S]*refreshFields\.add/);
-  assert.match(locked, /refreshFields: \[\.\.\.refreshFields\]/);
+  assert.match(locked, /newRefreshPlan\(\)/);
+  assert.match(locked, /refreshPlan\.add\(candidate\.fanId, eligibility\.refreshFields, candidate\)/);
+  assert.match(locked, /\.\.\.refreshPlan\.result\(\)/);
+  assert.match(outer, /refreshTargets: result\.refreshTargets/);
+  const plan = require("./fan-refresh-targets").newRefreshPlan();
+  plan.add("1", ["blocked"], { generation: 3 });
+  plan.add("2", ["subscribePriceCents"], { generation: 4 });
+  assert.deepEqual(plan.result().refreshTargets, [
+    { fanId: "1", refreshFields: ["blocked"], generation: 3, snapshotRunId: null },
+    { fanId: "2", refreshFields: ["subscribePriceCents"], generation: 4, snapshotRunId: null },
+  ]);
   assert.match(outer, /refreshFields: result\.refreshFields \|\| \[\]/);
 });
 

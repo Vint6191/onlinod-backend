@@ -234,7 +234,7 @@ test("Campaign promotion claim chronology is PostgreSQL-owned and stale claimant
 test("Campaign promotion signal merge is atomic LEAST while exact-revision retry and every claimant final mutation are fenced", async () => {
   const queue = fs.readFileSync(path.join(__dirname, "campaign-fan-refresh-queue-service.js"), "utf8");
   assert.match(queue, /ON CONFLICT \("creatorId"\) DO UPDATE SET[\s\S]*"dueAt" = LEAST\("CampaignFanRefreshPromotionSignal"\."dueAt", EXCLUDED\."dueAt"\)[\s\S]*"revision" = "CampaignFanRefreshPromotionSignal"\."revision" \+ 1[\s\S]*RETURNING "dueAt", "revision"/);
-  assert.match(queue, /findFirst\(\{[\s\S]*claimToken: signal\.claimToken[\s\S]*revision: Number\(signal\.revision \|\| 0\)/);
+  assert.match(queue, /SELECT \* FROM "CampaignFanRefreshPromotionSignal"\s+WHERE "id"=\$1 AND "claimToken"=\$2 AND "claimUntil">"phase3_utc_timestamp"\(\$3::timestamptz\) AND "revision"=\$4`,\s*signal\.id,signal\.claimToken,authorityNow,Number\(signal\.revision \|\| 0\)/);
   assert.match(queue, /updateMany\(\{[\s\S]*where: \{ id: signal\.id, claimToken: signal\.claimToken, revision: Number\(signal\.revision \|\| 0\) \}/);
   assert.match(queue, /deleteMany\(\{[\s\S]*where: \{ id: signal\.id, claimToken: signal\.claimToken, revision: Number\(signal\.revision \|\| 0\) \}/);
   assert.match(queue, /SET "dueAt" = \$3, "claimToken" = NULL, "claimUntil" = NULL,[\s\S]*"revision" = \$5/);

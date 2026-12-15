@@ -254,7 +254,11 @@ test("INT4.3B SFS planner/read model use canonical current and bounded refresh o
   const planner = sfs.slice(sfs.indexOf("async function planSfsTargets"), sfs.indexOf("async function scheduleTargetScan"));
   assert.match(planner, /readFanCurrentMap\(tx/);
   assert.match(planner, /evaluateSfsFollowCurrent\(candidate, current/);
-  assert.match(planner, /refreshFanIds: \[\.\.\.refreshFanIds\]\.slice\(0, 500\)/);
+  assert.match(planner, /newRefreshPlan\(\)[\s\S]*refreshPlan\.add\(candidate\.targetUserId, eligibility\.refreshFields, candidate\)/);
+  assert.match(planner, /\.\.\.refreshPlan\.result\(\)[\s\S]*refreshTargets: result\.refreshTargets/);
+  const plan = require("./fan-refresh-targets").newRefreshPlan();
+  for (let i = 0; i <= 500; i++) plan.add(String(i), ["creatorFollowsFan"]);
+  assert.deepEqual(plan.result().refreshFanIds, Array.from({ length: 500 }, (_, i) => String(i)));
   const lockEnd = planner.indexOf("});\n  if (!result?.refreshFanIds?.length)");
   const refreshAt = planner.indexOf("scheduleSfsCurrentRefresh", lockEnd);
   assert.ok(lockEnd >= 0 && refreshAt > lockEnd, "point refresh must be scheduled after the creator planning transaction releases");
@@ -263,7 +267,8 @@ test("INT4.3B SFS planner/read model use canonical current and bounded refresh o
   assert.match(list, /readFanCurrentMap\(db/);
   assert.match(list, /creatorFollowing: rel\?\.creatorFollowsFan \?\? null/);
   assert.match(list, /subscribePriceCents: rel\?\.subscribePriceCents \?\? null/);
-  assert.match(list, /currentEligibility: decision\.code/);
+  assert.match(list, /currentEligibility: episode\?\.reason \? "active_delivery" : decision\.code/);
+  assert.match(list, /eligible: !episode\?\.reason && decision\.eligible === true/);
 });
 
 test("INT4.3B SFS exact field fence and refresh are wired through claim/validate/prepare/retry", () => {

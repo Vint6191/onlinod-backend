@@ -271,6 +271,10 @@ test("A20.12 PostgreSQL: real mixed ingest serializes with failed-demand recover
     const seeded = await seedOldRefresh(ingestDb, s, oldCampaignJob, oldAt);
     const terminalJob = { id: seeded.refreshJobId, jobKey: "fan_data_point_refresh", agencyId: s.agencyId, creatorId: s.creatorId };
     await finalizeCampaignFanRefreshJob({ db: ingestDb, job: terminalJob, result: {} });
+    const repairTargets = (await ingestDb.creatorFanRefreshDemand.findMany({
+      where: { creatorId: s.creatorId, status: "FAILED" },
+    })).map(row => ({ requirementId: row.id, revision: row.repairRevision }));
+    assert.ok(repairTargets.length > 0);
     const [ingested, recovered] = await Promise.all([
       mixedIngest(ingestDb, s, ingestCampaignJob, ingestAt),
       recoverFailedCampaignFanRefreshDemands({
@@ -278,6 +282,7 @@ test("A20.12 PostgreSQL: real mixed ingest serializes with failed-demand recover
         creatorId: s.creatorId,
         now: new Date(ingestAt.getTime() + 5 * 60_000),
         force: true,
+        repairTargets,
         maxDemands: 50,
       }),
     ]);

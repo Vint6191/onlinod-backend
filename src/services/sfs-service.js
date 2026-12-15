@@ -89,11 +89,11 @@ async function withCreatorLock(db, agencyId, creatorId, fn) {
 
 async function scheduleSfsCurrentRefresh({
   db = prisma,
-  agencyId, creatorId, fanIds = [], refreshFields = [], reason = "sfs_current_refresh_required",
+  agencyId, creatorId, fanIds = [], refreshFields = [], refreshTargets, generation, snapshotRunId, reason = "sfs_current_refresh_required",
   priority = 90, trigger = "planning", scheduleFanRefresh = (args) => scheduleFanDataPointRefresh({ ...args, db }),
 } = {}) {
   return scheduleDurableFanDataRefreshDebt({
-    agencyId, creatorId, fanIds, consumer: "sfs", reason, priority, trigger, refreshFields, scheduleFanRefresh,
+    agencyId, creatorId, fanIds, consumer: "sfs", reason, priority, trigger, refreshFields, refreshTargets, generation, snapshotRunId, scheduleFanRefresh,
   });
 }
 
@@ -347,7 +347,7 @@ async function planSfsTargets({ agencyId, creatorId, userId = null, candidateId 
       fanIds: candidates.map((candidate) => candidate.targetUserId).filter(Boolean),
     });
     const episodeBlocks = await readSfsEpisodeBlocks(tx, { agencyId, creatorId, candidates });
-    const created = []; const skipped = []; const refreshFanIds = new Set(); const refreshFields = new Set();
+    const created = []; const skipped = []; const refreshPlan = require("./fan-refresh-targets").newRefreshPlan();
     const now = new Date(quota.serverNow);
     for (const candidate of candidates) {
       if (!remaining) break;
@@ -361,8 +361,7 @@ async function planSfsTargets({ agencyId, creatorId, userId = null, candidateId 
       const reason = eligibility.code;
       if (!eligibility.eligible) {
         if (eligibility.refreshRequired === true && candidate.targetUserId) {
-          refreshFanIds.add(String(candidate.targetUserId));
-          for (const field of eligibility.refreshFields || []) refreshFields.add(field);
+          refreshPlan.add(candidate.targetUserId, eligibility.refreshFields, candidate);
         }
         if (reason === "already_following") {
           await tx.sfsTargetCandidate.update({ where: { id: candidate.id }, data: {
@@ -407,11 +406,12 @@ async function planSfsTargets({ agencyId, creatorId, userId = null, candidateId 
       } });
       created.push({ candidateId: candidate.id, deliveryId: delivery.id, notBefore }); remaining -= 1;
     }
-    return { ok: true, created: created.length, items: created, skipped, dailyLimit: settings.dailyLimit, remaining, refreshFanIds: [...refreshFanIds].slice(0, 500), refreshFields: [...refreshFields] };
+    return { ok: true, created: created.length, items: created, skipped, dailyLimit: settings.dailyLimit, remaining, ...refreshPlan.result() };
   });
   if (!result?.refreshFanIds?.length) return { ...result, fanRefresh: { requested: false, fanIds: [] } };
   const fanRefresh = await scheduleSfsCurrentRefresh({
     agencyId, creatorId, fanIds: result.refreshFanIds, refreshFields: result.refreshFields,
+    refreshTargets: result.refreshTargets,
     reason: "sfs_planning_current_refresh_required", priority: Math.max(90, Number(priority) || 70), scheduleFanRefresh,
   });
   return { ...result, fanRefresh };

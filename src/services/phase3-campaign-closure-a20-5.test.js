@@ -44,7 +44,7 @@ function terminalDb(demandCount, rawResult, calls) {
         assert.match(sql, /ORDER BY d\."id" ASC[\s\S]*FOR UPDATE OF d/);
         assert.match(sql, /CROSS JOIN LATERAL[\s\S]*LIMIT 1 FOR UPDATE OF w/);
         assert.equal(args[3], "creator-1");
-        assert.match(sql, /"retryAttempts" = GREATEST\(d\."retryAttempts" \+ 1, \$7::int\)/);
+        assert.match(sql, /"retryAttempts" = GREATEST\(d\."retryAttempts" \+ 1, \(\$7::jsonb->d\."onlyFansUserId"->>'attempts'\)::int\)/);
         assert.match(sql, /'QUARANTINED'/);
         assert.match(sql, /CAMPAIGN_FAN_VALUE_REFRESH_PENDING/);
         assert.match(sql, /CAMPAIGN_FAN_VALUE_REFRESH_PARTIAL/);
@@ -159,7 +159,7 @@ test("A20.5 source keeps terminal demand/work locks deterministic and retry/quar
   const source = fs.readFileSync(path.join(__dirname, "campaign-fan-refresh-queue-service.js"), "utf8");
   assert.match(source, /transitionCampaignFanRefreshTerminalSetBased[\s\S]*ORDER BY d\."id" ASC[\s\S]*FOR UPDATE OF d/);
   assert.match(source, /work_before AS \([\s\S]*ORDER BY w\."id" ASC[\s\S]*FOR UPDATE OF w/);
-  assert.match(source, /"retryAttempts" = GREATEST\(d\."retryAttempts" \+ 1, \$7::int\)/);
+  assert.match(source, /"retryAttempts" = GREATEST\(d\."retryAttempts" \+ 1, \(\$7::jsonb->d\."onlyFansUserId"->>'attempts'\)::int\)/);
   assert.match(source, /CAMPAIGN_FAN_REFRESH_MAX_RETRIES/);
   assert.match(source, /CAMPAIGN_FAN_REFRESH_TERMINAL_COVERAGE_TRANSITION_LOST/);
   assert.match(source, /supportsSetBasedCampaignFanRefreshTerminal\(db\)/);

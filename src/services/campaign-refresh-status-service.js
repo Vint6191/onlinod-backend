@@ -48,4 +48,35 @@ async function readCampaignRefreshFailureStatus({ db, creatorId }) {
     failedExact: true, quarantinedExact: true };
 }
 
-module.exports = { FAILURE_COUNT_LIMIT, readCampaignRefreshFailureStatus };
+const REPAIR_LIMIT = 500;
+
+// The partial indexes for quarantined and retryable debt are separate. Read
+// each bounded prefix and the model counter in a single MVCC snapshot.
+async function readRepairSnapshot(db, agencyId, creatorId, pin = false) {
+  if (pin) {
+    // Old rows start at model revision 0. A concurrent writer of an unseen
+    // row conflicts here under Serializable, including ABA outside page 1.
+    await db.$executeRawUnsafe(`INSERT INTO "FanRefreshRepairState" ("creatorId")
+      VALUES ($1) ON CONFLICT ("creatorId") DO NOTHING`, creatorId);
+    await db.$queryRawUnsafe(`SELECT revision FROM "FanRefreshRepairState" WHERE "creatorId"=$1 FOR UPDATE`, creatorId);
+  }
+  const [page] = await db.$queryRawUnsafe(`
+    SELECT COALESCE((SELECT revision::text FROM "FanRefreshRepairState"
+      WHERE "creatorId"=$2),'0') AS "repairCompositionRevision",
+      COALESCE((SELECT jsonb_agg(jsonb_build_object('requirementId',id,'revision',"repairRevision") ORDER BY id)
+        FROM (
+          (SELECT id,"repairRevision" FROM "CreatorFanRefreshDemand"
+           WHERE "agencyId"=$1 AND "creatorId"=$2 AND status='FAILED' AND "activeRefreshJobId" IS NULL
+             AND "quarantinedAt" IS NULL ORDER BY id LIMIT $3)
+          UNION ALL
+          (SELECT id,"repairRevision" FROM "CreatorFanRefreshDemand"
+           WHERE "agencyId"=$1 AND "creatorId"=$2 AND status='FAILED' AND "activeRefreshJobId" IS NULL
+             AND "quarantinedAt" IS NOT NULL ORDER BY id LIMIT $3)
+          ORDER BY id LIMIT $3
+        ) visible),'[]'::jsonb) AS "repairTargets"`, agencyId, creatorId, REPAIR_LIMIT);
+  if (!Array.isArray(page?.repairTargets) || page.repairTargets.length > REPAIR_LIMIT
+      || typeof page.repairCompositionRevision !== "string") throw new Error("CAMPAIGN_REPAIR_PAGE_INVALID");
+  return { ...page, repairLimit: REPAIR_LIMIT };
+}
+
+module.exports = { FAILURE_COUNT_LIMIT, readCampaignRefreshFailureStatus, readRepairSnapshot, REPAIR_LIMIT };

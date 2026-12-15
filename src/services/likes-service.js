@@ -452,7 +452,7 @@ async function readLikeAdmissions(page, context) {
     if (postBlock) return { candidate, current, code: postBlock, postBlock };
     if (blocked.has(candidate.ownerFanId)) return { candidate, current, code: "blocked", blocked: true };
     const eligibility = evaluateLikesCurrent(current, settings, day.now);
-    if (!eligibility.eligible) return { candidate, current, code: eligibility.code, refresh: eligibility.refreshRequired === true };
+    if (!eligibility.eligible) return { candidate, current, code: eligibility.code, refresh: eligibility.refreshRequired === true, refreshFields: eligibility.refreshFields };
     const code = balance.reason(candidate.ownerFanId);
     return { candidate, current, code: code || eligibility.code, eligible: !code };
   });
@@ -487,7 +487,7 @@ async function planLikesLocked({ db, agencyId, creatorId, userId = null, candida
   // force an unbounded scan or hide the rest of the current publication.
   const checked = await readLikeAdmissions(page, { db, agencyId, creatorId, control, settings, snapshot, day, balance });
   const skipped = {};
-  const refreshFanIds = new Set();
+  const refreshPlan = require("./fan-refresh-targets").newRefreshPlan();
   const blockedRows = checked.filter(row => row.blocked).map(row => row.candidate);
   if (blockedRows.length) {
     await db.automationContentCandidate.updateMany({
@@ -496,11 +496,11 @@ async function planLikesLocked({ db, agencyId, creatorId, userId = null, candida
     });
   }
   const currentEligible = [];
-  for (const { candidate, eligible, code, refresh, postBlock } of checked) {
+  for (const { candidate, eligible, code, refresh, refreshFields, postBlock } of checked) {
     if (postBlock) continue;
     if (!eligible) {
       skipped[code] = (skipped[code] || 0) + 1;
-      if (refresh && candidate.ownerFanId) refreshFanIds.add(candidate.ownerFanId);
+      if (refresh && candidate.ownerFanId) refreshPlan.add(candidate.ownerFanId, refreshFields, { snapshotRunId: candidate.snapshotRunId });
       continue;
     }
     currentEligible.push(candidate);
@@ -604,7 +604,7 @@ async function planLikesLocked({ db, agencyId, creatorId, userId = null, candida
       : (skipped.daily_limit || !capacity) ? "daily_limit" : "no_eligible_candidates",
     planned,
     skipped,
-    refreshFanIds: [...refreshFanIds].slice(0, 500),
+    ...refreshPlan.result(),
   };
 }
 
@@ -616,12 +616,12 @@ async function scheduleLikesCurrentRefresh({
   priority = 60,
   trigger = "planning",
   reason = "likes_current_unknown",
-  refreshFields = [],
+  refreshFields = [], refreshTargets, generation, snapshotRunId,
   scheduleFanRefresh = (args) => scheduleFanDataPointRefresh({ ...args, db }),
 } = {}) {
   return scheduleDurableFanDataRefreshDebt({
     agencyId, creatorId, fanIds, consumer: "likes", reason,
-    priority: Math.max(85, Number(priority) || 60), trigger, refreshFields, scheduleFanRefresh,
+    priority: Math.max(85, Number(priority) || 60), trigger, refreshFields, refreshTargets, generation, snapshotRunId, scheduleFanRefresh,
   });
 }
 
@@ -642,6 +642,8 @@ async function planLikes(input) {
     agencyId,
     creatorId,
     fanIds: result.refreshFanIds,
+    refreshFields: result.refreshFields || [],
+    refreshTargets: result.refreshTargets,
     priority,
     scheduleFanRefresh,
   });
@@ -737,6 +739,7 @@ async function validateLikeCandidate({ delivery, candidate, observation, control
       ...(currentEligibility.retryable === true ? { retryAt: new Date(now.getTime() + 30_000) } : {}),
       ...(currentEligibility.refreshRequired === true ? {
         refreshRequired: true,
+        snapshotRunId: candidate.snapshotRunId,
         refreshFanIds: candidate.ownerFanId ? [String(candidate.ownerFanId)] : [],
         refreshFields: currentEligibility.refreshFields || [],
         freshnessClass: currentEligibility.freshnessClass || null,

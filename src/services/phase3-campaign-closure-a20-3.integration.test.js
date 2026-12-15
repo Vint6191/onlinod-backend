@@ -171,7 +171,7 @@ test("A20.3 PostgreSQL: real set-based queue and failed recovery execute with bo
       where: { demandId: one.id, status: "QUEUED" },
       data: { status: "FAILED", outcome: "FAILED", completedAt: quarantineAt, lastError: "quarantined" },
     });
-    await db.creatorFanRefreshDemand.update({
+    const quarantined = await db.creatorFanRefreshDemand.update({
       where: { id: one.id },
       data: { status: "FAILED", retryAttempts: 5, nextRetryAt: null, quarantinedAt: quarantineAt, lastError: "quarantined" },
     });
@@ -183,6 +183,7 @@ test("A20.3 PostgreSQL: real set-based queue and failed recovery execute with bo
       db: tx,
       creatorId: scope.creatorId,
       force: true,
+      repairTargets: [{ requirementId: quarantined.id, revision: quarantined.repairRevision }],
       now: new Date(quarantineAt.getTime() + 1000),
       maxDemands: 1,
     }));

@@ -192,7 +192,8 @@ async function executeManagementCommand({ db, agencyId, userId, actorMember, dev
   // acquired by concurrent job inserts. FOR UPDATE here inverted Home's
   // collector -> job-FK order against the command's creator -> collector order.
   const collectorPlanningControl = !cancel && c.action === "operation.control"
-    && ["financial", "analytics_refresh", "notification", "vault"].includes(c.payload.family);
+    && (["financial", "analytics_refresh", "notification", "vault"].includes(c.payload.family)
+      || (c.payload.family === "campaign" && c.payload.input.intent === "repair"));
   // Subscriber START is the same database-only owner called by a compound
   // analytics refresh. It can meet a refreshed generation after waiting on
   // that shared fence and must re-evaluate its original revision in a new

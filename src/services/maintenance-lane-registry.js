@@ -14,7 +14,7 @@ const MAINTENANCE_LANES = Object.freeze([
   ["providerOperationalBackfill", scheduler, "maybeBackfillProviderOperationalDebt"],
   ["subscriberDirectoryMaintenance", "./subscriber-directory-maintenance-service", "runSubscriberDirectoryMaintenance", { maxSignals: 16, concurrency: 4, maxRuntimeMs: 5000, recoveryStepsPerRun: 4, retentionBatch: 50 }],
   ["creatorRecurringPlanning", scheduler, "runRecurringCreatorWork"],
-  ["campaignFanRefreshPromotion", "./campaign-fan-refresh-queue-service", "runCampaignFanRefreshPromotionMaintenance", { maxCreators: 200, maxJobsPerCreator: 4, concurrency: 4, maxRuntimeMs: 8000 }],
+  ["campaignFanRefreshPromotion", "./fan-refresh-maintenance", "runCampaignFanRefreshPromotionMaintenance", { maxCreators: 200, maxJobsPerCreator: 4, concurrency: 4, maxRuntimeMs: 8000 }],
   ["dependencyFanout", scheduler, "maybeRunPhase2DependencyFanout"],
   ["customReminderWork", scheduler, "maybePlanDueCustomReminderWork"],
   ["providerOperationalDirty", scheduler, "maybeRepairProviderOperationalDirty"],

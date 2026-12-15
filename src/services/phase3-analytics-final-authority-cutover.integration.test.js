@@ -408,8 +408,12 @@ test("FINAL PostgreSQL: manual repair and durable maintenance overlap without cr
       result: {},
     });
     const later = new Date("2042-02-01T00:20:00.000Z");
+    const repairTargets = (await manualDb.creatorFanRefreshDemand.findMany({
+      where: { creatorId: scope.creatorId, status: "FAILED" },
+    })).map(row => ({ requirementId: row.id, revision: row.repairRevision }));
+    assert.ok(repairTargets.length > 0);
     const [manual, maintenance] = await Promise.all([
-      repairFailedCampaignFanRefreshDemands({ db: manualDb, creatorId: scope.creatorId, now: later, maxDemands: 50 }),
+      repairFailedCampaignFanRefreshDemands({ db: manualDb, agencyId: scope.agencyId, creatorId: scope.creatorId, now: later, repairTargets }),
       runCampaignFanRefreshPromotionMaintenance({ db: maintenanceDb, now: later, maxCreators: 1, maxJobsPerCreator: 1 }),
     ]);
     assert.ok(Number(manual?.recovered || 0) >= 0);

@@ -2157,6 +2157,7 @@ model CampaignFanRefreshPromotionSignal {
 }
 
 model CreatorFanRefreshDemand {
+  repairRevision             Int       @default(1)
   id                         String    @id @default(cuid())
   agencyId                   String
   creatorId                  String

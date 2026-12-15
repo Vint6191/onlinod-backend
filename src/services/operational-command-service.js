@@ -39,6 +39,26 @@ function versionConflict(family, observed) {
   });
 }
 
+function campaignRepair(p) {
+  return p.family === "campaign" && p.operation === "start" && p.input.intent === "repair";
+}
+
+// Restrict the decision to the displayed coordinates. Current eligibility
+// is rechecked per row under lock. A new failure is outside this decision.
+function repairPageRevision(agencyId, creatorId, targets) {
+  return digest(["campaign.repair.v1", agencyId, creatorId, targets.map(t => [t.requirementId, t.revision])]);
+}
+
+async function campaignView(db, agencyId, creatorId, sourceRevision, pin = false) {
+  const { readRepairSnapshot } = require("./campaign-refresh-status-service");
+  const page = await readRepairSnapshot(db, agencyId, creatorId, pin);
+  const repairRevision = repairPageRevision(agencyId, creatorId, page.repairTargets);
+  // Old clients echo only operationRevision. A page from before deployment
+  // lacks this binding and cannot release quarantine even at equal counts.
+  const operationRevision = digest(["campaign.view.v1", sourceRevision, repairRevision, page.repairCompositionRevision]);
+  return { ...page, sourceRevision, repairRevision, operationRevision };
+}
+
 // Bind a response to the same control state on both sides of the read.
 // Under repeatable read these observations see the caller's single snapshot.
 async function withOperationView(db, agencyId, creatorId, family, read) {
@@ -50,6 +70,8 @@ async function withOperationView(db, agencyId, creatorId, family, read) {
     const data = await read();
     const after = await revisions();
     const changed = after.findIndex((item, i) => item.revision !== before[i].revision);
+    if (changed < 0 && family === "campaign")
+      return { ...data, ...await campaignView(db, agencyId, creatorId, before[0].revision) };
     if (changed < 0) return { ...data, ...Object.fromEntries(families.map((name, i) => [
       Array.isArray(family) ? name + "OperationRevision" : "operationRevision", before[i].revision,
     ])) };
@@ -58,6 +80,13 @@ async function withOperationView(db, agencyId, creatorId, family, read) {
   }
 }
 async function observeOperation(db, agencyId, creatorId, p, userId, options = {}) {
+  if (p.family === "campaign" && options.lock) {
+    await require("./campaign-transaction-lock-service").acquireCampaignTransactionLock(db, creatorId);
+    if (campaignRepair(p) && p.input.repairTargets) {
+      const repairTargets = p.input.repairTargets;
+      return { revision: repairPageRevision(agencyId, creatorId, repairTargets), repairTargets };
+    }
+  }
   if (p.family === "vault") {
     const { lockCatalog, catalogIdentity } = require("./vault-catalog-authority");
     if (options.lock) await lockCatalog(db, { agencyId, creatorId });
@@ -109,10 +138,22 @@ async function observeOperation(db, agencyId, creatorId, p, userId, options = {}
         db.subscriberDirectoryState.findFirst({ where: { agencyId, creatorId }, select: { currentRunId: true } })]);
     } else native = await latest(keys[p.family]);
   }
-  return { revision: digest([p.family, creatorId, state?.revision || 0, native, ...(p.input.cursor ? [p.input.cursor] : [])]), native, window };
+  const revision = digest([p.family, creatorId, state?.revision || 0, native, ...(p.input.cursor ? [p.input.cursor] : [])]);
+  if (p.family === "campaign" && options.lock && (campaignRepair(p) || revision !== p.expectedRevision)) {
+    const legacy = await campaignView(db, agencyId, creatorId, revision, campaignRepair(p));
+    // Source controls accept the legacy screen on an exact match. On
+    // mismatch return the actual source version expected by START/STOP.
+    if (!campaignRepair(p) && legacy.operationRevision !== p.expectedRevision)
+      return { revision, native, window };
+    if (campaignRepair(p) && !legacy.repairTargets.length)
+      throw versionConflict(p.family, { revision: legacy.operationRevision, native });
+    return { revision: legacy.operationRevision, native, repairTargets: campaignRepair(p) ? legacy.repairTargets : undefined };
+  }
+  return { revision, native, window };
 }
 
 async function snapshot(db, agencyId, creatorId, p, userId) {
+  if (campaignRepair(p)) throw versionConflict(p.family, { revision: null });
   return (await observeOperation(db, agencyId, creatorId, p, userId)).revision;
 }
 async function authorizeExtra(db, member, p) {
@@ -189,6 +230,20 @@ function compact(value, depth = 0, discovery = false) {
     }
   return result;
 }
+function repairReceipt(value, size) {
+  const { examined, accepted, rejected, alreadyInProgress, remaining, hasMore, reasons, examples } = value;
+  const counts = [examined, accepted, rejected, alreadyInProgress, remaining, ...Object.values(reasons)];
+  const allowed = ["stale", "not_failed", "in_progress"];
+  if (counts.some(n => !Number.isSafeInteger(n) || n < 0)
+      || examined !== size || examined !== accepted + rejected + alreadyInProgress
+      || hasMore !== (remaining > 0) || Object.keys(reasons).some(k => !allowed.includes(k))
+      || (reasons.in_progress ?? 0) < alreadyInProgress
+      || Object.values(reasons).reduce((sum, n) => sum + n, 0) !== rejected + alreadyInProgress
+      || !Array.isArray(examples) || examples.length > 5 || examples.some(x => !allowed.includes(x.reason) || !reasons[x.reason]))
+    throw new Error("CAMPAIGN_REPAIR_RECEIPT_INVALID");
+  return { examined, accepted, rejected, alreadyInProgress, remaining, hasMore, reasons,
+    examples: examples.map(({ requirementId, reason }) => ({ requirementId, reason })) };
+}
 async function apply(db, agencyId, creatorId, userId, member, p, commandId) {
   await authorizeExtra(db, member, p);
   if (p.family === "automation_delivery" && p.operation !== "retry_safe") {
@@ -247,6 +302,7 @@ async function applyObserved(db, agencyId, creatorId, userId, p, commandId, obse
       requestedByUserId: userId,
       now,
       ...input,
+      ...(campaignRepair(p) ? { repairTargets: observed.repairTargets } : {}),
     });
   } else if (p.family === "vault") {
     const owner = require("./vault-unsorted-service");
@@ -383,13 +439,15 @@ async function applyObserved(db, agencyId, creatorId, userId, p, commandId, obse
       /^[a-z][a-z0-9_]{0,39}$/.test(value.reason) ? value.reason : "OPERATION_REJECTED";
     throw fail(value.code || reason, value.error || "Operation could not be applied");
   }
+  // A repair is not a collector start. Preserve the source control revision.
+  const controlFamily = campaignRepair(p) ? "campaign_repair" : p.family;
   const state = await db.operationalControlState.upsert({
-    where: { id: stateId(agencyId, creatorId, p.family) },
+    where: { id: stateId(agencyId, creatorId, controlFamily) },
     create: {
-      id: stateId(agencyId, creatorId, p.family),
+      id: stateId(agencyId, creatorId, controlFamily),
       agencyId,
       creatorId,
-      family: p.family,
+      family: controlFamily,
       lastOperation: p.operation,
       revision: 1,
     },
@@ -406,6 +464,7 @@ async function applyObserved(db, agencyId, creatorId, userId, p, commandId, obse
     return operationReference({ db, agencyId, creatorId, userId, commandId, p, value, base: outcome, window: observed.window });
   }
   Object.assign(outcome, compact(value || {}));
+  if (campaignRepair(p)) outcome.repaired = repairReceipt(value.repaired, observed.repairTargets.length);
   if (["notification","financial","campaign"].includes(p.family) && p.operation === "start" && value?.status && value.job?.id) {
     outcome.job = { id:value.job.id, status:value.status };
     outcome.retryAt = value.retryAt || null;

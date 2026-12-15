@@ -245,12 +245,12 @@ async function scheduleBumpCurrentRefresh({
   fanIds = [],
   priority = 60,
   trigger = "planning",
-  refreshFields = [],
+  refreshFields = [], refreshTargets, generation, snapshotRunId,
   scheduleFanRefresh = (args) => scheduleFanDataPointRefresh({ ...args, db }),
 } = {}) {
   return scheduleDurableFanDataRefreshDebt({
     agencyId, creatorId, fanIds, consumer: "bumps", reason: "bump_current_unknown",
-    priority: Math.max(85, Number(priority) || 60), trigger, refreshFields, scheduleFanRefresh,
+    priority: Math.max(85, Number(priority) || 60), trigger, refreshFields, refreshTargets, generation, snapshotRunId, scheduleFanRefresh,
   });
 }
 
@@ -320,8 +320,7 @@ async function planBumpsWithObservation({ agencyId, creatorId, userId = null, so
     });
     const planned = [];
     const skipped = [];
-    const refreshFanIds = new Set();
-    const refreshFields = new Set();
+    const refreshPlan = require("./fan-refresh-targets").newRefreshPlan();
 
     for (const candidate of candidates) {
       if (remaining <= 0) { skipped.push({ fanId: candidate.fanId, code: "daily_limit" }); continue; }
@@ -330,8 +329,7 @@ async function planBumpsWithObservation({ agencyId, creatorId, userId = null, so
       if (!currentDecision.ok) {
         skipped.push({ fanId: candidate.fanId, code: currentDecision.code });
         if (currentDecision.refreshRequired === true && candidate.fanId) {
-          refreshFanIds.add(String(candidate.fanId));
-          for (const field of currentDecision.refreshFields || []) refreshFields.add(String(field));
+          refreshPlan.add(candidate.fanId, currentDecision.refreshFields, candidate);
         }
         continue;
       }
@@ -434,8 +432,7 @@ async function planBumpsWithObservation({ agencyId, creatorId, userId = null, so
       items: planned,
       skipped,
       dailyRemaining: remaining,
-      refreshFanIds: [...refreshFanIds].slice(0, 500),
-      refreshFields: [...refreshFields],
+      ...refreshPlan.result(),
     };
   }, options: { timeout: 30_000 } });
   }, { timeout: 30_000 });
@@ -447,6 +444,7 @@ async function planBumpsWithObservation({ agencyId, creatorId, userId = null, so
     priority: sourcePriority(normalizedSource, manual),
     trigger: "planning",
     refreshFields: result.refreshFields || [],
+    refreshTargets: result.refreshTargets,
     scheduleFanRefresh,
   });
   if (!fanRefresh.requested) return { ...result, refreshFanIds: [], refreshFields: [] };

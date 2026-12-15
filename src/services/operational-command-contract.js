@@ -4,6 +4,11 @@ const { CREATOR_OVERVIEW_RANGE_KEYS } = require("./analytics-range-contract");
 const id = z.string().trim().min(1).max(180),
   text = z.string().max(120),
   ids = z.array(id).max(500);
+const { REPAIR_LIMIT } = require("./campaign-refresh-status-service");
+const repairTargets = z.array(z.object({
+  requirementId: z.string().min(1).max(180).refine(v => v === v.trim() && !v.includes("\0")),
+  revision: z.number().int().positive().max(2147483647),
+}).strict()).min(1).max(REPAIR_LIMIT).refine(rows => new Set(rows.map(row => row.requirementId)).size === rows.length);
 const deliveryGuard = {
   expectedLeaseRevision: z.number().int().nonnegative().optional(),
   expectedGeneration: z.number().int().nonnegative().optional(),
@@ -47,7 +52,7 @@ const schemas = {
   dialog_module: { configure: z.object({ enabled: z.boolean(), settings: z.record(z.unknown()).optional() }) },
   notification: { start: z.object({ forceFull: z.boolean().optional() }), stop: z.object({}) },
   financial: { start: z.object({}), stop: z.object({}) },
-  campaign: { start: z.object({ intent: z.enum(["source", "repair"]).optional() }), stop: z.object({}) },
+  campaign: { start: z.object({ intent: z.enum(["source", "repair"]).optional(), repairTargets: repairTargets.optional() }), stop: z.object({}) },
   vault: {
     start: z.object({
       mode: z.enum(["incremental", "full"]).optional(),
@@ -145,6 +150,8 @@ const operation = z
     }
     const result = schema.strict().safeParse(p.input);
     if (!result.success) ctx.addIssue({ code: z.ZodIssueCode.custom, message: "Invalid operation input" });
+    if (p.family === "campaign" && p.input.repairTargets !== undefined && p.input.intent !== "repair")
+      ctx.addIssue({ code: z.ZodIssueCode.custom, message: "Only a repair can select fan requirements" });
     if (p.family === "automation_candidate") {
       const allowed = {
         follow_back: ["ignore", "block", "restore", "follow", "retry"],

@@ -694,7 +694,9 @@ async function expireObservedLease(db, candidate, { background = false } = {}) {
     // lease only publishes the durable descriptor; it must survive even the
     // last provider attempt losing its completion acknowledgement.
     const attempts = completionAccepted ? Math.min(Number(job.attempts || 0), MAX_ATTEMPTS - 1) : Number(job.attempts || 0) + 1;
-    const terminal = !completionAccepted && attempts >= MAX_ATTEMPTS;
+    const interrupted = !completionAccepted && job.params?.relationshipRecheckVersion === 1
+      && await require("./fan-relationship-recheck").interruptRelationshipRead(tx, job, currentNow);
+    const terminal = interrupted || (!completionAccepted && attempts >= MAX_ATTEMPTS);
     const retryAt = terminal ? null : new Date(currentNow.getTime() + RETRY_BACKOFF_MS);
     const updated = await tx.jobInstance.updateMany({
       where: { id: job.id, status: "CLAIMED", leaseRevision: job.leaseRevision, leaseUntil: job.leaseUntil ? { lte: currentNow } : null },
@@ -1227,6 +1229,10 @@ async function acquireJobFanObservationReadLease({ jobId, userId, deviceId, leas
         db: tx, jobId: job.id, agencyId: job.agencyId, creatorId: job.creatorId, deviceId, leaseRevision,
         purpose: normalizedPurpose, requestId,
       });
+      if (acquired.acquired && job.params?.relationshipRecheckVersion === 1
+          && !await require("./fan-relationship-recheck").authorizeRelationshipRead(tx, job, acquired)) {
+        throw new JobLeaseError("FAN_RELATIONSHIP_READ_ALREADY_GRANTED", "This effect read was already granted", 409);
+      }
       if (acquired.acquired && normalizedPurpose === "campaign_claimers_page") {
         await campaignTraversal.beginRead({ db: tx, job, campaignPage, acquiredAt: acquired.acquiredAt });
       }
@@ -2118,7 +2124,9 @@ async function failJob({ jobId, userId, deviceId, leaseToken, leaseRevision, wor
   }
   const errorText = clean(error, 2000) || "unknown error";
   const attempts = job.attempts + 1;
-  const terminal = retryable === false || attempts >= MAX_ATTEMPTS;
+  const interrupted = job.params?.relationshipRecheckVersion === 1
+    && await require("./fan-relationship-recheck").interruptRelationshipRead(tx, job, now);
+  const terminal = interrupted || retryable === false || attempts >= MAX_ATTEMPTS;
   const data = terminal ? {
     status: "FAILED", attempts, lastError: errorText, result: result || null, completedAt: now, claimedAt: null,
     claimedByDeviceId: null, leaseUntil: null, leaseTokenHash: null, workId: clean(workId, 200) || job.workId,
@@ -2156,6 +2164,11 @@ async function failJob({ jobId, userId, deviceId, leaseToken, leaseRevision, wor
 async function releaseJob({ jobId, userId, deviceId, leaseToken, leaseRevision, workId, reason, runAfterMs = 30_000 }) {
   return leaseCommit({ jobId, userId, deviceId, leaseToken, leaseRevision }, async (tx, { job, now }) => {
   const delay = Math.max(1_000, Math.min(15 * 60_000, Math.floor(Number(runAfterMs) || 30_000)));
+    // A release before the read grant keeps this job's reservation. After
+    // grant the next provider read needs a fresh, backoff-limited job.
+    const interrupted = job.params?.relationshipRecheckVersion === 1
+      && leaseDriverContinuation(job.continuation).driverPhase !== "complete"
+      && await require("./fan-relationship-recheck").interruptRelationshipRead(tx, job, now);
     const updated = await tx.jobInstance.updateMany({
       where: {
         id: job.id,
@@ -2165,18 +2178,22 @@ async function releaseJob({ jobId, userId, deviceId, leaseToken, leaseRevision, 
         leaseRevision,
       },
       data: {
-        status: "SCHEDULED",
-        nextRunAt: new Date(now.getTime() + delay),
-        // A cooperative lease release is not a failed attempt. Keep the reason
-        // in bounded progress diagnostics, never as a fake retry failure.
-        lastError: null,
-        progress: {
-          ...object(job.progress),
-          waitKind: waitKind(reason),
-          waitReason: clean(reason, 500) || "worker released lease",
-          waitingSince: now.toISOString(),
-          retryAt: new Date(now.getTime() + delay).toISOString(),
-        },
+        ...(interrupted ? {
+          status: "FAILED", completedAt: now, lastError: "FAN_RELATIONSHIP_READ_INTERRUPTED",
+        } : {
+          status: "SCHEDULED",
+          nextRunAt: new Date(now.getTime() + delay),
+          // A cooperative lease release is not a failed attempt. Keep the reason
+          // in bounded progress diagnostics, never as a fake retry failure.
+          lastError: null,
+          progress: {
+            ...object(job.progress),
+            waitKind: waitKind(reason),
+            waitReason: clean(reason, 500) || "worker released lease",
+            waitingSince: now.toISOString(),
+            retryAt: new Date(now.getTime() + delay).toISOString(),
+          },
+        }),
         claimedAt: null,
         claimedByDeviceId: null,
         leaseUntil: null,
@@ -2189,6 +2206,10 @@ async function releaseJob({ jobId, userId, deviceId, leaseToken, leaseRevision, 
       await tx.fanObservationReadLease.deleteMany({
         where: { jobId: job.id, deviceId, leaseRevision },
       });
+    }
+    if (interrupted) {
+      await recordJobFailure({ db: tx, job, error: "FAN_RELATIONSHIP_READ_INTERRUPTED", terminal: true, retryAfterAt: null });
+      return { id: job.id, status: "FAILED", retryAt: null, attempts: job.attempts };
     }
   return { id: job.id, status: "SCHEDULED", retryAt: new Date(now.getTime() + delay), attempts: job.attempts };
   }, { allowExpired: true, profile: "JOB_COMPLETION" });

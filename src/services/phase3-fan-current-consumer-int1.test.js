@@ -247,7 +247,8 @@ test("Phase3 Likes point refresh request is one bounded deduplicated batch, neve
 
 test("Phase3 Likes planning collects only refresh-required current failures before out-of-transaction scheduling", () => {
   const source = fs.readFileSync(path.join(__dirname, "likes-service.js"), "utf8");
-  assert.match(source, /eligibility\.refreshRequired === true[\s\S]*refreshFanIds\.add/);
+  assert.match(source, /eligibility\.refreshRequired === true[\s\S]*refreshPlan\.add\(candidate\.ownerFanId, refreshFields/);
+  assert.match(source, /refreshTargets: result\.refreshTargets/);
   assert.match(source, /planLikes\(input\)[\s\S]*withCreatorLock[\s\S]*scheduleLikesCurrentRefresh/);
   assert.match(source, /scheduleLikesCurrentRefresh[\s\S]*scheduleDurableFanDataRefreshDebt[\s\S]*scheduleFanRefresh/);
   assert.doesNotMatch(source, /for \(const candidate of available\)[\s\S]{0,900}scheduleFanDataPointRefresh/);
@@ -315,7 +316,7 @@ test("Phase3 commit-time refresh scheduling occurs outside prepare-write transac
 
 test("Phase3 Follow Back planning collects refresh-required fans and schedules one bounded batch after advisory lock", () => {
   const source = fs.readFileSync(path.join(__dirname, "follow-back-service.js"), "utf8");
-  assert.match(source, /eligibility\.refreshRequired === true[\s\S]*refreshFanIds\.add/);
+  assert.match(source, /eligibility\.refreshRequired === true[\s\S]*refreshPlan\.add\(candidate\.fanId, eligibility\.refreshFields, candidate\)/);
   assert.match(source, /scheduleFollowBackCurrentRefresh[\s\S]*scheduleDurableFanDataRefreshDebt[\s\S]*scheduleFanRefresh/);
   assert.match(source, /planFollowBack\(input\)[\s\S]*withDbAdvisoryXactLock[\s\S]*scheduleFollowBackCurrentRefresh/);
 });
@@ -413,7 +414,7 @@ test("Phase3 Refollow source preserves compensation-safe FOLLOW while UNFOLLOW r
   const follow = fs.readFileSync(path.join(__dirname, "follow-automation-service.js"), "utf8");
   const action = fs.readFileSync(path.join(__dirname, "automation-action-delivery-service.js"), "utf8");
   assert.match(follow, /delivery\.actionType === FOLLOW_FAN_ACTION_TYPE[\s\S]*recovery[\s\S]*return \{ ok: true, candidate \}/);
-  assert.match(follow, /eligibility\.refreshRequired === true[\s\S]*refreshFanIds\.add/);
+  assert.match(follow, /eligibility\.refreshRequired === true[\s\S]*refreshPlan\.add\(candidate\.fanId, eligibility\.refreshFields, candidate\)/);
   assert.match(follow, /planFollowAutomation\(input\)[\s\S]*withDbAdvisoryXactLock[\s\S]*scheduleRefollowCurrentRefresh/);
   assert.match(action, /moduleKey === FOLLOW_AUTOMATION_MODULE_KEY[\s\S]*validateFollowAutomationDelivery[\s\S]*validationActionError/);
 });
@@ -484,7 +485,7 @@ test("Phase3 Bump planning point refresh is one bounded deduplicated batch", asy
 test("Phase3 Bump planning + commit refresh scheduling remains outside write transactions", () => {
   const bump = fs.readFileSync(path.join(__dirname, "bump-service.js"), "utf8");
   const action = fs.readFileSync(path.join(__dirname, "automation-action-delivery-service.js"), "utf8");
-  assert.match(bump, /currentDecision\.refreshRequired === true[\s\S]*refreshFanIds\.add/);
+  assert.match(bump, /currentDecision\.refreshRequired === true[\s\S]*refreshPlan\.add\(candidate\.fanId, currentDecision\.refreshFields, candidate\)/);
   assert.match(bump, /withDbAdvisoryXactLock[\s\S]*scheduleBumpCurrentRefresh/);
   assert.match(action, /moduleKey === "bumps"[\s\S]*validateBumpDelivery[\s\S]*validationActionError/);
   assert.match(action, /catch \(error\)[\s\S]*scheduleValidationFanRefresh[\s\S]*"prepare_write"/);
@@ -598,11 +599,16 @@ test("Phase3 scale pre-closure keeps fan-current planning and refresh batches bo
   assert.match(likes, /consumerKey: "likes:planning", limit: take/);
   assert.doesNotMatch(likes, /take: Math\.min\(2000/);
   assert.match(followBack, /batchSize = fanId \? 1 : 500/);
-  assert.match(followBack, /refreshFanIds\.size < 500/);
+  assert.match(followBack, /newRefreshPlan\(\)[\s\S]*refreshPlan\.result\(\)/);
+  const plan = require("./fan-refresh-targets").newRefreshPlan();
+  for (let i = 0; i <= 500; i++) plan.add(String(i), ["blocked"]);
+  assert.equal(plan.result().refreshFanIds.length, 500);
+  assert.equal(plan.result().refreshTargets.length, 500);
+  assert.equal(plan.result().refreshFanIds.includes("500"), false);
   assert.match(followBack, /consumerKey: "follow_back:planning", limit: batchSize/);
   assert.doesNotMatch(followBack, /while \(!exhausted/);
   assert.match(refollow, /batchSize = fanId \? 1 : 500/);
-  assert.match(refollow, /refreshFanIds\.size < 500/);
+  assert.match(refollow, /newRefreshPlan\(\)[\s\S]*refreshPlan\.result\(\)/);
   assert.match(refollow, /consumerKey: "follow_automation:planning", limit: batchSize/);
   assert.doesNotMatch(refollow, /for \(;;\)/);
   assert.match(bump, /candidateBatchSize[\s\S]*Math\.max\(1, Number\(limit\)/);

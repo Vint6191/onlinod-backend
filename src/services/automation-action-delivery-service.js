@@ -132,7 +132,11 @@ async function scheduleValidationFanRefresh(delivery, validation, trigger = "val
       reason: `${delivery.moduleKey || "fan"}_current_refresh_required`,
       priority: 90,
       params: {
-        consumer: delivery.moduleKey || "automation",
+        // Match planner coordinates. Likes and Bumps use the subscriber
+        // snapshot, not the generation of an individual post or message.
+        consumer: delivery.moduleKey === FOLLOW_AUTOMATION_MODULE_KEY ? "follow_automation" : delivery.moduleKey || "automation",
+        generation: ["likes", "bumps"].includes(delivery.moduleKey) ? null : delivery.generation,
+        snapshotRunId: validation.snapshotRunId || delivery.payload?.snapshotRunId || null,
         trigger,
         ...(Array.isArray(validation.refreshFields) && validation.refreshFields.length
           ? { refreshFields: [...new Set(validation.refreshFields.map((value) => clean(value, 80)).filter(Boolean))] }
@@ -1741,15 +1745,16 @@ function relationshipEffectRefreshTarget(delivery) {
     creatorId: delivery.creatorId,
     onlyFansUserId: delivery.targetId || delivery.fanId,
     deliveryId: delivery.id,
+    generation: delivery.generation,
     effectCausalLowerAt: clean(result.effectCausalLowerAt, 120),
     effectCausalUpperAt: clean(result.effectCausalUpperAt, 120),
   };
 }
 
-async function ensureRelationshipEffectFanRefresh(delivery) {
+function relationshipEffectRefreshRequest(delivery) {
   const target = relationshipEffectRefreshTarget(delivery);
   if (!target) return null;
-  return scheduleFanDataPointRefresh({
+  return {
     agencyId: target.agencyId,
     creatorId: target.creatorId,
     onlyFansUserIds: [target.onlyFansUserId],
@@ -1758,10 +1763,28 @@ async function ensureRelationshipEffectFanRefresh(delivery) {
     params: {
       causalBarrierKey: `automation-effect:${target.deliveryId}`,
       sourceDeliveryId: target.deliveryId,
+      generation: target.generation,
+      relationshipRecheckVersion: 1,
+      fanDataProfileMaxAttempts: 1,
+      refreshFields: ["creatorFollowsFan"],
       effectCausalLowerAt: target.effectCausalLowerAt,
       effectCausalUpperAt: target.effectCausalUpperAt,
     },
-  });
+  };
+}
+
+async function ensureRelationshipEffectFanRefresh(delivery) {
+  const target = relationshipEffectRefreshTarget(delivery);
+  if (!target) return null;
+  // The durable request committed with the effect. Losing this immediate
+  // dispatch is safe: bounded maintenance also processes READY rows.
+  try {
+    return await require("./fan-relationship-recheck").maintainRelationshipRechecks({
+      db: prisma, deliveryId: target.deliveryId, limit: 1,
+    });
+  } catch {
+    return null;
+  }
 }
 
 async function updateCandidateFromTerminal(delivery, status, failureCode, db = prisma) {
@@ -1904,6 +1927,8 @@ async function completeActionDelivery(input) {
     const latest = await tx.automationDelivery.findUnique({ where: { id: delivery.id } });
     await updateCandidateFromTerminal(latest, terminalStatus, outcomeCode, tx);
     await followBackTarget.settleWaiting(tx,latest,terminalStatus,outcomeCode);
+    const target = relationshipEffectRefreshTarget(latest);
+    if (target) await require("./fan-relationship-recheck").registerRelationshipRecheck(tx, target);
     return latest;
   }, { timeout: 30_000 });
   await ensureRelationshipEffectFanRefresh(finalDelivery);
@@ -2415,6 +2440,7 @@ async function retrySafeFailures({ agencyId, actorUserId, creatorId = null, modu
 }
 
 module.exports = {
+  relationshipEffectRefreshRequest,
   ACTION_FAIR_CANDIDATES_SQL,
   ActionDeliveryError,
   NORMAL_CLAIMABLE_STATUSES,

@@ -253,8 +253,7 @@ async function planFollowAutomationLocked({ db, agencyId, creatorId, userId, fan
     completedToday, activeCycles, workerCount: await sessionWriteWorkerCount({ agencyId, creatorId, db }),
   };
   const skip = (code) => { summary.skipped[code] = (summary.skipped[code] || 0) + 1; };
-  const refreshFanIds = new Set();
-  const refreshFields = new Set();
+  const refreshPlan = require("./fan-refresh-targets").newRefreshPlan();
   const batchSize = fanId ? 1 : 500;
   if (fanId || capacity > 0) {
     const page = fanId ? null : await readSubscriberConsumerPage({ db, agencyId, creatorId, runId: directory.currentRunId,
@@ -299,9 +298,8 @@ async function planFollowAutomationLocked({ db, agencyId, creatorId, userId, fan
       const eligibility = evaluateRefollowCurrent(candidate, current, settings, now);
       if (!eligibility.eligible) {
         skip(eligibility.code);
-        if (eligibility.refreshRequired === true && candidate.fanId && refreshFanIds.size < 500) {
-          refreshFanIds.add(String(candidate.fanId));
-          for (const field of eligibility.refreshFields || []) refreshFields.add(String(field));
+        if (eligibility.refreshRequired === true && candidate.fanId) {
+          refreshPlan.add(candidate.fanId, eligibility.refreshFields, candidate);
         }
         if (fanId) await db.followAutomationCandidate.update({
           where: { id: candidate.id },
@@ -366,8 +364,7 @@ async function planFollowAutomationLocked({ db, agencyId, creatorId, userId, fan
   }
   return {
     ok: true, creatorId, source, summary,
-    refreshFanIds: [...refreshFanIds].slice(0, 500),
-    refreshFields: [...refreshFields],
+    ...refreshPlan.result(),
   };
 }
 
@@ -378,12 +375,12 @@ async function scheduleRefollowCurrentRefresh({
   fanIds = [],
   priority = 65,
   trigger = "planning",
-  refreshFields = [],
+  refreshFields = [], refreshTargets, generation, snapshotRunId,
   scheduleFanRefresh = (args) => scheduleFanDataPointRefresh({ ...args, db }),
 } = {}) {
   return scheduleDurableFanDataRefreshDebt({
     agencyId, creatorId, fanIds, consumer: "follow_automation", reason: "refollow_current_unknown",
-    priority: Math.max(85, Number(priority) || 60), trigger, refreshFields, scheduleFanRefresh,
+    priority: Math.max(85, Number(priority) || 60), trigger, refreshFields, refreshTargets, generation, snapshotRunId, scheduleFanRefresh,
   });
 }
 
@@ -402,6 +399,7 @@ async function planFollowAutomation(input) {
     priority: input.priority || 65,
     trigger: "planning",
     refreshFields: result.refreshFields || [],
+    refreshTargets: result.refreshTargets,
     scheduleFanRefresh: input.scheduleFanRefresh || ((args) => scheduleFanDataPointRefresh({ ...args, db })),
   });
   if (!fanRefresh.requested) return { ...result, refreshFanIds: [] };

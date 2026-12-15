@@ -238,7 +238,7 @@ async function planFollowBackLocked({ db, agencyId, creatorId, userId, fanId = n
     workerCount: await sessionWriteWorkerCount({ agencyId, creatorId, db }),
   };
   const skip = (code) => { summary.skipped[code] = (summary.skipped[code] || 0) + 1; };
-  const refreshFanIds = new Set();
+  const refreshPlan = require("./fan-refresh-targets").newRefreshPlan();
 
   const batchSize = fanId ? 1 : 500;
   if (fanId || capacity > 0) {
@@ -264,7 +264,7 @@ async function planFollowBackLocked({ db, agencyId, creatorId, userId, fanId = n
       const eligibility = evaluateFollowBackCurrent(candidate, current, settings, now);
       if (!eligibility.eligible) {
         skip(eligibility.code);
-        if (eligibility.refreshRequired === true && candidate.fanId && refreshFanIds.size < 500) refreshFanIds.add(String(candidate.fanId));
+        if (eligibility.refreshRequired === true && candidate.fanId) refreshPlan.add(candidate.fanId, eligibility.refreshFields, candidate);
         // The projection remains the source of discovery metadata. For broad
         // planning sweeps we expose the calculated skip code in the summary/UI
         // without issuing thousands of no-op row updates. Manual fan actions do
@@ -365,7 +365,7 @@ async function planFollowBackLocked({ db, agencyId, creatorId, userId, fanId = n
     }
 
   }
-  return { ok: true, creatorId, source, summary, refreshFanIds: [...refreshFanIds].slice(0, 500) };
+  return { ok: true, creatorId, source, summary, ...refreshPlan.result() };
 }
 
 async function scheduleFollowBackCurrentRefresh({
@@ -375,12 +375,12 @@ async function scheduleFollowBackCurrentRefresh({
   fanIds = [],
   priority = 60,
   trigger = "planning",
-  refreshFields = [],
+  refreshFields = [], refreshTargets, generation, snapshotRunId,
   scheduleFanRefresh = (args) => scheduleFanDataPointRefresh({ ...args, db }),
 } = {}) {
   return scheduleDurableFanDataRefreshDebt({
     agencyId, creatorId, fanIds, consumer: "follow_back", reason: "follow_back_current_unknown",
-    priority: Math.max(85, Number(priority) || 60), trigger, refreshFields, scheduleFanRefresh,
+    priority: Math.max(85, Number(priority) || 60), trigger, refreshFields, refreshTargets, generation, snapshotRunId, scheduleFanRefresh,
   });
 }
 
@@ -396,6 +396,8 @@ async function planFollowBack(input) {
     agencyId: input.agencyId,
     creatorId: input.creatorId,
     fanIds: result.refreshFanIds,
+    refreshFields: result.refreshFields || [],
+    refreshTargets: result.refreshTargets,
     priority: input.priority || 60,
     trigger: "planning",
     scheduleFanRefresh: input.scheduleFanRefresh || ((args) => scheduleFanDataPointRefresh({ ...args, db })),

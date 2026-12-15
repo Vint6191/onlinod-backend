@@ -5,7 +5,8 @@ const { dbAuthorityNow } = require("./db-time-authority-service");
 const { runDbTransaction, lockDbAdvisoryXact } = require("./db-transaction-service");
 const { FAN_DATA_REFRESH_SCHEDULE_LOCK_KEY } = require("./provider-capacity-authority-service");
 const { boundedFanIds } = require("./fan-data-input");
-const { compatibleFieldsSatisfied } = require("./fan-data-batch-authority");
+const { targetsFor, commonFields } = require("./fan-refresh-targets");
+const { compatibleFieldsSatisfied, requestsValue } = require("./fan-data-batch-authority");
 
 const FRESH_MS = 120_000;
 const RETRY_MS = 60_000;
@@ -22,21 +23,25 @@ const unavailable = outcome => outcome === "UNAVAILABLE" || outcome === "REUSED_
 // priority, trigger, actor and dispatch time are deliberately not coordinates.
 function demandsFor(params) {
   const barriers = new Map((params.causalBarriers || []).map(item => [item.fanId, item.key]));
-  const common = [
-    params.consumer || null, fields(params), params.sourceDeliveryId || null,
-    params.effectCausalLowerAt || null, params.effectCausalUpperAt || null,
-    params.generation ?? null, params.snapshotRunId ?? null, params.collectionGeneration ?? null,
-    params.requestedRevision ?? null, params.requestedFreshnessCutoffAt ?? null,
-    params.campaignRefreshQueueVersion ?? null,
-  ];
-  const shared = digest([common, params.causalBarrierKey || null]);
-  return id => barriers.has(id) ? digest([common, barriers.get(id)]) : shared;
+  const target = targetsFor(params);
+  return id => {
+    const { refreshFields, generation, snapshotRunId, attempt } = target(id);
+    const coordinates = [
+      params.consumer || null, refreshFields, params.sourceDeliveryId || null,
+      params.effectCausalLowerAt || null, params.effectCausalUpperAt || null,
+      generation, snapshotRunId, params.collectionGeneration ?? null,
+      params.requestedRevision ?? null, params.requestedFreshnessCutoffAt ?? null,
+      params.campaignRefreshQueueVersion ?? null,
+    ];
+    if (attempt) coordinates.push(attempt.requirementId, attempt.revision);
+    return digest([coordinates, barriers.has(id) ? barriers.get(id) : params.causalBarrierKey || null]);
+  };
 }
 
 // An old complete=true can certify an entire set only with an exact count,
 // zero errors, no unknowns and no opaque reuse. A bare DONE is not evidence.
 function legacyCovered(result, count, params = {}) {
-  return result?.complete === true && !result.coverage && !fields(params).length
+  return result?.complete === true && !result.coverage && !fields(params).length && !params.refreshTargets && !params.sourceDeliveryId
     && result.refreshed === count && (result.requested ?? count) === count
     && !(result.errors || result.unavailable || result.reused || result.failures?.length);
 }
@@ -154,8 +159,15 @@ async function scheduleFanPoint({ db, agencyId, creatorId, params, priority, now
       const key = demandsFor(params);
       const rangeKey = "fan-data:targets:" + digest(missing.map(id => [id, key(id)]));
       const pending = { ...params, rangeKey, fanIds: missing, fanPointCoverageVersion: 1 };
+      const selected = new Set(missing);
+      if (params.refreshTargets) {
+        pending.refreshTargets = params.refreshTargets.filter(item => selected.has(item.fanId));
+        pending.refreshFields = commonFields(pending.refreshTargets);
+      }
+      if (params.campaignRefreshAttempts) {
+        pending.campaignRefreshAttempts = params.campaignRefreshAttempts.filter(item => selected.has(item.fanId));
+      }
       if (params.causalBarriers) {
-        const selected = new Set(missing);
         pending.causalBarriers = params.causalBarriers.filter(item => selected.has(item.fanId));
       }
       // A new dispatch has its own immutable row. Semantic exclusion is the
@@ -187,15 +199,16 @@ function safeCode(code, fallback) {
 
 // Called after projection in the same transaction as the checked prefix.
 // The pending MALFORMED item, if any, is outside chunkResult.fanIds.
-async function recordFanPoint({ db, job, chunkResult, now }) {
+async function recordFanPoint({ db, job, chunkResult, failureReceipt, now }) {
   const ids = chunkResult.fanIds || [];
   if (!ids.length) return;
   const key = demandsFor(job.params);
-  const required = fields(job.params);
+  const target = targetsFor(job.params);
+  const quarantined = new Set(failureReceipt?.quarantinedFanIds || []);
   const failure = new Map((chunkResult.terminalFailures || []).map(item => [item.fanId, item.code]));
   const items = new Map((chunkResult.items || []).map(item => [String(item.onlyFansUserId),item]));
   const cached = new Set(chunkResult.reusedFanIds || []), missing = new Set(chunkResult.reusedUnavailableFanIds || []);
-  const current = required.length ? await db.creatorFan.findMany({
+  const current = ids.some(id => target(id).refreshFields.length) ? await db.creatorFan.findMany({
     where: { creatorId: job.creatorId, onlyFansUserId: { in: ids } }, include: { relationshipCurrent:true, valueCurrent:true },
   }) : [];
   const byId = new Map(current.map(fan => [fan.onlyFansUserId,fan]));
@@ -203,11 +216,16 @@ async function recordFanPoint({ db, job, chunkResult, now }) {
   const records = ids.map(fanId => {
     const raw = items.get(fanId);
     const reuse = cached.has(fanId);
-    const unavailableValue = missing.has(fanId) || raw?.value?.availability === "UNAVAILABLE";
-    const backed = reuse || (required.length ? compatibleFieldsSatisfied(byId.get(fanId), required, job.createdAt, now, campaignFanRefreshIsFresh)
-      : ["AVAILABLE","UNAVAILABLE"].includes(raw?.value?.availability));
+    const required = target(fanId).refreshFields;
+    const monetary = requestsValue(required);
+    const unavailableValue = monetary && (missing.has(fanId) || raw?.value?.availability === "UNAVAILABLE");
+    // Reuse and a fresh response have the same burden of proof for each
+    // requested field. Spend availability is not a relationship fact.
+    const backed = required.length
+      ? compatibleFieldsSatisfied(byId.get(fanId), required, job.createdAt, now, campaignFanRefreshIsFresh, job.params)
+      : reuse || ["AVAILABLE","UNAVAILABLE"].includes(raw?.value?.availability);
     let outcome, code = null;
-    if (failure.has(fanId) || !backed) {
+    if (!backed || (failure.has(fanId) && (monetary || failure.get(fanId) !== "OF_PROFILE_VALUE_MALFORMED"))) {
       outcome = "FAILED";
       code = safeCode(failure.get(fanId), failure.has(fanId) ? "FAN_PROFILE_FAILED" : "FAN_FIELDS_MISSING");
     } else if (reuse) outcome = unavailableValue ? "REUSED_UNAVAILABLE" : "REUSED";
@@ -217,9 +235,11 @@ async function recordFanPoint({ db, job, chunkResult, now }) {
     const freshFrom = reuse ? job.createdAt : now;
     return { fanId, outcome, code, demandKey:key(fanId),
       freshUntil: outcome === "FAILED" ? null : stamp(freshFrom, FRESH_MS),
-      retryAt: outcome === "FAILED" ? stamp(now, RETRY_MS) : null };
+      retryAt: outcome === "FAILED" && !quarantined.has(fanId) ? stamp(now, RETRY_MS) : null };
   });
   await saveReceipts(db, job, records, now);
+  if (job.params.relationshipRecheckVersion === 1)
+    await require("./fan-relationship-recheck").settleRelationshipRead(db, job);
 }
 
 async function saveReceipts(db, job, records, now) {
@@ -255,12 +275,18 @@ async function finishFanPoint({ db, job, demandCoverage }) {
   // Campaign owns the delay (or quarantine) of its demand. It may reject a
   // reading at final reconciliation despite a successful provider response.
   const rejected = new Set(demandCoverage?.failedFanIds || []);
-  const failedDemand = campaign ? await db.creatorFanRefreshDemand.findMany({
-    where: { agencyId:job.agencyId, creatorId:job.creatorId, onlyFansUserId:{in:ids},
-      status:"FAILED", lastFailedAt:{gte:job.claimedAt || job.createdAt} },
-    select:{ onlyFansUserId:true, nextRetryAt:true, quarantinedAt:true },
+  const target = targetsFor(job.params);
+  const failedDemand = campaign && rejected.size ? await db.creatorFanRefreshDemand.findMany({
+    where: { agencyId:job.agencyId, creatorId:job.creatorId, onlyFansUserId:{in:[...rejected]}, status:"FAILED" },
+    select:{ id:true, onlyFansUserId:true, requestedRevision:true, nextRetryAt:true, quarantinedAt:true },
   }) : [];
-  const debt = new Map(failedDemand.map(item => [item.onlyFansUserId, item]));
+  const debt = new Map();
+  for (const item of failedDemand) {
+    const { attempt } = target(item.onlyFansUserId);
+    if (job.params.campaignRefreshAttempts == null ||
+        (attempt?.requirementId === item.id && attempt.revision === item.requestedRevision))
+      debt.set(item.onlyFansUserId, item);
+  }
   const summary = { requested:ids.length, confirmed:0, unavailable:0, failed:0, quarantined:0 };
   let refreshed=0, cached=0;
   const failures = [], retryTimes = [], amendments = [];
@@ -276,12 +302,13 @@ async function finishFanPoint({ db, job, demandCoverage }) {
       summary.failed++;
       const code = missing ? "FAN_REFRESH_EVIDENCE_MISSING" : row.code || "FAN_REFRESH_DEMAND_UNSATISFIED";
       const demand = debt.get(fanId);
-      const retryAt = campaign ? demand?.nextRetryAt || null : row?.retryAt || stamp(now,RETRY_MS);
-      if (demand?.quarantinedAt) summary.quarantined++;
+      const externalBudget = campaign || job.params?.relationshipRecheckVersion === 1;
+      const retryAt = demand ? demand.nextRetryAt : row?.retryAt || (externalBudget ? null : stamp(now,RETRY_MS));
+      if (demand?.quarantinedAt || (campaign && !demand && row?.outcome === "FAILED" && !retryAt)) summary.quarantined++;
       if (retryAt) retryTimes.push(retryAt);
       if (failures.length < 10) failures.push({ fanId, code });
       // Never re-arm a previous failure at completion of a long batch.
-      if (missing || campaign || rejected.has(fanId))
+      if (missing || rejected.has(fanId))
         amendments.push({ ...unique, outcome:"FAILED", code, retryAt });
       continue;
     }

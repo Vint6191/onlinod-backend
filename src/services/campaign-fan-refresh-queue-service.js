@@ -3,6 +3,7 @@ const { runDbTransaction } = require("./db-transaction-service");
 
 
 const { lockRefreshCreator, publishRefreshWrite } = require("./fan-refresh-retirement-service");
+const { REPAIR_LIMIT } = require("./campaign-refresh-status-service");
 const crypto = require("node:crypto");
 const { CAMPAIGN_FAN_VALUE_FRESHNESS_MS, COLLECTION_FUTURE_SKEW_TOLERANCE_MS } = require("./analytics-freshness-policy");
 const { dbAuthorityNow } = require("./db-time-authority-service");
@@ -327,6 +328,13 @@ async function incrementCoverage(db, { creatorId, scanRunId, expected = 0, alrea
   });
 }
 
+// A value-only repair owns value coverage, never a source failure or retry window.
+const SOURCE_ALLOWS_REFRESH_PROJECTION = `(s."membershipCoverageStatus" = 'COMPLETE'::"AnalyticsCoverageStatus"
+  AND s."status" <> 'FAILED'::"AnalyticsCoverageStatus" AND s."retryAfterAt" IS NULL)`;
+function sourceAllowsRefreshProjection(state) {
+  return state?.membershipCoverageStatus === "COMPLETE" && state.status !== "FAILED" && !state.retryAfterAt;
+}
+
 async function reconcileCampaignFanValueCoverage({ db, creatorId, scanRunId, now = null } = {}) {
   if (!db?.creatorCampaignCollectionState?.findUnique || !creatorId || !scanRunId) return null;
   const state = await db.creatorCampaignCollectionState.findUnique({ where: { creatorId } });
@@ -334,7 +342,7 @@ async function reconcileCampaignFanValueCoverage({ db, creatorId, scanRunId, now
   if (!coverage.matches) return state;
   const effectiveNow = asDate(now) || await dbAuthorityNow({ db, fallbackNow: new Date() });
   const freshnessStatus = coverage.outstanding > 0 ? "QUEUED" : (coverage.failed > 0 || coverage.unavailable > 0) ? "PARTIAL" : "COMPLETE";
-  const membershipComplete = String(state?.membershipCoverageStatus || "") === "COMPLETE";
+  const membershipComplete = sourceAllowsRefreshProjection(state);
   const frontierComplete = String(state?.campaignFrontierFreshnessStatus || "") === "COMPLETE";
   const overallComplete = membershipComplete && frontierComplete && freshnessStatus === "COMPLETE";
   const update = {
@@ -625,25 +633,25 @@ async function reconcileCampaignFanRefreshDemandsFromCanonicalObservationsSetBas
             ELSE 'COMPLETE'::"AnalyticsCoverageStatus"
           END,
           "status" = CASE
-            WHEN s."membershipCoverageStatus" = 'COMPLETE'::"AnalyticsCoverageStatus"
+            WHEN ${SOURCE_ALLOWS_REFRESH_PROJECTION}
              AND s."campaignFrontierFreshnessStatus" = 'COMPLETE'::"AnalyticsCoverageStatus"
              AND GREATEST(0, s."fanValueOutstanding" - d."queuedDone") = 0
              AND GREATEST(0, s."fanValueFailed" - d."failedDone") = 0
              AND s."fanValueUnavailable" + d."unavailableDone" = 0
               THEN 'COMPLETE'::"AnalyticsCoverageStatus"
-            WHEN s."membershipCoverageStatus" = 'COMPLETE'::"AnalyticsCoverageStatus"
+            WHEN ${SOURCE_ALLOWS_REFRESH_PROJECTION}
               THEN 'PARTIAL'::"AnalyticsCoverageStatus"
             ELSE s."status"
           END,
-          "retryAfterAt" = CASE WHEN s."membershipCoverageStatus" = 'COMPLETE'::"AnalyticsCoverageStatus" THEN NULL ELSE s."retryAfterAt" END,
+          "retryAfterAt" = CASE WHEN ${SOURCE_ALLOWS_REFRESH_PROJECTION} THEN NULL ELSE s."retryAfterAt" END,
           "lastErrorCode" = CASE
-            WHEN s."membershipCoverageStatus" <> 'COMPLETE'::"AnalyticsCoverageStatus" THEN s."lastErrorCode"
+            WHEN NOT ${SOURCE_ALLOWS_REFRESH_PROJECTION} THEN s."lastErrorCode"
             WHEN GREATEST(0, s."fanValueOutstanding" - d."queuedDone") > 0 THEN 'CAMPAIGN_FAN_VALUE_REFRESH_PENDING'
             WHEN GREATEST(0, s."fanValueFailed" - d."failedDone") > 0 OR s."fanValueUnavailable" + d."unavailableDone" > 0 THEN 'CAMPAIGN_FAN_VALUE_REFRESH_PARTIAL'
             ELSE NULL
           END,
           "lastErrorMessage" = CASE
-            WHEN s."membershipCoverageStatus" <> 'COMPLETE'::"AnalyticsCoverageStatus" THEN s."lastErrorMessage"
+            WHEN NOT ${SOURCE_ALLOWS_REFRESH_PROJECTION} THEN s."lastErrorMessage"
             WHEN GREATEST(0, s."fanValueOutstanding" - d."queuedDone") > 0
               THEN 'Campaign membership is complete; ' || GREATEST(0, s."fanValueOutstanding" - d."queuedDone")::text || ' FanData refreshes are still outstanding'
             WHEN GREATEST(0, s."fanValueFailed" - d."failedDone") > 0 OR s."fanValueUnavailable" + d."unavailableDone" > 0
@@ -651,7 +659,7 @@ async function reconcileCampaignFanRefreshDemandsFromCanonicalObservationsSetBas
             ELSE NULL
           END,
           "lastCompleteScanRunId" = CASE
-            WHEN s."membershipCoverageStatus" = 'COMPLETE'::"AnalyticsCoverageStatus"
+            WHEN ${SOURCE_ALLOWS_REFRESH_PROJECTION}
              AND s."campaignFrontierFreshnessStatus" = 'COMPLETE'::"AnalyticsCoverageStatus"
              AND GREATEST(0, s."fanValueOutstanding" - d."queuedDone") = 0
              AND GREATEST(0, s."fanValueFailed" - d."failedDone") = 0
@@ -661,7 +669,7 @@ async function reconcileCampaignFanRefreshDemandsFromCanonicalObservationsSetBas
           END,
           "baselineVerifiedAt" = CASE
             WHEN s."mode" = 'full'
-             AND s."membershipCoverageStatus" = 'COMPLETE'::"AnalyticsCoverageStatus"
+             AND ${SOURCE_ALLOWS_REFRESH_PROJECTION}
              AND s."campaignFrontierFreshnessStatus" = 'COMPLETE'::"AnalyticsCoverageStatus"
              AND GREATEST(0, s."fanValueOutstanding" - d."queuedDone") = 0
              AND GREATEST(0, s."fanValueFailed" - d."failedDone") = 0
@@ -669,7 +677,7 @@ async function reconcileCampaignFanRefreshDemandsFromCanonicalObservationsSetBas
               THEN $3 ELSE s."baselineVerifiedAt" END,
           "baselineObservedAt" = CASE
             WHEN s."mode" = 'full'
-             AND s."membershipCoverageStatus" = 'COMPLETE'::"AnalyticsCoverageStatus"
+             AND ${SOURCE_ALLOWS_REFRESH_PROJECTION}
              AND s."campaignFrontierFreshnessStatus" = 'COMPLETE'::"AnalyticsCoverageStatus"
              AND GREATEST(0, s."fanValueOutstanding" - d."queuedDone") = 0
              AND GREATEST(0, s."fanValueFailed" - d."failedDone") = 0
@@ -677,7 +685,7 @@ async function reconcileCampaignFanRefreshDemandsFromCanonicalObservationsSetBas
               THEN s."membershipObservedAt" ELSE s."baselineObservedAt" END,
           "baselineGeneration" = CASE
             WHEN s."mode" = 'full'
-             AND s."membershipCoverageStatus" = 'COMPLETE'::"AnalyticsCoverageStatus"
+             AND ${SOURCE_ALLOWS_REFRESH_PROJECTION}
              AND s."campaignFrontierFreshnessStatus" = 'COMPLETE'::"AnalyticsCoverageStatus"
              AND GREATEST(0, s."fanValueOutstanding" - d."queuedDone") = 0
              AND GREATEST(0, s."fanValueFailed" - d."failedDone") = 0
@@ -685,7 +693,7 @@ async function reconcileCampaignFanRefreshDemandsFromCanonicalObservationsSetBas
               THEN s."activeGeneration" ELSE s."baselineGeneration" END,
           "lastCatchupCompletedAt" = CASE
             WHEN s."mode" = 'catchup'
-             AND s."membershipCoverageStatus" = 'COMPLETE'::"AnalyticsCoverageStatus"
+             AND ${SOURCE_ALLOWS_REFRESH_PROJECTION}
              AND s."campaignFrontierFreshnessStatus" = 'COMPLETE'::"AnalyticsCoverageStatus"
              AND GREATEST(0, s."fanValueOutstanding" - d."queuedDone") = 0
              AND GREATEST(0, s."fanValueFailed" - d."failedDone") = 0
@@ -693,7 +701,7 @@ async function reconcileCampaignFanRefreshDemandsFromCanonicalObservationsSetBas
               THEN $3 ELSE s."lastCatchupCompletedAt" END,
           "lastCatchupObservedAt" = CASE
             WHEN s."mode" = 'catchup'
-             AND s."membershipCoverageStatus" = 'COMPLETE'::"AnalyticsCoverageStatus"
+             AND ${SOURCE_ALLOWS_REFRESH_PROJECTION}
              AND s."campaignFrontierFreshnessStatus" = 'COMPLETE'::"AnalyticsCoverageStatus"
              AND GREATEST(0, s."fanValueOutstanding" - d."queuedDone") = 0
              AND GREATEST(0, s."fanValueFailed" - d."failedDone") = 0
@@ -701,7 +709,7 @@ async function reconcileCampaignFanRefreshDemandsFromCanonicalObservationsSetBas
               THEN s."membershipObservedAt" ELSE s."lastCatchupObservedAt" END,
           "lastCatchupGeneration" = CASE
             WHEN s."mode" = 'catchup'
-             AND s."membershipCoverageStatus" = 'COMPLETE'::"AnalyticsCoverageStatus"
+             AND ${SOURCE_ALLOWS_REFRESH_PROJECTION}
              AND s."campaignFrontierFreshnessStatus" = 'COMPLETE'::"AnalyticsCoverageStatus"
              AND GREATEST(0, s."fanValueOutstanding" - d."queuedDone") = 0
              AND GREATEST(0, s."fanValueFailed" - d."failedDone") = 0
@@ -842,6 +850,7 @@ async function requeueFailedWorkForDemand(db, { demand, now }) {
     const count = Math.max(0, Number(updated?.count || 0));
     if (!count) continue;
     requeued += count;
+    const source = await db.creatorCampaignCollectionState.findUnique?.({ where: { creatorId: demand.creatorId } });
     const coverageUpdated = await db.creatorCampaignCollectionState.updateMany({
       where: { creatorId: demand.creatorId, fanValueCoverageScanRunId: scanRunId, fanValueFailed: { gte: count } },
       data: {
@@ -849,10 +858,11 @@ async function requeueFailedWorkForDemand(db, { demand, now }) {
         fanValueOutstanding: { increment: count },
         fanValueFreshnessStatus: "QUEUED",
         fanValueCoverageUpdatedAt: now,
-        status: "PARTIAL",
-        retryAfterAt: null,
-        lastErrorCode: "CAMPAIGN_FAN_VALUE_REFRESH_RETRY_QUEUED",
-        lastErrorMessage: `Campaign FanData refresh retry queued for ${count} fan${count === 1 ? "" : "s"}`,
+        ...(sourceAllowsRefreshProjection(source) ? {
+          status: "PARTIAL",
+          lastErrorCode: "CAMPAIGN_FAN_VALUE_REFRESH_RETRY_QUEUED",
+          lastErrorMessage: `Campaign FanData refresh retry queued for ${count} fan${count === 1 ? "" : "s"}`,
+        } : {}),
       },
     });
     await assertCoverageMutationNotLost(db, {
@@ -870,7 +880,7 @@ function supportsSetBasedCampaignFanRefreshRecovery(db) {
 }
 
 
-async function recoverFailedCampaignFanRefreshDemandsSetBased({ db, now, creatorId = null, force = false, maxDemands = 200 } = {}) {
+async function recoverFailedCampaignFanRefreshDemandsSetBased({ db, now, creatorId = null, force = false, repairTargets, maxDemands = 200 } = {}) {
   const effectiveNow = asDate(now) || await dbAuthorityNow({ db, fallbackNow: new Date() });
   const scopedCreatorId = clean(creatorId, 180);
   if (!scopedCreatorId) return { recovered: 0, requeuedWork: 0, coverageRunsUpdated: 0, reason: "creator_required", topology: "set_based_v3_creator_scoped" };
@@ -881,14 +891,17 @@ async function recoverFailedCampaignFanRefreshDemandsSetBased({ db, now, creator
       FROM "CreatorFanRefreshDemand" d
       WHERE d."status" = 'FAILED'
         AND d."activeRefreshJobId" IS NULL
-        ${force ? "" : `AND (
+        ${force ? `AND EXISTS (
+          SELECT 1 FROM jsonb_to_recordset($5::jsonb) AS x("requirementId" text, revision int)
+          WHERE x."requirementId"=d.id AND x.revision=d."repairRevision"
+        )` : `AND (
           d."quarantinedAt" IS NULL
           AND d."nextRetryAt" IS NOT NULL
           AND d."nextRetryAt" <= $1
         )`}
         AND d."creatorId" = $3
       ORDER BY ${force ? 'COALESCE(d."nextRetryAt", d."lastFailedAt", d."updatedAt")' : 'd."nextRetryAt"'} ASC, d."id" ASC
-      FOR UPDATE SKIP LOCKED
+      ${force ? "FOR UPDATE" : "FOR UPDATE SKIP LOCKED"}
       LIMIT $4
     ), failed_work AS (
       SELECT w."id", w."demandId", w."creatorId", w."scanRunId"
@@ -938,6 +951,7 @@ async function recoverFailedCampaignFanRefreshDemandsSetBased({ db, now, creator
           "activeRefreshRevision" = NULL,
           "nextRetryAt" = NULL,
           "lastRetryAt" = $1,
+          "requestedRevision" = d."requestedRevision" + 1,
           "quarantinedAt" = CASE WHEN $2::boolean THEN NULL ELSE d."quarantinedAt" END,
           "retryAttempts" = CASE WHEN $2::boolean THEN 0 ELSE d."retryAttempts" END,
           "lastOutcome" = CASE WHEN $2::boolean THEN 'MANUAL_REPAIR_QUEUED' ELSE 'RETRY_QUEUED' END,
@@ -953,11 +967,11 @@ async function recoverFailedCampaignFanRefreshDemandsSetBased({ db, now, creator
           "fanValueOutstanding" = s."fanValueOutstanding" + d."failedCount",
           "fanValueFreshnessStatus" = 'QUEUED'::"AnalyticsCoverageStatus",
           "fanValueCoverageUpdatedAt" = $1,
-          "status" = 'PARTIAL'::"AnalyticsCoverageStatus",
-          "retryAfterAt" = NULL,
-          "lastErrorCode" = 'CAMPAIGN_FAN_VALUE_REFRESH_RETRY_QUEUED',
-          "lastErrorMessage" = 'Campaign FanData refresh retry queued for ' || d."failedCount"::text ||
-            CASE WHEN d."failedCount" = 1 THEN ' fan' ELSE ' fans' END,
+          "status" = CASE WHEN ${SOURCE_ALLOWS_REFRESH_PROJECTION} THEN 'PARTIAL'::"AnalyticsCoverageStatus" ELSE s."status" END,
+          "lastErrorCode" = CASE WHEN ${SOURCE_ALLOWS_REFRESH_PROJECTION} THEN 'CAMPAIGN_FAN_VALUE_REFRESH_RETRY_QUEUED' ELSE s."lastErrorCode" END,
+          "lastErrorMessage" = CASE WHEN ${SOURCE_ALLOWS_REFRESH_PROJECTION} THEN
+            'Campaign FanData refresh retry queued for ' || d."failedCount"::text ||
+            CASE WHEN d."failedCount" = 1 THEN ' fan' ELSE ' fans' END ELSE s."lastErrorMessage" END,
           "updatedAt" = $1
       FROM delta d
       WHERE s."creatorId" = d."creatorId"
@@ -971,7 +985,7 @@ async function recoverFailedCampaignFanRefreshDemandsSetBased({ db, now, creator
       (SELECT COUNT(*)::int FROM demand_update) AS "recovered",
       (SELECT COUNT(*)::int FROM work_update) AS "requeuedWork",
       (SELECT COUNT(*)::int FROM coverage_update) AS "coverageRunsUpdated"
-  `, effectiveNow, force === true, scopedCreatorId, limit);
+  `, effectiveNow, force === true, scopedCreatorId, limit, ...(force ? [JSON.stringify(repairTargets)] : []));
   const result = Array.isArray(rows) && rows[0] ? rows[0] : {};
   if (Math.max(0, Number(result.coverageTransitionLost || 0)) > 0) {
     throw new Error("CAMPAIGN_FAN_REFRESH_REQUEUE_COVERAGE_TRANSITION_LOST");
@@ -986,19 +1000,20 @@ async function recoverFailedCampaignFanRefreshDemandsSetBased({ db, now, creator
   };
 }
 
-async function recoverFailedCampaignFanRefreshDemands({ db, now = null, creatorId = null, force = false, maxDemands = 200, _transactionWrapped = false, _campaignLockHeld = false } = {}) {
+async function recoverFailedCampaignFanRefreshDemands({ db, now = null, creatorId = null, force = false, repairTargets, maxDemands = 200, _transactionWrapped = false, _campaignLockHeld = false } = {}) {
+  if (force) validateRepairTargets(repairTargets);
   if (!db?.creatorFanRefreshDemand?.findMany) return { recovered: 0, requeuedWork: 0, reason: "adapter_unsupported" };
   const scopedCreatorId = clean(creatorId, 180);
   if (!scopedCreatorId) return { recovered: 0, requeuedWork: 0, reason: "creator_required" };
   if (supportsSetBasedCampaignFanRefreshRecovery(db)) {
     if (!_transactionWrapped && typeof db?.$transaction === "function") {
       return runDbTransaction(db, (tx) => recoverFailedCampaignFanRefreshDemands({
-        db: tx, now, creatorId: scopedCreatorId, force, maxDemands, _transactionWrapped: true, _campaignLockHeld,
+        db: tx, now, creatorId: scopedCreatorId, force, repairTargets, maxDemands, _transactionWrapped: true, _campaignLockHeld,
       }), { maxWait: 30_000, timeout: 60_000 });
     }
     if (!_campaignLockHeld) await acquireCampaignTransactionLock(db, scopedCreatorId);
     if (!await lockRefreshCreator(db, scopedCreatorId)) return { recovered: 0, requeuedWork: 0, reason: "creator_retired" };
-    return recoverFailedCampaignFanRefreshDemandsSetBased({ db, now, creatorId: scopedCreatorId, force, maxDemands });
+    return recoverFailedCampaignFanRefreshDemandsSetBased({ db, now, creatorId: scopedCreatorId, force, repairTargets, maxDemands });
   }
   const effectiveNow = asDate(now) || await dbAuthorityNow({ db, fallbackNow: new Date() });
   const limit = Math.max(1, Math.min(2000, Number(maxDemands) || 200));
@@ -1007,7 +1022,7 @@ async function recoverFailedCampaignFanRefreshDemands({ db, now = null, creatorI
       creatorId: scopedCreatorId,
       status: DEMAND_STATUS.FAILED,
       activeRefreshJobId: null,
-      ...(force ? {} : { quarantinedAt: null, nextRetryAt: { lte: effectiveNow } }),
+      ...(force ? { OR: repairTargets.map(t => ({ id: t.requirementId, repairRevision: t.revision })) } : { quarantinedAt: null, nextRetryAt: { lte: effectiveNow } }),
     },
     orderBy: [{ nextRetryAt: "asc" }, { updatedAt: "asc" }],
     take: limit,
@@ -1024,6 +1039,7 @@ async function recoverFailedCampaignFanRefreshDemands({ db, now = null, creatorI
         activeRefreshRevision: null,
         nextRetryAt: null,
         lastRetryAt: effectiveNow,
+        requestedRevision: Number(demand.requestedRevision || 1) + 1,
         quarantinedAt: force ? null : demand.quarantinedAt,
         ...(force ? { retryAttempts: 0 } : {}),
         lastOutcome: force ? "MANUAL_REPAIR_QUEUED" : "RETRY_QUEUED",
@@ -1036,23 +1052,66 @@ async function recoverFailedCampaignFanRefreshDemands({ db, now = null, creatorI
   return { recovered, requeuedWork, reason: recovered ? (force ? "manual_repair_queued" : "retry_due_queued") : "none_due", topology: "adapter_fallback" };
 }
 
-async function repairFailedCampaignFanRefreshDemands({ db, creatorId, now = null, maxDemands = 200 } = {}) {
-  const scopedCreatorId = clean(creatorId, 180);
-  if (!scopedCreatorId) return { recovered: 0, requeuedWork: 0, reason: "creator_required" };
+function validateRepairTargets(rows) {
+  const ids = new Set();
+  if (!Array.isArray(rows) || !rows.length || rows.length > REPAIR_LIMIT || rows.some(row => {
+    const id = row?.requirementId;
+    if (typeof id !== "string" || !id || clean(id) !== id || id.includes("\0") || ids.has(id)) return true;
+    ids.add(id);
+    return !Number.isSafeInteger(row.revision) || row.revision < 1 || row.revision > 2147483647;
+  })) throw Object.assign(new Error("OPERATION_VERSION_CONFLICT"), { code: "OPERATION_VERSION_CONFLICT" });
+}
+
+// Pin the exact rows submitted by the operator. The composition token is a
+// legacy guard, never a precondition on unrelated rows of an explicit page.
+async function repairFailedCampaignFanRefreshDemands({ db, agencyId, creatorId, repairTargets, now = null } = {}) {
+  const scope = { creatorId: clean(creatorId, 180), agencyId: clean(agencyId, 180) };
+  if (!scope.creatorId || !scope.agencyId) throw new Error("CAMPAIGN_REPAIR_SCOPE_REQUIRED");
   const work = async (tx) => {
-    await acquireCampaignTransactionLock(tx, scopedCreatorId);
-    if (!await lockRefreshCreator(tx, scopedCreatorId)) return { recovered: 0, requeuedWork: 0, promotedJobs: 0, promotedFans: 0, promotionSignaled: false, reason: "creator_retired" };
-    const repaired = await recoverFailedCampaignFanRefreshDemands({
-      db: tx, creatorId: scopedCreatorId, now, force: true, maxDemands,
-      _transactionWrapped: true, _campaignLockHeld: true,
-    });
-    const agencyRow = await tx.creatorFanRefreshDemand.findFirst({ where: { creatorId: scopedCreatorId }, select: { agencyId: true } });
-    if (agencyRow?.agencyId) {
-      await signalCampaignFanRefreshPromotion({
-        db: tx, agencyId: agencyRow.agencyId, creatorId: scopedCreatorId, dueAt: asDate(now) || new Date(), reason: "MANUAL_REPAIR",
-      });
+    await acquireCampaignTransactionLock(tx, scope.creatorId);
+    const live = await lockRefreshCreator(tx, scope.creatorId, scope.agencyId);
+    if (!live && !repairTargets) return { recovered: 0, requeuedWork: 0, promotedJobs: 0, promotedFans: 0, promotionSignaled: false, reason: "creator_retired" };
+    validateRepairTargets(repairTargets);
+    const ids = repairTargets.map(row => row.requirementId);
+    const locked = !live ? [] : supportsSetBasedCampaignFanRefreshRecovery(tx)
+      ? await tx.$queryRawUnsafe(`
+        SELECT id, status, "activeRefreshJobId", "repairRevision"
+        FROM "CreatorFanRefreshDemand"
+        WHERE "creatorId"=$1 AND "agencyId"=$2 AND id=ANY($3::text[])
+        ORDER BY id FOR UPDATE`, scope.creatorId, scope.agencyId, ids)
+      : await tx.creatorFanRefreshDemand.findMany({ where: { ...scope, id: { in: ids } } });
+    const byId = new Map(locked.map(row => [row.id, row]));
+    const matching = [], examples = [], reasons = {};
+    let alreadyInProgress = 0;
+    for (const target of repairTargets) {
+      const row = byId.get(target.requirementId);
+      let reason;
+      if (!row) reason = "stale";
+      else if (row.activeRefreshJobId) {
+        reason = "in_progress";
+        if (row.status === DEMAND_STATUS.QUEUED && row.repairRevision === target.revision) alreadyInProgress++;
+      } else if (row.status !== DEMAND_STATUS.FAILED) reason = "not_failed";
+      else if (row.repairRevision !== target.revision) reason = "stale";
+      else { matching.push(target); continue; }
+      reasons[reason] = (reasons[reason] || 0) + 1;
+      if (examples.length < 5) examples.push({ requirementId: target.requirementId, reason });
     }
-    return { ...repaired, promotionSignaled: Boolean(agencyRow?.agencyId), promotedJobs: 0, promotedFans: 0 };
+    const authorityNow = await dbAuthorityNow({ db: tx, fallbackNow: asDate(now) || new Date() });
+    const repaired = !matching.length ? { recovered: 0, requeuedWork: 0, reason: "none_due" }
+      : await recoverFailedCampaignFanRefreshDemands({
+        db: tx, creatorId: scope.creatorId, now: authorityNow, force: true,
+        repairTargets: matching, maxDemands: matching.length, _transactionWrapped: true, _campaignLockHeld: true,
+      });
+    const accepted = repaired.recovered, examined = repairTargets.length;
+    if (accepted !== matching.length) throw new Error("CAMPAIGN_FAN_REFRESH_REQUEUE_TRANSITION_LOST");
+    if (accepted) {
+      const result = await signalCampaignFanRefreshPromotion({ db: tx, ...scope, dueAt: authorityNow, reason: "MANUAL_REPAIR" });
+      if (!result.signaled) throw new Error("CAMPAIGN_FAN_REFRESH_REQUEUE_SIGNAL_LOST");
+    }
+    const remaining = await tx.creatorFanRefreshDemand.count({ where: { ...scope, status: DEMAND_STATUS.FAILED, activeRefreshJobId: null } });
+    return { ...repaired, promotionSignaled: accepted > 0, promotedJobs: 0, promotedFans: 0,
+      examined, accepted, rejected: examined - accepted - alreadyInProgress, alreadyInProgress,
+      reasons, examples, remaining, hasMore: remaining > 0 };
   };
   return runDbTransaction(db, work, { maxWait: 30_000, timeout: 60_000 });
 }
@@ -1199,7 +1258,7 @@ async function scheduleDemandRefreshJob({ db, job, demands, scheduledAt, planner
   const agencyId = clean(job?.agencyId, 180);
   if (!creatorId || !agencyId) throw new Error("CAMPAIGN_FAN_REFRESH_DEMAND_JOB_SCOPE_INVALID");
   if (!await lockRefreshCreator(db, creatorId, agencyId)) return null;
-  const revisions = rows.map((row) => `${row.fanId}:${row.revision}`).sort();
+  const revisions = rows.map((row) => JSON.stringify([row.fanId, row.demand.id, row.revision])).sort();
   const fanSetHash = crypto.createHash("sha256").update(revisions.join("\n")).digest("hex").slice(0, 24);
   const setBasedBinding = supportsSetBasedCampaignFanRefreshQueue(db);
   const replaceRefreshJobId = String(job?.jobKey || "") === "fan_data_point_refresh" ? clean(job?.id, 180) : null;
@@ -1230,13 +1289,12 @@ async function scheduleDemandRefreshJob({ db, job, demands, scheduledAt, planner
       observationReadLeaseVersion: 1,
       fanDataPipelineVersion: 1,
       campaignRefreshQueueVersion: CAMPAIGN_FAN_REFRESH_QUEUE_VERSION,
+      campaignRefreshAttempts: rows.map(row => ({ fanId: row.fanId, requirementId: row.demand.id, revision: row.revision })),
       campaignRefreshDemandFanIds: rows.map((row) => row.fanId),
     },
     priority: Math.max(1, Number(job?.priority || 0), 85), scheduledAt, nextRunAt: scheduledAt,
-    // Same-revision demand retries intentionally reuse the semantic idempotency
-    // key. A prior terminal DONE/PARTIAL/FAILED/CANCELLED JobInstance must therefore be
-    // rescheduled, not merely returned as an inert idempotency hit. Demand-level
-    // retryAttempts/quarantine remains the bounded retry authority.
+    // Scheduling the same attempt is idempotent. A new attempt already has
+    // its own revision, job, checkpoint and per-fan receipt identity.
     resetExisting: planner ? false : true,
     shouldResetExisting: planner ? undefined : shouldResetCampaignRefreshJob,
     protectedStatuses: ["SCHEDULED", "CLAIMED"],
@@ -1780,7 +1838,29 @@ function supportsSetBasedCampaignFanRefreshTerminal(db) {
     && Boolean(db?.creatorCampaignCollectionState);
 }
 
-async function transitionCampaignFanRefreshTerminalSetBased({ db, refreshJobId, creatorId, now, error, fanIds = null, exhausted = false, profileAttempts = 0 } = {}) {
+function ownsActiveAttempt(demand, job) {
+  const attempts = job?.params?.campaignRefreshAttempts;
+  if (attempts == null) return true; // in-flight pre-upgrade jobs
+  return Array.isArray(attempts) && attempts.some(row =>
+    row.fanId === demand.onlyFansUserId && row.requirementId === demand.id
+    && row.revision === demand.activeRefreshRevision);
+}
+
+function failuresByFan(failures, exhausted = false) {
+  const perFan = Object.create(null);
+  for (const failure of Array.isArray(failures) ? failures : []) {
+    const fanId = clean(failure?.fanId, 180);
+    if (!fanId) continue;
+    const code = clean(failure?.code, 120) || "OF_PROFILE_UNAVAILABLE";
+    const status = Number(failure?.status);
+    const attempts = exhausted ? Math.min(CAMPAIGN_FAN_REFRESH_MAX_RETRIES, Math.max(1, Math.trunc(Number(failure?.attempts) || 1))) : 0;
+    const error = `${code}${Number.isInteger(status) && status > 0 ? ` status=${status}` : ""} fan=${fanId}${exhausted ? ` attempts=${attempts}` : ""}`;
+    perFan[fanId] = { attempts, error };
+  }
+  return perFan;
+}
+
+async function transitionCampaignFanRefreshTerminalSetBased({ db, refreshJobId, creatorId, now, error, fanIds = null, exhausted = false, perFan = {}, job } = {}) {
   const jobId = clean(refreshJobId, 180);
   if (!jobId) return { applied: 0, workTransitioned: 0, coverageRunsUpdated: 0, topology: "set_based_v1" };
   const effectiveNow = asDate(now) || await dbAuthorityNow({ db, fallbackNow: new Date() });
@@ -1792,6 +1872,10 @@ async function transitionCampaignFanRefreshTerminalSetBased({ db, refreshJobId, 
       WHERE d."activeRefreshJobId" = $1
         AND d."creatorId" = $4
         AND ($5::text[] IS NULL OR d."onlyFansUserId" = ANY($5::text[]))
+        AND ($8::jsonb IS NULL OR EXISTS (
+          SELECT 1 FROM jsonb_to_recordset($8::jsonb) AS t("fanId" text,"requirementId" text,revision int)
+          WHERE t."fanId"=d."onlyFansUserId" AND t."requirementId"=d.id AND t.revision=d."activeRefreshRevision"
+        ))
         AND NOT (
           COALESCE(d."activeRefreshRevision", 0) > 0
           AND d."requestedRevision" > d."activeRefreshRevision"
@@ -1831,7 +1915,7 @@ async function transitionCampaignFanRefreshTerminalSetBased({ db, refreshJobId, 
           "activeRefreshJobId" = NULL,
           "activeRefreshRevision" = NULL,
           "lastFailedAt" = $2,
-          "retryAttempts" = GREATEST(d."retryAttempts" + 1, $7::int),
+          "retryAttempts" = GREATEST(d."retryAttempts" + 1, ($7::jsonb->d."onlyFansUserId"->>'attempts')::int),
           "nextRetryAt" = CASE
             WHEN $6::boolean OR d."retryAttempts" + 1 >= ${CAMPAIGN_FAN_REFRESH_MAX_RETRIES} THEN NULL
             ELSE $2 + make_interval(mins => LEAST(30, (1 << LEAST(4, GREATEST(0, d."retryAttempts")))))
@@ -1844,7 +1928,7 @@ async function transitionCampaignFanRefreshTerminalSetBased({ db, refreshJobId, 
             WHEN $6::boolean OR d."retryAttempts" + 1 >= ${CAMPAIGN_FAN_REFRESH_MAX_RETRIES} THEN 'QUARANTINED'
             ELSE 'RETRY_BACKOFF'
           END,
-          "lastError" = $3,
+          "lastError" = COALESCE($7::jsonb->d."onlyFansUserId"->>'error', $3),
           "updatedAt" = $2
       FROM candidate c
       WHERE d."id" = c."id"
@@ -1856,7 +1940,7 @@ async function transitionCampaignFanRefreshTerminalSetBased({ db, refreshJobId, 
           "outcome" = 'FAILED',
           "observedAt" = NULL,
           "completedAt" = $2,
-          "lastError" = $3,
+          "lastError" = COALESCE($7::jsonb->du."onlyFansUserId"->>'error', $3),
           "updatedAt" = $2
       FROM work_before wb
       JOIN demand_update du ON du."id" = wb."demandId"
@@ -1877,20 +1961,20 @@ async function transitionCampaignFanRefreshTerminalSetBased({ db, refreshJobId, 
           END,
           "fanValueCoverageUpdatedAt" = $2,
           "status" = CASE
-            WHEN s."membershipCoverageStatus" = 'COMPLETE'::"AnalyticsCoverageStatus" THEN 'PARTIAL'::"AnalyticsCoverageStatus"
+            WHEN ${SOURCE_ALLOWS_REFRESH_PROJECTION} THEN 'PARTIAL'::"AnalyticsCoverageStatus"
             ELSE s."status"
           END,
           "retryAfterAt" = CASE
-            WHEN s."membershipCoverageStatus" = 'COMPLETE'::"AnalyticsCoverageStatus" THEN NULL
+            WHEN ${SOURCE_ALLOWS_REFRESH_PROJECTION} THEN NULL
             ELSE s."retryAfterAt"
           END,
           "lastErrorCode" = CASE
-            WHEN s."membershipCoverageStatus" <> 'COMPLETE'::"AnalyticsCoverageStatus" THEN s."lastErrorCode"
+            WHEN NOT ${SOURCE_ALLOWS_REFRESH_PROJECTION} THEN s."lastErrorCode"
             WHEN s."fanValueOutstanding" - d."failedCount" > 0 THEN 'CAMPAIGN_FAN_VALUE_REFRESH_PENDING'
             ELSE 'CAMPAIGN_FAN_VALUE_REFRESH_PARTIAL'
           END,
           "lastErrorMessage" = CASE
-            WHEN s."membershipCoverageStatus" <> 'COMPLETE'::"AnalyticsCoverageStatus" THEN s."lastErrorMessage"
+            WHEN NOT ${SOURCE_ALLOWS_REFRESH_PROJECTION} THEN s."lastErrorMessage"
             WHEN s."fanValueOutstanding" - d."failedCount" > 0
               THEN 'Campaign membership is complete; ' || (s."fanValueOutstanding" - d."failedCount")::text || ' FanData refreshes are still outstanding'
             ELSE 'Campaign membership is complete; ' || (s."fanValueFailed" + d."failedCount")::text || ' FanData refreshes failed'
@@ -1910,7 +1994,8 @@ async function transitionCampaignFanRefreshTerminalSetBased({ db, refreshJobId, 
       ARRAY(SELECT "onlyFansUserId" FROM demand_update WHERE "quarantinedAt" IS NOT NULL ORDER BY "onlyFansUserId") AS "quarantinedFanIds",
       (SELECT COUNT(*)::int FROM work_update) AS "workTransitioned",
       (SELECT COUNT(*)::int FROM coverage_update) AS "coverageRunsUpdated"
-  `, jobId, effectiveNow, errorText, creatorId, fanIds, exhausted, profileAttempts);
+  `, jobId, effectiveNow, errorText, creatorId, fanIds, exhausted, JSON.stringify(perFan),
+    job?.params?.campaignRefreshAttempts == null ? null : JSON.stringify(job.params.campaignRefreshAttempts));
   const result = Array.isArray(rows) && rows[0] ? rows[0] : {};
   if (Math.max(0, Number(result.coverageTransitionLost || 0)) > 0) {
     throw new Error("CAMPAIGN_FAN_REFRESH_TERMINAL_COVERAGE_TRANSITION_LOST");
@@ -1927,19 +2012,21 @@ async function transitionCampaignFanRefreshTerminalSetBased({ db, refreshJobId, 
 
 // Called by the same fenced progress transaction as the successful prefix and
 // checkpoint. Only the exhausted profile is terminal; later fans remain queued.
-async function recordCampaignFanRefreshProfileFailures({ db, job, failures = [], now = new Date() } = {}) {
+async function recordCampaignFanRefreshProfileFailures({ db, job, failures = [], now = null } = {}) {
   if (!failures.length || !db?.creatorFanRefreshDemand?.findMany) return { applied: 0 };
   await acquireCampaignTransactionLock(db, job.creatorId);
-  const fanIds = [...new Set(failures.map(row => clean(row?.fanId, 180)).filter(Boolean))];
-  const profileAttempts = Math.max(...failures.map(row => Number(row.attempts) || 1));
-  const error = clean(failures.map(row => `${row.code} status=${Number(row.status) || 0} fan=${row.fanId} attempts=${row.attempts}`).join("; "), 1000);
+  now = asDate(now) || await dbAuthorityNow({ db, fallbackNow: new Date() });
+  const perFan = failuresByFan(failures, true);
+  const fanIds = Object.keys(perFan);
   if (supportsSetBasedCampaignFanRefreshTerminal(db)) return transitionCampaignFanRefreshTerminalSetBased({
-    db, refreshJobId: job.id, creatorId: job.creatorId, now, error, fanIds, exhausted: true, profileAttempts,
+    db, job, refreshJobId: job.id, creatorId: job.creatorId, now, error: "OF_PROFILE_UNAVAILABLE", fanIds, exhausted: true, perFan,
   });
-  const demands = await db.creatorFanRefreshDemand.findMany({ where: {
+  const demands = (await db.creatorFanRefreshDemand.findMany({ where: {
     creatorId: job.creatorId, activeRefreshJobId: job.id, onlyFansUserId: { in: fanIds },
-  } });
+  } })).filter(row => ownsActiveAttempt(row, job) &&
+    !(row.activeRefreshRevision > 0 && row.requestedRevision > row.activeRefreshRevision));
   for (const demand of demands) {
+    const { attempts: profileAttempts, error } = perFan[demand.onlyFansUserId];
     await db.creatorFanRefreshDemand.update({ where: { id: demand.id }, data: {
       status: DEMAND_STATUS.FAILED, activeRefreshJobId: null, activeRefreshRevision: null,
       retryAttempts: Math.max(Number(demand.retryAttempts || 0) + 1, profileAttempts), nextRetryAt: null,
@@ -2013,6 +2100,7 @@ async function recordCampaignFanRefreshChunk({ db, job, chunkResult, applied: pr
   const now = await dbAuthorityNow({ db, fallbackNow: new Date() });
   let applied = 0;
   for (const demand of demands) {
+    if (!ownsActiveAttempt(demand, job)) continue;
     const value = currentByFan.get(String(demand.onlyFansUserId));
     const observedAt = asDate(value?.valueObservedAt);
     if (!observedAt || !campaignFanRefreshIsFresh(observedAt, demand.requestedFreshnessCutoffAt, now)) continue;
@@ -2068,6 +2156,31 @@ async function signalCampaignFanRefreshSettled(db, job) {
   });
 }
 
+// Old backends could bind a repaired demand to the exact job still
+// finishing the failed read. Only split when the persisted receipt proves
+// failure in this claim *before* the manual repair. A fresh claim must count.
+async function separateLegacyRepair(db, job, demands, now) {
+  const claimedAt = asDate(job.claimedAt);
+  if (!claimedAt || !job.params?.campaignRefreshQueueVersion || job.params.campaignRefreshAttempts != null
+      || !demands.some(d => d.lastOutcome === "MANUAL_REPAIR_QUEUED" && asDate(d.lastRetryAt) > claimedAt)) return;
+  const changed = await db.$queryRawUnsafe(`
+    UPDATE "CreatorFanRefreshDemand" d
+    SET "requestedRevision"=d."requestedRevision"+1, "updatedAt"=$5
+    FROM "FanPointReceipt" r
+    WHERE d."agencyId"=$1 AND d."creatorId"=$2 AND d."activeRefreshJobId"=$3 AND d.status='QUEUED'
+      AND d."activeRefreshRevision"=d."requestedRevision"
+      AND d."lastOutcome"='MANUAL_REPAIR_QUEUED' AND d."retryAttempts"=0
+      AND d."lastRetryAt">"phase3_utc_timestamp"($4::timestamptz)
+      AND d."lastFailedAt" BETWEEN "phase3_utc_timestamp"($4::timestamptz) AND d."lastRetryAt"
+      AND r."jobId"=$3 AND r."agencyId"=$1 AND r."creatorId"=$2 AND r."fanId"=d."onlyFansUserId"
+      AND r."outcome"='FAILED' AND r."confirmedAt" BETWEEN $4::timestamptz AND (d."lastRetryAt" AT TIME ZONE 'UTC')
+    RETURNING d.id,d."requestedRevision"`, job.agencyId, job.creatorId, job.id, claimedAt, now);
+  const revisions = new Map(changed.map(row => [row.id, row.requestedRevision]));
+  for (const demand of demands) {
+    if (revisions.has(demand.id)) demand.requestedRevision = revisions.get(demand.id);
+  }
+}
+
 async function finalizeCampaignFanRefreshJob({ db, job, result = null, planner = null, _campaignLockHeld = false } = {}) {
   if (!db?.creatorFanRefreshDemand?.findMany || String(job?.jobKey || "") !== "fan_data_point_refresh") return null;
   const creatorId = clean(job?.creatorId, 180);
@@ -2088,9 +2201,11 @@ async function finalizeCampaignFanRefreshJob({ db, job, result = null, planner =
     return { applied: 0, rescheduled: 0 };
   }
   const now = await dbAuthorityNow({ db, fallbackNow: new Date() });
+  await separateLegacyRepair(db, job, demands, now);
   const superseded = [];
   const failed = [];
   for (const demand of demands) {
+    if (!ownsActiveAttempt(demand, job)) continue;
     const activeRevision = Math.max(0, Number(demand.activeRefreshRevision || 0));
     const requestedRevision = Math.max(1, Number(demand.requestedRevision || 1));
     if (activeRevision > 0 && requestedRevision > activeRevision) {
@@ -2103,20 +2218,15 @@ async function finalizeCampaignFanRefreshJob({ db, job, result = null, planner =
   if (superseded.length) {
     followUpJobId = await scheduleDemandRefreshJob({ db, job, demands: superseded, scheduledAt: now, planner });
   }
-  const failureDetails = (Array.isArray(result?.failures) ? result.failures : []).slice(0, 3)
-    .map(failure => {
-      const code = clean(failure?.code, 120) || "OF_PROFILE_UNAVAILABLE";
-      const fanId = clean(failure?.fanId, 180);
-      const status = Number(failure?.status);
-      return `${code}${Number.isInteger(status) && status > 0 ? ` status=${status}` : ""}${fanId ? ` fan=${fanId}` : ""}`;
-    });
-  const errorText = clean(`fan_data_point_refresh completed without satisfying requested freshness${result?.errors ? `; errors=${Number(result.errors)}` : ""}${failureDetails.length ? `; ${failureDetails.join("; ")}` : ""}`, 2000);
+  const perFan = failuresByFan(result?.failures);
+  const errorText = "fan_data_point_refresh completed without satisfying requested freshness";
   let terminal = { applied: 0, topology: "none" };
   if (failed.length && supportsSetBasedCampaignFanRefreshTerminal(db)) {
-    terminal = await transitionCampaignFanRefreshTerminalSetBased({ db, refreshJobId: job.id, creatorId, now, error: errorText });
+    terminal = await transitionCampaignFanRefreshTerminalSetBased({ db, job, perFan, refreshJobId: job.id, creatorId, now, error: errorText });
   } else {
     const quarantinedFanIds = [];
     for (const demand of failed) {
+      const error = perFan[demand.onlyFansUserId]?.error || errorText;
       const { retryAttempts, quarantined, nextRetryAt, quarantinedAt, lastOutcome } = campaignFanRefreshFailurePlan(demand, now);
       if (quarantined) quarantinedFanIds.push(demand.onlyFansUserId);
       await db.creatorFanRefreshDemand.update({
@@ -2130,10 +2240,10 @@ async function finalizeCampaignFanRefreshJob({ db, job, result = null, planner =
           nextRetryAt,
           quarantinedAt,
           lastOutcome,
-          lastError: errorText,
+          lastError: error,
         },
       });
-      await transitionWorkForDemand(db, { demand, outcome: WORK_STATUS.FAILED, observedAt: null, error: errorText, now });
+      await transitionWorkForDemand(db, { demand, outcome: WORK_STATUS.FAILED, observedAt: null, error, now });
     }
     terminal = { applied: failed.length, topology: "adapter_fallback", failedFanIds: failed.map(row => row.onlyFansUserId),
       quarantinedFanIds };
@@ -2177,9 +2287,11 @@ async function recordCampaignFanRefreshJobFailure({ db, job, error, terminal = t
     return { applied: 0, rescheduled: 0 };
   }
   const now = await dbAuthorityNow({ db, fallbackNow: new Date() });
+  await separateLegacyRepair(db, job, demands, now);
   const superseded = [];
   const failed = [];
   for (const demand of demands) {
+    if (!ownsActiveAttempt(demand, job)) continue;
     const activeRevision = Math.max(0, Number(demand.activeRefreshRevision || 0));
     const requestedRevision = Math.max(1, Number(demand.requestedRevision || 1));
     if (activeRevision > 0 && requestedRevision > activeRevision) superseded.push({ fanId: String(demand.onlyFansUserId), demand, revision: requestedRevision });
@@ -2190,7 +2302,7 @@ async function recordCampaignFanRefreshJobFailure({ db, job, error, terminal = t
   const errorText = clean(error?.message || error, 1000) || "fan_data_point_refresh failed";
   let failedTransition = { applied: 0, topology: "none" };
   if (failed.length && supportsSetBasedCampaignFanRefreshTerminal(db)) {
-    failedTransition = await transitionCampaignFanRefreshTerminalSetBased({ db, refreshJobId: job.id, creatorId, now, error: errorText });
+    failedTransition = await transitionCampaignFanRefreshTerminalSetBased({ db, job, refreshJobId: job.id, creatorId, now, error: errorText });
   } else {
     const quarantinedFanIds = [];
     for (const demand of failed) {

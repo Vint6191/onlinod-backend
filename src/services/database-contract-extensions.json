@@ -1,5 +1,5 @@
 {
-  "version": "nod_current_v58_presence_receipts",
+  "version": "nod_current_v59_fan_repair_ownership",
   "migrations": [
     {
       "migration": "20261014000000_notification_source_ledger",
@@ -260,6 +260,10 @@
     {
       "migration": "20261213220000_presence_receipts",
       "checksum": "23fabe908bb21245801be86820a35b8a4000dfb2f66bd87dc0f941bc464840e6"
+    },
+    {
+      "migration": "20261215000000_fan_repair_ownership",
+      "checksum": "b22fad9b3d7e48194bfdd81969a6a0d9666240d3a519a9f50174ccfe3072c31f"
     }
   ],
   "extension": {
@@ -530,6 +534,14 @@
       },
       {
         "name": "FanPointReceipt",
+        "persistence": "p"
+      },
+      {
+        "name": "FanRefreshRepairState",
+        "persistence": "p"
+      },
+      {
+        "name": "FanRelationshipRecheck",
         "persistence": "p"
       }
     ],
@@ -6205,6 +6217,110 @@
         "udt_name": "jsonb",
         "is_nullable": "YES",
         "column_default": null
+      },
+      {
+        "table": "CreatorFanRefreshDemand",
+        "name": "repairRevision",
+        "data_type": "integer",
+        "udt_name": "int4",
+        "is_nullable": "NO",
+        "column_default": "1"
+      },
+      {
+        "table": "FanRefreshRepairState",
+        "name": "creatorId",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "FanRefreshRepairState",
+        "name": "revision",
+        "data_type": "bigint",
+        "udt_name": "int8",
+        "is_nullable": "NO",
+        "column_default": "0"
+      },
+      {
+        "table": "FanRelationshipRecheck",
+        "name": "deliveryId",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "FanRelationshipRecheck",
+        "name": "agencyId",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "FanRelationshipRecheck",
+        "name": "creatorId",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "FanRelationshipRecheck",
+        "name": "fanId",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "FanRelationshipRecheck",
+        "name": "generation",
+        "data_type": "integer",
+        "udt_name": "int4",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "FanRelationshipRecheck",
+        "name": "jobId",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "YES",
+        "column_default": null
+      },
+      {
+        "table": "FanRelationshipRecheck",
+        "name": "status",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "NO",
+        "column_default": "'READY'::text"
+      },
+      {
+        "table": "FanRelationshipRecheck",
+        "name": "reads",
+        "data_type": "integer",
+        "udt_name": "int4",
+        "is_nullable": "NO",
+        "column_default": "0"
+      },
+      {
+        "table": "FanRelationshipRecheck",
+        "name": "nextRunAt",
+        "data_type": "timestamp with time zone",
+        "udt_name": "timestamptz",
+        "is_nullable": "YES",
+        "column_default": "CURRENT_TIMESTAMP"
+      },
+      {
+        "table": "FanRelationshipRecheck",
+        "name": "lastCode",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "YES",
+        "column_default": null
       }
     ],
     "enums": [],
@@ -6434,6 +6550,21 @@
         "name": "onlinod_sync_creator_task_activity",
         "args": "",
         "hash": "5f8c8db17b426fda3f54601583ecb687bd6b85733c4a3f06c7c5cab2b8afb8d9"
+      },
+      {
+        "name": "fan_repair_composition",
+        "args": "",
+        "hash": "90e54c549fc6302155e1efcc34bb962b2373e119067f57cf280b67a42e9cba46"
+      },
+      {
+        "name": "fan_repair_lifecycle",
+        "args": "",
+        "hash": "47a3b6d749b9012db17634631fc0b823dc60b3c621061023013e52638e40eb7c"
+      },
+      {
+        "name": "fan_repair_row_version",
+        "args": "",
+        "hash": "b2d310426981460ed5130594a253e53d5e973de92f0597d8a659bde998e88e38"
       }
     ],
     "triggers": [
@@ -7060,6 +7191,46 @@
         "definition": "CREATE TRIGGER inbound_review_publish_retry AFTER UPDATE OF \"decisionRevision\" ON public.\"TelegramInboundEvent\" FOR EACH ROW EXECUTE FUNCTION inbound_review_publish_retry()",
         "args": "",
         "function": "inbound_review_publish_retry"
+      },
+      {
+        "table": "CreatorAccount",
+        "name": "fan_repair_lifecycle",
+        "type": 17,
+        "definition": "CREATE TRIGGER fan_repair_lifecycle AFTER UPDATE OF \"deletedAt\" ON public.\"CreatorAccount\" FOR EACH ROW WHEN ((old.\"deletedAt\" IS DISTINCT FROM new.\"deletedAt\")) EXECUTE FUNCTION fan_repair_lifecycle()",
+        "args": "",
+        "function": "fan_repair_lifecycle"
+      },
+      {
+        "table": "CreatorFanRefreshDemand",
+        "name": "fan_repair_delete",
+        "type": 8,
+        "definition": "CREATE TRIGGER fan_repair_delete AFTER DELETE ON public.\"CreatorFanRefreshDemand\" REFERENCING OLD TABLE AS prior_rows FOR EACH STATEMENT EXECUTE FUNCTION fan_repair_composition()",
+        "args": "",
+        "function": "fan_repair_composition"
+      },
+      {
+        "table": "CreatorFanRefreshDemand",
+        "name": "fan_repair_insert",
+        "type": 4,
+        "definition": "CREATE TRIGGER fan_repair_insert AFTER INSERT ON public.\"CreatorFanRefreshDemand\" REFERENCING NEW TABLE AS new_rows FOR EACH STATEMENT EXECUTE FUNCTION fan_repair_composition()",
+        "args": "",
+        "function": "fan_repair_composition"
+      },
+      {
+        "table": "CreatorFanRefreshDemand",
+        "name": "fan_repair_row",
+        "type": 19,
+        "definition": "CREATE TRIGGER fan_repair_row BEFORE UPDATE ON public.\"CreatorFanRefreshDemand\" FOR EACH ROW EXECUTE FUNCTION fan_repair_row_version()",
+        "args": "",
+        "function": "fan_repair_row_version"
+      },
+      {
+        "table": "CreatorFanRefreshDemand",
+        "name": "fan_repair_update",
+        "type": 16,
+        "definition": "CREATE TRIGGER fan_repair_update AFTER UPDATE ON public.\"CreatorFanRefreshDemand\" REFERENCING OLD TABLE AS prior_rows NEW TABLE AS new_rows FOR EACH STATEMENT EXECUTE FUNCTION fan_repair_composition()",
+        "args": "",
+        "function": "fan_repair_composition"
       }
     ],
     "constraints": [
@@ -8790,6 +8961,46 @@
         "deferrable": false,
         "deferred": false,
         "definition": "PRIMARY KEY (\"jobId\", \"fanId\")"
+      },
+      {
+        "table": "FanRefreshRepairState",
+        "name": "FanRefreshRepairState_creatorId_fkey",
+        "type": "f",
+        "deferrable": false,
+        "deferred": false,
+        "definition": "FOREIGN KEY (\"creatorId\") REFERENCES \"CreatorAccount\"(id) ON DELETE CASCADE"
+      },
+      {
+        "table": "FanRefreshRepairState",
+        "name": "FanRefreshRepairState_pkey",
+        "type": "p",
+        "deferrable": false,
+        "deferred": false,
+        "definition": "PRIMARY KEY (\"creatorId\")"
+      },
+      {
+        "table": "FanRelationshipRecheck",
+        "name": "FanRelationshipRecheck_deliveryId_fkey",
+        "type": "f",
+        "deferrable": false,
+        "deferred": false,
+        "definition": "FOREIGN KEY (\"deliveryId\") REFERENCES \"AutomationDelivery\"(id) ON DELETE CASCADE"
+      },
+      {
+        "table": "FanRelationshipRecheck",
+        "name": "FanRelationshipRecheck_pkey",
+        "type": "p",
+        "deferrable": false,
+        "deferred": false,
+        "definition": "PRIMARY KEY (\"deliveryId\")"
+      },
+      {
+        "table": "FanRelationshipRecheck",
+        "name": "FanRelationshipRecheck_reads_check",
+        "type": "c",
+        "deferrable": false,
+        "deferred": false,
+        "definition": "CHECK (((reads >= 0) AND (reads <= 4)))"
       }
     ],
     "indexes": [
@@ -10673,6 +10884,33 @@
         "options": "0",
         "expressions": null,
         "predicate": "((status = ANY (ARRAY['CLAIMED'::text, 'SCHEDULED'::text])) AND (\"jobKey\" = ANY (ARRAY['fetch_earnings'::text, 'fetch_campaigns'::text, 'financial_transactions_scan'::text])) AND ((continuation ->> 'driverPhase'::text) = 'complete'::text) AND ((continuation ->> 'validationVersion'::text) IS DISTINCT FROM '1'::text))"
+      },
+      {
+        "table": "FanRefreshRepairState",
+        "name": "FanRefreshRepairState_pkey",
+        "unique": true,
+        "keys": "1",
+        "options": "0",
+        "expressions": null,
+        "predicate": null
+      },
+      {
+        "table": "FanRelationshipRecheck",
+        "name": "FanRelationshipRecheck_due_idx",
+        "unique": false,
+        "keys": "9 1",
+        "options": "0 0",
+        "expressions": null,
+        "predicate": "(\"nextRunAt\" IS NOT NULL)"
+      },
+      {
+        "table": "FanRelationshipRecheck",
+        "name": "FanRelationshipRecheck_pkey",
+        "unique": true,
+        "keys": "1",
+        "options": "0",
+        "expressions": null,
+        "predicate": null
       }
     ]
   }

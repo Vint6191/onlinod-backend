@@ -1625,14 +1625,15 @@ async function applyFanDataPointRefreshChunk({ db, job, deviceId, chunkResult })
     causalObservedAt,
     causalObservedAtByFan,
   });
+  let failureReceipt = null;
   if (Number(chunkResult?.pipelineVersion || 0) === 1 && chunkResult.terminalFailures?.length) {
-    const failureReceipt = await require("./campaign-fan-refresh-queue-service").recordCampaignFanRefreshProfileFailures({ db, job,
+    failureReceipt = await require("./campaign-fan-refresh-queue-service").recordCampaignFanRefreshProfileFailures({ db, job,
       failures: chunkResult.terminalFailures, now: receivedAt });
     if (failureReceipt.failedFanIds?.length) await require("./campaign-fan-change-publication").publishCanonicalFanChanges({ db,
       agencyId: job.agencyId, creatorId: job.creatorId, fanIds: failureReceipt.failedFanIds });
   }
   if (Number(chunkResult?.pipelineVersion || 0) === 1) {
-    await require("./fan-point-coverage").recordFanPoint({ db, job, chunkResult, now: receivedAt });
+    await require("./fan-point-coverage").recordFanPoint({ db, job, chunkResult, failureReceipt, now: receivedAt });
   }
   // Current FanData changes publish bounded Traffic projection work in the DB.
   return { type: "fan_data_point_refresh", ...result };
@@ -1659,6 +1660,7 @@ async function scheduleDurableFanDataRefreshDebt({
   priority = 95,
   trigger = "planning",
   refreshFields = [],
+  refreshTargets, generation, snapshotRunId,
   params = {},
   scheduleFanRefresh = scheduleFanDataPointRefresh,
 } = {}) {
@@ -1680,6 +1682,9 @@ async function scheduleDurableFanDataRefreshDebt({
         consumer: text(consumer, 120),
         trigger: text(trigger, 80) || "planning",
         ...(fields.length ? { refreshFields: fields } : {}),
+        ...(refreshTargets ? { refreshTargets } : {}),
+        ...(generation != null ? { generation } : {}),
+        ...(snapshotRunId != null ? { snapshotRunId } : {}),
       },
     });
     const durable = fanDataPointRefreshDecisionDurable(decision);
@@ -1729,6 +1734,7 @@ async function scheduleFanDataPointRefresh({ db = null, agencyId, creatorId, onl
   if (refreshFieldHash) rangeKey += `:fields:${refreshFieldHash}`;
   const stableParams = { ...params };
   if (refreshFieldSet.length) stableParams.refreshFields = refreshFieldSet;
+  require("./fan-refresh-targets").normalizeTargets(stableParams, ids);
   delete stableParams.scheduledFromObservationAt;
   delete stableParams.reason;
   return ensureSingleJob({

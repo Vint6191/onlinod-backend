@@ -1,7 +1,7 @@
 "use strict";
 const { readCampaignRefreshDebt } = require("./campaign-refresh-debt-service");
 const { evaluateCampaignCollectionState } = require("./campaign-freshness-service");
-const { readCampaignRefreshFailureStatus } = require("./campaign-refresh-status-service");
+const { readCampaignRefreshFailureStatus, REPAIR_LIMIT } = require("./campaign-refresh-status-service");
 const { countsExact } = require("./campaign-bounded-frontier-service");
 
 
@@ -80,7 +80,7 @@ async function countOnlineBindings(db, creator, authorityNow) {
   });
 }
 
-async function startManualCampaignScan({ db = prisma, creator, requestedByUserId = null, intent = "legacy", now = new Date() }) {
+async function startManualCampaignScan({ db = prisma, creator, requestedByUserId = null, intent = "legacy", repairTargets, now = new Date() }) {
   if (!creator?.id || !creator?.agencyId) throw new Error("Creator scope is required");
   if (!["source", "repair", "legacy"].includes(intent)) throw new Error("CAMPAIGN_SCAN_INTENT_INVALID");
   return withCollectorStateLock({ db, type: COLLECTOR_TYPES.CAMPAIGNS, creatorId: creator.id, work: async (tx) => {
@@ -88,8 +88,18 @@ async function startManualCampaignScan({ db = prisma, creator, requestedByUserId
     // The durable management receipt fixes intent before retries. Repair never
     // falls through into provider traversal, even after another replica heals it.
     if (intent === "repair") {
-      const repaired = await repairFailedCampaignFanRefreshDemands({ db: tx, creatorId: creator.id, now: authorityNow, maxDemands: 500 });
+      const repaired = await repairFailedCampaignFanRefreshDemands({ db: tx, creatorId: creator.id, agencyId: creator.agencyId,
+        now: authorityNow, maxDemands: REPAIR_LIMIT, repairTargets });
       return { job: null, action: repaired.recovered > 0 || repaired.promotedJobs > 0 ? "refresh_repair_queued" : "refresh_repair_noop", repaired };
+    }
+    // An implicit legacy START (including Traffic) has no signed-off page.
+    // Never fall through to FULL scan for failed or already queued debt.
+    // Check it before resuming a paused collector or creating directory debt.
+    if (intent === "legacy" && typeof tx.creatorFanRefreshDemand?.findFirst === "function") {
+      const [failedDebt, queuedDebtBeforeRepair] = await Promise.all(["FAILED", "QUEUED"].map(status =>
+        tx.creatorFanRefreshDemand.findFirst({ where: { agencyId: creator.agencyId, creatorId: creator.id, status }, select: { id: true } })));
+      if (deriveManualCampaignStartDebtAction({ failedDebt: !!failedDebt, queuedDebt: !!queuedDebtBeforeRepair }) !== "full")
+        return { job: null, action: "refresh_pending", repaired: null };
     }
     const active = await activeCollectorJob(tx, creator.id, JOB_KEY, authorityNow);
     const selected = deriveJobPhase(active, authorityNow);
@@ -128,27 +138,6 @@ async function startManualCampaignScan({ db = prisma, creator, requestedByUserId
       return collectorStartDecision(planned.job, authorityNow, planned.rescheduled ? "resumed" : null);
     }
     if (active) return collectorStartDecision(active, authorityNow);
-
-    // If the provider collector already finished but delegated FanData debt is
-    // still open, START is a recovery/status action, never permission to replay
-    // the Campaign directory/claimer traversal. This is deliberately fail-closed
-    // across lost HTTP responses: once FAILED debt is requeued, a repeated START
-    // sees QUEUED debt and returns refresh_pending instead of launching a full scan.
-    if (intent === "legacy" && typeof tx.creatorFanRefreshDemand?.findFirst === "function") {
-      const [failedDebt, queuedDebtBeforeRepair] = await Promise.all([
-        tx.creatorFanRefreshDemand.findFirst({ where: { creatorId: creator.id, status: "FAILED" }, select: { id: true } }),
-        tx.creatorFanRefreshDemand.findFirst({ where: { creatorId: creator.id, status: "QUEUED" }, select: { id: true } }),
-      ]);
-      const debtAction = deriveManualCampaignStartDebtAction({ failedDebt: Boolean(failedDebt), queuedDebt: Boolean(queuedDebtBeforeRepair) });
-      if (debtAction === "repair") {
-        const repaired = await repairFailedCampaignFanRefreshDemands({ db: tx, creatorId: creator.id, now: authorityNow, maxDemands: 500 });
-        // Even if another replica won the SKIP LOCKED race and repaired the rows
-        // first, the observed FAILED debt proves this request belongs to the
-        // delegated refresh recovery lifecycle. Never fall through to FULL scan.
-        return { job: null, action: repaired.recovered > 0 || repaired.promotedJobs > 0 ? "refresh_repair_queued" : "refresh_pending", repaired };
-      }
-      if (debtAction === "refresh_pending") return { job: null, action: "refresh_pending", repaired: null };
-    }
 
     let state = typeof tx.creatorCampaignCollectionState?.findUnique === "function"
       ? await tx.creatorCampaignCollectionState.findUnique({ where: { creatorId: creator.id } })

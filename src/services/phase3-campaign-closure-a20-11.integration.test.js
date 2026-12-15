@@ -229,6 +229,10 @@ test("A20.11 PostgreSQL: failed-demand recovery and new Campaign generation cann
       job: { id: old.refreshJobId, jobKey: "fan_data_point_refresh", agencyId: s.agencyId, creatorId: s.creatorId },
       result: {},
     }), { maxWait: 30_000, timeout: 60_000 });
+    const repairTargets = (await owner.creatorFanRefreshDemand.findMany({
+      where: { creatorId: s.creatorId, status: "FAILED" },
+    })).map(row => ({ requirementId: row.id, revision: row.repairRevision }));
+    assert.ok(repairTargets.length > 0);
     const next = await raceAgainstNewGeneration({
       owner, contender, s, suffix: "04",
       ownerAction: async (tx) => {
@@ -237,6 +241,7 @@ test("A20.11 PostgreSQL: failed-demand recovery and new Campaign generation cann
           creatorId: s.creatorId,
           now: new Date("2040-05-01T00:05:00.000Z"),
           force: true,
+          repairTargets,
           maxDemands: 10,
         });
         assert.equal(recovered.recovered, 1);

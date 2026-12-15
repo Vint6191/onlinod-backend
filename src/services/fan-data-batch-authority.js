@@ -1,5 +1,7 @@
 "use strict";
 const { isDeepStrictEqual } = require("node:util");
+const { targetsFor } = require("./fan-refresh-targets");
+const { activeTypeDecision } = require("./follow-back-rules");
 const MAX_BATCH = 20;
 function fail(code, message = code) { throw Object.assign(new Error(message), { code, status: 409 }); }
 function state(value) { const row = value && typeof value === "object" ? value : {}; return row.driverPhase ? row.jobContinuation || {} : row; }
@@ -10,19 +12,37 @@ const RELATIONSHIP_FIELDS = ["fanSubscribesToCreator", "fanSubscriptionActive", 
 const IDENTITY_FIELDS = { username: "usernameAuthorityVersion", displayName: "displayNameAuthorityVersion", platformDisplayName: "displayNameAuthorityVersion",
   avatarUrl: "avatarAuthorityVersion", headerUrl: "headerAuthorityVersion" };
 const VALUE_FIELDS = ["platformReportedTotalSpendCents", "messagesSpentCents", "subscriptionsSpentCents", "tipsSpentCents", "postsSpentCents", "streamsSpentCents", "lastActivityAt"];
-function compatibleFieldsSatisfied(fan, fields, cutoff, now, isFresh) {
+const requestsValue = fields => !fields.length || fields.includes("value") || fields.includes("platformReportedTotalSpendCents");
+function relationshipEffectCovered(relationship, upper, now) {
+  if (typeof relationship?.creatorFollowsFan !== "boolean" || !upper) return false;
+  const [at, , source] = String(relationship.creatorFollowsFanAuthorityVersion || "").split("|");
+  return source === "USER_PROFILE" && +new Date(at) > +new Date(upper) && +new Date(at) <= +now;
+}
+function compatibleFieldsSatisfied(fan, fields, cutoff, now, isFresh, params = {}) {
   if (!cutoff || !Number.isFinite(+new Date(cutoff)) || !fields.length) return false;
   const freshVersion = value => typeof value === "string" && isFresh(value.split("|")[0], cutoff, now);
   const value = fan?.valueCurrent, relationship = fan?.relationshipCurrent;
   const knownValue = () => ["AVAILABLE", "UNAVAILABLE"].includes(value?.availability)
     && isFresh(value.valueObservedAt ?? value.fetchedAt, cutoff, now)
     && (value.availability === "UNAVAILABLE" || value.platformReportedTotalSpendCents != null || value.totalNetCents != null);
+  const relationshipKnown = field => {
+    if (!freshVersion(relationship?.[`${field}AuthorityVersion`])) return false;
+    const fact = relationship[field];
+    // A dated explicit null may mean hidden presence or no expiration.
+    if (["lastSeenAt", "creatorFollowExpiresAt", "fanSubscriptionExpiresAt"].includes(field)) return true;
+    if (field === "subscribePriceCents") return Number.isSafeInteger(fact) && fact >= 0;
+    if (field === "fanSubscriptionType")
+      return !activeTypeDecision(fact, { paidSubscribers: true, freeSubscribers: false }).refreshRequired;
+    if (field === "creatorFollowsFan" && (params.relationshipRecheckVersion === 1 || (params.sourceDeliveryId && params.effectCausalUpperAt)))
+      return relationshipEffectCovered(relationship, params.effectCausalUpperAt, now);
+    return typeof fact === "boolean";
+  };
   return fields.every(field => {
     if (field === "value") return knownValue();
     if (field === "identity") return ["usernameAuthorityVersion", "displayNameAuthorityVersion", "avatarAuthorityVersion", "headerAuthorityVersion"].every(key => freshVersion(fan?.[key]));
-    if (field === "relationship") return RELATIONSHIP_FIELDS.every(key => freshVersion(relationship?.[`${key}AuthorityVersion`]));
+    if (field === "relationship") return RELATIONSHIP_FIELDS.every(relationshipKnown);
     if (IDENTITY_FIELDS[field]) return freshVersion(fan?.[IDENTITY_FIELDS[field]]);
-    if (RELATIONSHIP_FIELDS.includes(field)) return freshVersion(relationship?.[`${field}AuthorityVersion`]);
+    if (RELATIONSHIP_FIELDS.includes(field)) return relationshipKnown(field);
     if (VALUE_FIELDS.includes(field)) return freshVersion(value?.[`${field}AuthorityVersion`])
       || (field === "platformReportedTotalSpendCents" && knownValue());
     return false;
@@ -55,22 +75,30 @@ async function recheckFanDataBatchDemand({ db, job, batch, now = new Date() }) {
   const byId = new Map(fans.map(fan => [String(fan.onlyFansUserId), fan]));
   const demandById = new Map(demands.map(row => [String(row.onlyFansUserId), row]));
   const reusedFanIds = [], reusedUnavailableFanIds = [], readFanIds = [];
-  const explicitFields = Array.isArray(job.params?.refreshFields) ? job.params.refreshFields : [];
+  const target = targetsFor(job.params);
   for (const fanId of checked.fanIds) {
     const demand = demandById.get(fanId), fan = byId.get(fanId), value = fan?.valueCurrent;
     // Monetary demand and field-specific consumer demand share canonical facts,
     // but a value timestamp cannot certify a relationship/identity field. Each
     // requested field must have server-owned authority after this job's request.
-    const cutoff = demand?.requestedFreshnessCutoffAt;
+    const { refreshFields: explicitFields, attempt } = target(fanId);
+    const observed = value?.valueObservedAt ?? value?.fetchedAt;
+    const matchingDemand = demand && (job.params.campaignRefreshAttempts == null
+      ? (demand.activeRefreshJobId === job.id && demand.activeRefreshRevision === demand.requestedRevision)
+        || (!demand.activeRefreshJobId && ["COMPLETE", "UNAVAILABLE"].includes(demand.status)
+          && demand.satisfiedRevision === demand.requestedRevision
+          && queue.campaignFanRefreshIsFresh(observed, job.createdAt, now))
+      : attempt?.requirementId === demand.id && attempt.revision === demand.requestedRevision);
+    const cutoff = matchingDemand ? demand.requestedFreshnessCutoffAt : null;
     const availability = String(value?.availability || "").toUpperCase();
-    const campaignFresh = demand && explicitFields.length === 0 && ["AVAILABLE", "UNAVAILABLE"].includes(availability)
-      && queue.campaignFanRefreshIsFresh(value?.valueObservedAt ?? value?.fetchedAt, cutoff, now)
+    const campaignFresh = matchingDemand && explicitFields.length === 0 && ["AVAILABLE", "UNAVAILABLE"].includes(availability)
+      && queue.campaignFanRefreshIsFresh(observed, cutoff, now)
       && (availability !== "AVAILABLE" || value?.platformReportedTotalSpendCents != null || value?.totalNetCents != null);
-    const fresh = campaignFresh || compatibleFieldsSatisfied(fan, explicitFields, job.createdAt, now, queue.campaignFanRefreshIsFresh);
+    const fresh = campaignFresh || compatibleFieldsSatisfied(fan, explicitFields, job.createdAt, now, queue.campaignFanRefreshIsFresh, job.params);
     if (!fresh) readFanIds.push(fanId);
     else {
       reusedFanIds.push(fanId);
-      if (availability === "UNAVAILABLE") reusedUnavailableFanIds.push(fanId);
+      if (requestsValue(explicitFields) && availability === "UNAVAILABLE") reusedUnavailableFanIds.push(fanId);
     }
   }
   return { startIndex: checked.startIndex, endIndex: checked.endIndex, readFanIds, reusedFanIds, reusedUnavailableFanIds };
@@ -140,4 +168,4 @@ async function validateFanDataBatchReuse({ db, job, chunkResult, now }) {
     || !isDeepStrictEqual([...chunkResult.reusedUnavailableFanIds || []].sort(),
       reused.filter(id => rechecked.reusedUnavailableFanIds.includes(id)).sort())) fail("FAN_DATA_BATCH_REUSE_STALE");
 }
-module.exports = { compatibleFieldsSatisfied, recheckFanDataBatchDemand, assertFanDataBatchProgress, validateFanDataBatchReuse, MAX_BATCH };
+module.exports = { relationshipEffectCovered, requestsValue, compatibleFieldsSatisfied, recheckFanDataBatchDemand, assertFanDataBatchProgress, validateFanDataBatchReuse, MAX_BATCH };
