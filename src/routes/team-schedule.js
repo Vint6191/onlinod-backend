@@ -18,7 +18,7 @@ function membershipcreatorScope(member) {
   const owner = String(member?.role || "").toUpperCase() === "OWNER" || String(member?.roleKey || "").toLowerCase() === "owner";
   if (owner) return null;
   const raw = member?.assignedCreators;
-  if (raw === null || raw === undefined || raw === "all") return null;
+  if (raw === "all") return null;
   if (Array.isArray(raw)) return Array.from(new Set(raw.map(String).map((id) => id.trim()).filter(Boolean)));
   if (raw && typeof raw === "object") {
     if (raw.all === true || String(raw.mode || "").toLowerCase() === "all") return null;

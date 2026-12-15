@@ -46,8 +46,8 @@ function makeDb() {
     agencyMember: {
       async findMany({ where }) {
         const members = [
-          { id: "member-a", agencyId: "agency-1", displayName: "Marina", deletedAt: null, user: { name: "Marina" } },
-          { id: "member-b", agencyId: "agency-1", displayName: "Nikita", deletedAt: null, user: { name: "Nikita" } },
+          { id: "member-a", agencyId: "agency-1", assignedCreators: ["creator-1"], displayName: "Marina", deletedAt: null, user: { name: "Marina" } },
+          { id: "member-b", agencyId: "agency-1", assignedCreators: ["creator-2"], displayName: "Nikita", deletedAt: null, user: { name: "Nikita" } },
         ];
         return members.filter((m) => m.agencyId === where.agencyId && where.id.in.includes(m.id));
       },

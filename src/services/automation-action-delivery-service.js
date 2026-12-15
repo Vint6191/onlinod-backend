@@ -262,7 +262,7 @@ async function scopedReadyCreatorIds({ device, member }) {
       agencyId: device.agencyId,
       deletedAt: null,
       status: "READY",
-      ...(!broad ? { id: { in: scope.creatorIds.length ? scope.creatorIds : ["__none__"] } } : {}),
+      ...(!broad ? { id: { in: scope.creatorIds } } : {}),
     },
     select: { id: true },
   });

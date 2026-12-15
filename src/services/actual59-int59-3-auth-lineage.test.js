@@ -79,7 +79,12 @@ function prismaFor(session, { collision = null, authorityRow = undefined, locked
     refreshSession,
     user,
     agencyMember: { findFirst: async () => ({ id: "member-1", accessEpoch: 1, role: "CHATTER", agency: { id: "agency-1" } }) },
-    $transaction: async (fn) => fn({ ...({ refreshSession, user, $queryRawUnsafe: raw, $executeRawUnsafe: exec }), $transaction: undefined }),
+    $transaction: async (fn) => fn({
+      refreshSession, user, $queryRawUnsafe: raw, $executeRawUnsafe: exec,
+      workerDevice: { findUnique: async ({ where }) =>
+        where.id === session.deviceId ? { userId: session.userId } : null },
+      deviceCryptoIdentity: { findUnique: async () => null, findFirst: async () => null },
+    }),
   };
   return { prisma, calls };
 }

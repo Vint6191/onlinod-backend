@@ -119,7 +119,7 @@ const permissions = {
   "traffic.cost": "traffic.manage_costs",
   "media.metadata": "content.manage_vault",
   "media.folder": "content.manage_vault",
-  "media.delete": "content.manage_vault",
+  "media.delete": Object.freeze(["content.manage_vault", "content.delete_posts"]),
   "custom.update": null,
   "custom.continueInstruction": "content.review_customs",
   "custom.destination": "content.manage_vault",

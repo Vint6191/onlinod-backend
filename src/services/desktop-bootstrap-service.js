@@ -45,7 +45,7 @@ function creatorScopeWhere({ agencyId, member }) {
   return {
     agencyId,
     deletedAt: null,
-    id: { in: ids.length ? ids : ["__none__"] },
+    id: { in: ids },
   };
 }
 

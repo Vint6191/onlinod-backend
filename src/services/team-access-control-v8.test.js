@@ -58,9 +58,12 @@ test("direct member override wins over role but does not infer Team function", a
 });
 
 
-test("V8 does not expose unenforced Browser chat switches as fake permissions", () => {
+test("F10-02 exposes chat controls with the native interface boundary", () => {
   const zones = publicPermissionZones();
-  assert.equal(zones.some((zone) => zone.key === "chats"), false);
+  const chats = zones.find((zone) => zone.key === "chats");
+  assert.deepEqual(chats.levels, ["hidden", "view", "full"]);
+  assert.deepEqual(chats.permissions.map(p => p.key), ["chats.read", "chats.reply", "chats.mass_message", "chats.schedule"]);
+  assert.deepEqual(chats.permissions.map(p => Boolean(p.ofInterfaceOnly)), [false, true, true, true]);
   assert.ok(zones.some((zone) => zone.key === "workspace"));
   assert.ok(zones.some((zone) => zone.key === "automation"));
 });
@@ -73,11 +76,11 @@ test("V8 only exposes enforceable Content/Automation/Creator controls", () => {
 
   assert.equal(content?.label, "Content");
   assert.deepEqual(content?.levels, []);
-  assert.deepEqual(content?.permissions.map((permission) => permission.key), ["content.review_customs", "content.manage_vault", "content.resolve_vault_creation", "message_library.manage"]);
+  assert.deepEqual(content?.permissions.map((permission) => permission.key), ["content.manage", "content.review_customs", "content.manage_vault", "content.resolve_vault_creation", "message_library.manage", "content.delete_posts"]);
   assert.equal(content?.permissions.find((permission) => permission.key === "content.resolve_vault_creation")?.requiredLevel, "destructive");
-  assert.equal(content?.permissions.some((permission) => permission.key === "content.manage"), false);
+  assert.equal(content?.permissions.find((permission) => permission.key === "content.manage")?.ofInterfaceOnly, true);
   assert.equal(content?.permissions.some((permission) => permission.key === "content.manage_vault"), true);
-  assert.equal(content?.permissions.some((permission) => permission.key === "content.delete_posts"), false);
+  assert.equal(content?.permissions.find((permission) => permission.key === "content.delete_posts")?.ofInterfaceOnly, true);
 
   assert.deepEqual(automation?.levels, []);
   assert.deepEqual(automation?.permissions.map((permission) => permission.key).sort(), ["automation.manage", "automation.view_logs"].sort());

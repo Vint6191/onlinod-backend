@@ -12,7 +12,7 @@ function getCreatorScopeFilter(member) {
   if (isOwner(member)) return {};
   const scope = normalizeAssignedCreators(member.assignedCreators);
   if (scope.mode === "all") return {};
-  return { id: { in: scope.creatorIds.length ? scope.creatorIds : ["__none__"] } };
+  return { id: { in: scope.creatorIds } };
 }
 
 function serializeMembership(member) {
@@ -27,7 +27,7 @@ function serializeMembership(member) {
     initials: member.initials || null,
     tone: member.tone || null,
     commission: member.commission || null,
-    assignedCreators: member.assignedCreators || "all",
+    assignedCreators: isOwner(member) ? "all" : (member.assignedCreators ?? []),
     statusBadge: member.statusBadge || null,
     lastSeenLabel: member.lastSeenLabel || null,
     isTest: member.isTest === true,

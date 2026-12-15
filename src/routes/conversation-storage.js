@@ -1,5 +1,6 @@
 "use strict";
 const express = require("express");
+const prisma = require("../prisma");
 const { conversationContext } = require("../services/conversation-storage/access");
 const { runtime, READS } = require("../services/conversation-storage/runtime");
 const c = require("../services/conversation-storage/common");
@@ -38,7 +39,7 @@ router.post("/creators/:creatorId/call", async (req, res) => {
     const { target, method, args, commandId } = req.body || {};
     c.text(target, 40);
     c.text(method, 80);
-    const ctx = await conversationContext(req, req.params.creatorId);
+    const ctx = await conversationContext(req, req.params.creatorId, prisma, { target, method });
     if (target === "crmProfiles" && ["getPanelSnapshot", "updateProfile"].includes(method))
       ctx.canViewMoney = await canUsePermission({ member: req.auth.membership, key: "money.view_earnings" });
     c.check(Array.isArray(args), "CONVERSATION_ARGUMENTS_INVALID", 400);

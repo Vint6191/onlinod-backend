@@ -103,8 +103,7 @@ async function activeTurn(db,{kind,candidate,live,limit,perCreator=1,initialLimi
           JOIN "CreatorAccount" a ON a.id=b."creatorId" AND a."agencyId"=b."agencyId"
           JOIN "AgencyMember" m ON m."userId"=d."userId" AND m."agencyId"=d."agencyId"
           WHERE m."deletedAt" IS NULL AND m."deactivatedAt" IS NULL
-            AND (m.role='OWNER' OR m."roleKey"='owner' OR m."assignedCreators" IS NULL
-              OR m."assignedCreators" IN ('null'::jsonb,'"all"'::jsonb)
+            AND (m.role='OWNER' OR m."roleKey"='owner' OR m."assignedCreators"='"all"'::jsonb
               OR lower(m."assignedCreators"->>'mode')='all' OR m."assignedCreators"->'all'='true'::jsonb
               OR (jsonb_typeof(m."assignedCreators")='array' AND m."assignedCreators" ? b."creatorId")
               OR coalesce(m."assignedCreators"->'creatorIds',m."assignedCreators"->'ids') ? b."creatorId")

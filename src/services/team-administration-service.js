@@ -300,7 +300,7 @@ function memberToClient(member) {
     editRevision: Number(member.editRevision || 1),
     functions: cleanFunctions((member.teamFunctions || []).map((row) => row.functionKey)),
     creatorAccess: isOwner(member) ? { mode: "all", creatorIds: [] } : normalizeAssignedCreators(member.assignedCreators),
-    assignedCreators: member.assignedCreators ?? "all",
+    assignedCreators: isOwner(member) ? "all" : (member.assignedCreators ?? []),
     commission: member.commission || { kind: "none" },
     status: memberStatus(member),
     deactivatedAt: member.deactivatedAt || null,
@@ -429,7 +429,7 @@ async function getTeamAdministrationState({ agencyId, viewerMember, includeAudit
         ...(() => {
           const scope = normalizeAssignedCreators(viewerMember.assignedCreators);
           if (isOwner(viewerMember) || scope.mode === "all") return {};
-          return { id: { in: scope.creatorIds.length ? scope.creatorIds : ["__none__"] } };
+          return { id: { in: scope.creatorIds } };
         })(),
       },
       select: { id: true, displayName: true, username: true, avatarUrl: true, status: true },
@@ -656,6 +656,9 @@ function assertMemberEditRevision(target, expectedRevision) {
       { code: "MEMBER_EDIT_CONFLICT", status: 409, details: { expectedRevision, currentRevision: Number(target.editRevision || 1) } });
 }
 function creatorScopesEqual(a, b) {
+  // An explicit empty assignment resolves a legacy NULL. PostgreSQL advances
+  // the epoch for this write, so publish the same change to Desktop.
+  if ((a == null) !== (b == null)) return false;
   const left = normalizeAssignedCreators(a), right = normalizeAssignedCreators(b);
   return left.mode === right.mode && (left.mode === "all" || JSON.stringify([...left.creatorIds].sort()) === JSON.stringify([...right.creatorIds].sort()));
 }

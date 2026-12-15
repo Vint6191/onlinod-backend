@@ -4,7 +4,7 @@ const prisma = require("../prisma");
 const { runDbTransaction } = require("./db-transaction-service");
 const { dbAuthorityNow } = require("./db-time-authority-service");
 const { phase2CoverageStatus, FAMILY: PHASE2_COVERAGE_FAMILY, GENERATION: PHASE2_COVERAGE_GENERATION } = require("./phase2-work-coverage-authority-service");
-const { normalizeAssignedCreators } = require("./team-access-control");
+const { isOwner, normalizeAssignedCreators } = require("./team-access-control");
 
 const CURRENT_PENDING_DERIVATION_VERSION = "team_pending_v2";
 const CURRENT_PENDING_PROJECTION_STATES = Object.freeze(["FULL", "INCOMPLETE_HISTORY"]);
@@ -224,6 +224,7 @@ async function summarizePendingWhere({ where, now = new Date(), db = prisma, fal
 
 function memberHasCurrentCreatorAccess(member, creatorId) {
   if (!member || member.deletedAt || member.deactivatedAt || member.user?.disabledAt) return false;
+  if (isOwner(member)) return true;
   const normalized = normalizeAssignedCreators(member.assignedCreators);
   if (normalized.mode === "all") return true;
   return normalized.creatorIds.map(String).includes(String(creatorId || ""));
@@ -240,7 +241,7 @@ async function operationalOwnerMapForRows({ agencyId, rows, db = prisma }) {
       deactivatedAt: null,
       user: { is: { disabledAt: null } },
     },
-    select: { id: true, assignedCreators: true, deletedAt: true, deactivatedAt: true, user: { select: { disabledAt: true } } },
+    select: { id: true, role: true, roleKey: true, assignedCreators: true, deletedAt: true, deactivatedAt: true, user: { select: { disabledAt: true } } },
   });
   const membersById = new Map((members || []).map((member) => [String(member.id), member]));
   const result = new Map();

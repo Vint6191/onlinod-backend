@@ -27,7 +27,7 @@ function hasBroadCreatorAccess(member) {
   const roleKey = String(member?.roleKey || "").toLowerCase();
   if (role === "OWNER" || roleKey === "owner") return true;
   const raw = member?.assignedCreators;
-  if (raw === null || raw === undefined || raw === "all") return true;
+  if (raw === "all") return true;
   const obj = object(raw);
   return obj.all === true || obj.mode === "all";
 }

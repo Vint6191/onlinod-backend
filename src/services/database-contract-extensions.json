@@ -1,5 +1,5 @@
 {
-  "version": "nod_current_v62_traffic_fields",
+  "version": "nod_current_v63_session_creator_scope",
   "migrations": [
     {
       "migration": "20261014000000_notification_source_ledger",
@@ -280,6 +280,14 @@
     {
       "migration": "20261215040000_traffic_field_coverage",
       "checksum": "44e90d61925aabb5d7ac227efccd5c024b3d0a812fc9a57977ed98982df1eb74"
+    },
+    {
+      "migration": "20261215050000_refresh_retry",
+      "checksum": "16fadeb212e2fb8a97a6a0fae54368cd78559b721e9051e6ad005dc2656c96d9"
+    },
+    {
+      "migration": "20261215060000_creator_null_scope",
+      "checksum": "d111b0dc9e549eaf81e26ecfe6e66c4085c832fe69de46327f7b23bb37a7ef69"
     }
   ],
   "extension": {
@@ -6393,10 +6401,39 @@
         "udt_name": "jsonb",
         "is_nullable": "NO",
         "column_default": null
+      },
+      {
+        "table": "AgencyMember",
+        "name": "assignedCreators",
+        "data_type": "jsonb",
+        "udt_name": "jsonb",
+        "is_nullable": "YES",
+        "column_default": "'[]'::jsonb"
+      },
+      {
+        "table": "RefreshSession",
+        "name": "rotatedAt",
+        "data_type": "timestamp without time zone",
+        "udt_name": "timestamp",
+        "is_nullable": "YES",
+        "column_default": null
+      },
+      {
+        "table": "RefreshSession",
+        "name": "replacedBySessionId",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "YES",
+        "column_default": null
       }
     ],
     "enums": [],
-    "views": [],
+    "views": [
+      {
+        "name": "TeamOperationalPendingCurrent",
+        "definition": " SELECT p.id,\n    p.\"agencyId\",\n    p.\"creatorId\",\n    p.\"dialogId\",\n    p.\"fanId\",\n    p.status,\n    p.\"episodeKey\",\n    p.\"firstIncomingEventId\",\n    p.\"lastIncomingEventId\",\n    p.\"firstIncomingMessageId\",\n    p.\"lastIncomingMessageId\",\n    p.\"firstIncomingAt\",\n    p.\"lastIncomingAt\",\n    p.\"incomingCount\",\n    p.\"firstSeenAt\",\n    p.\"firstSeenMemberId\",\n    p.\"lastSeenAt\",\n    p.\"lastSeenMemberId\",\n    p.\"ownerMemberId\",\n    p.\"ownerAssignedAt\",\n    p.\"ownerReason\",\n    p.\"replyAt\",\n    p.\"replyMessageId\",\n    p.\"repliedByMemberId\",\n    p.\"derivationVersion\",\n    p.\"createdAt\",\n    p.\"updatedAt\",\n    p.\"projectionRevision\",\n    p.\"projectionState\",\n    p.\"lastProjectionSourceId\",\n    p.\"lastAppliedEventAt\",\n    p.\"lastAppliedEventId\",\n        CASE\n            WHEN ((m.id IS NOT NULL) AND (u.id IS NOT NULL) AND (phase3_member_has_broad_creator_access((m.role)::text, m.\"roleKey\", m.\"assignedCreators\") OR phase2_scope_allows_creator(m.\"assignedCreators\", p.\"creatorId\"))) THEN p.\"ownerMemberId\"\n            ELSE NULL::text\n        END AS \"operationalOwnerMemberId\"\n   FROM (((\"TeamPendingDialogStateCurrent\" p\n     JOIN \"CreatorAccount\" c ON (((c.id = p.\"creatorId\") AND (c.\"agencyId\" = p.\"agencyId\") AND (c.\"deletedAt\" IS NULL))))\n     LEFT JOIN \"AgencyMember\" m ON (((m.id = p.\"ownerMemberId\") AND (m.\"agencyId\" = p.\"agencyId\") AND (m.\"deletedAt\" IS NULL) AND (m.\"deactivatedAt\" IS NULL))))\n     LEFT JOIN \"User\" u ON (((u.id = m.\"userId\") AND (u.\"disabledAt\" IS NULL))));"
+      }
+    ],
     "functions": [
       {
         "name": "message_library_block_revision",
@@ -6657,6 +6694,21 @@
         "name": "onlinod_traffic_revenue_capture_v4",
         "args": "",
         "hash": "11f0f3e39309b9fb8f755098d8036f57619649851f43f3c101936ceeb20f69f2"
+      },
+      {
+        "name": "onlinod_fence_member_creator_scope",
+        "args": "",
+        "hash": "b0efa9819ead5f9c2ac1c0979daa60933da0e94930e8369f9ffbdf7d09558902"
+      },
+      {
+        "name": "phase2_scope_allows_creator",
+        "args": "p_scope jsonb, p_creator_id text",
+        "hash": "314503330a1880ca40ff1a72d552be3572fd792049dffc2e94030d943a880217"
+      },
+      {
+        "name": "phase3_member_has_broad_creator_access",
+        "args": "p_role text, p_role_key text, p_scope jsonb",
+        "hash": "efcd7ac9addc92114231ab0acbb0750a000d745959c5192575b8668669a254ff"
       }
     ],
     "triggers": [
@@ -7355,6 +7407,14 @@
         "definition": "CREATE TRIGGER traffic_field_capture_v4 AFTER INSERT OR DELETE OR UPDATE ON public.\"FanFieldDiagnostics\" FOR EACH ROW EXECUTE FUNCTION onlinod_traffic_field_capture_v4()",
         "args": "",
         "function": "onlinod_traffic_field_capture_v4"
+      },
+      {
+        "table": "AgencyMember",
+        "name": "AgencyMember_explicit_creator_scope",
+        "type": 23,
+        "definition": "CREATE TRIGGER \"AgencyMember_explicit_creator_scope\" BEFORE INSERT OR UPDATE OF \"assignedCreators\" ON public.\"AgencyMember\" FOR EACH ROW EXECUTE FUNCTION onlinod_fence_member_creator_scope()",
+        "args": "",
+        "function": "onlinod_fence_member_creator_scope"
       }
     ],
     "constraints": [

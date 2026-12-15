@@ -259,6 +259,7 @@ router.post("/:creatorId/folders/mutate", vaultManagementRequired, async (req, r
 router.post("/:creatorId/assets/delete", vaultManagementRequired, async (req, res) => {
   try {
     const input = mediaIdsSchema.parse(req.body || {});
+    await requireProductPermission(req, "content.delete_posts", { code: "VAULT_DELETE_FORBIDDEN" });
     return res.json(await deleteMediaAssets({
       agencyId: req.auth.agencyId,
       creatorId: req.params.creatorId,

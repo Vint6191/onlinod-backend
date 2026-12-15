@@ -2125,7 +2125,7 @@
       "data_type": "jsonb",
       "udt_name": "jsonb",
       "is_nullable": "YES",
-      "column_default": null
+      "column_default": "'[]'::jsonb"
     },
     {
       "table": "AgencyMember",
@@ -32775,6 +32775,11 @@
       "table": "TeamMoneyAttributionFact",
       "name": "projectionVersion",
       "default": "'team_money_fact_v2'::text"
+    },
+    {
+      "table": "AgencyMember",
+      "name": "assignedCreators",
+      "default": "'[]'::jsonb"
     }
   ]
 }

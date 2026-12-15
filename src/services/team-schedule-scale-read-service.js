@@ -31,7 +31,9 @@ function memberAllowsCreator(member, creatorId) {
   const id = String(creatorId || "").trim();
   if (!member || !id) return false;
   const value = member.assignedCreators;
-  if (value === null || value === undefined || value === "all") return true;
+  if (String(member.role || "").toUpperCase() === "OWNER" || String(member.roleKey || "").toLowerCase() === "owner") return true;
+  if (value == null) return false;
+  if (value === "all") return true;
   if (Array.isArray(value)) return value.map(String).includes(id);
   if (typeof value === "object") {
     if (value.all === true || String(value.mode || "").toLowerCase() === "all") return true;
@@ -144,7 +146,7 @@ async function loadShiftMetrics({ db, agencyId, shiftIds, authorityNow, allowedC
   // an inlined aggregate can be rescanned for every shift when cold statistics
   // underestimate the batch, turning 1000 response lookups into a million.
   const sql = `WITH selected AS (
-      SELECT s."id",s."memberId",s."startsAt",s."endsAt",m."assignedCreators" AS member_scope
+      SELECT s."id",s."memberId",s."startsAt",s."endsAt",CASE WHEN m.role='OWNER' OR lower(m."roleKey")='owner' THEN '"all"'::jsonb ELSE m."assignedCreators" END AS member_scope
         FROM "TeamShift" s
         JOIN "AgencyMember" m ON m."id"=s."memberId" AND m."agencyId"=s."agencyId" AND m."deletedAt" IS NULL AND m."deactivatedAt" IS NULL
         JOIN "User" u ON u."id"=m."userId" AND u."disabledAt" IS NULL
@@ -192,7 +194,7 @@ async function loadPlanSummary({ db, agencyId, range, authorityNow, allowedCreat
   // Fold each shift's base row and coverage contribution once. Joining the two
   // full retained-range sets can become quadratic when statistics are cold.
   const sql = `WITH selected AS (
-      SELECT s."id",s."memberId",s."status",s."startsAt",s."endsAt",m."assignedCreators" AS member_scope FROM "TeamShift" s
+      SELECT s."id",s."memberId",s."status",s."startsAt",s."endsAt",CASE WHEN m.role='OWNER' OR lower(m."roleKey")='owner' THEN '"all"'::jsonb ELSE m."assignedCreators" END AS member_scope FROM "TeamShift" s
        JOIN "AgencyMember" m ON m."id"=s."memberId" AND m."agencyId"=s."agencyId" AND m."deletedAt" IS NULL AND m."deactivatedAt" IS NULL
        JOIN "User" u ON u."id"=m."userId" AND u."disabledAt" IS NULL
        WHERE s."agencyId"=$1 AND s."startsAt"<=$3::timestamp AND s."endsAt">=COALESCE($2::timestamp,'-infinity'::timestamp)
@@ -200,7 +202,7 @@ async function loadPlanSummary({ db, agencyId, range, authorityNow, allowedCreat
            SELECT 1 FROM "TeamShiftCreator" sc0
             JOIN "CreatorAccount" ca0 ON ca0."id"=sc0."creatorRefId" AND ca0."agencyId"=s."agencyId" AND ca0."deletedAt" IS NULL
             WHERE sc0."shiftId"=s."id" AND sc0."creatorRefId" IS NOT NULL
-              AND "phase2_scope_allows_creator"(m."assignedCreators",sc0."creatorRefId")
+              AND (m.role='OWNER' OR lower(m."roleKey")='owner' OR "phase2_scope_allows_creator"(m."assignedCreators",sc0."creatorRefId"))
               AND ($5::text[] IS NULL OR sc0."creatorRefId"=ANY($5::text[]))
          )
     ), cbase AS (
@@ -262,7 +264,7 @@ async function loadVisibleShifts({ db, agencyId, queryRange, authorityNow, allow
              ON ca."id"=sc."creatorRefId" AND ca."agencyId"=s."agencyId" AND ca."deletedAt" IS NULL
           WHERE sc."shiftId"=s."id"
             AND sc."creatorRefId" IS NOT NULL
-            AND "phase2_scope_allows_creator"(m."assignedCreators",sc."creatorRefId")
+            AND (m.role='OWNER' OR lower(m."roleKey")='owner' OR "phase2_scope_allows_creator"(m."assignedCreators",sc."creatorRefId"))
             AND ($4::text[] IS NULL OR sc."creatorRefId"=ANY($4::text[]))
        )
     ), shortlist AS (
@@ -281,7 +283,7 @@ async function loadVisibleShifts({ db, agencyId, queryRange, authorityNow, allow
   const loaded = await db.teamShift.findMany({
     where: { agencyId, id: { in: selectedIds } },
     include: {
-      member: { select: { id: true, displayName: true, roleKey: true, assignedCreators: true, user: { select: { name: true, email: true } } } },
+      member: { select: { id: true, displayName: true, role: true, roleKey: true, assignedCreators: true, user: { select: { name: true, email: true } } } },
       creators: includeCreatorWhere,
     },
   });

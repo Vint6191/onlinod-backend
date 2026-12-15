@@ -5,7 +5,21 @@ const { isCreatorLifecycleContention } = require("./creator-lifecycle-contention
 
 // All provider starts use current billing. Durable readback is a separate,
 // device/member/operation-bound read permission, never a generic unpaid lane.
-function readJobBillingAdmission(entry) {
+async function readProviderAdmission(entry) {
+  // Both admission checks (queue entry and handoff) follow a current creator
+  // check. An update to the deletion projection must also be permitted before
+  // the client can hide the media. Keep already-issued observations drainable.
+  const request = entry.physicalRequest;
+  if (entry.operation === "vault.hideMedia" || (request?.method === "PUT"
+    && /^\/api2\/v2\/vault\/media\/hidden\/?(?:[?#].*)?$/.test(request.path))) {
+    const { canUsePermission } = require("./team-access-control");
+    const { permissions } = require("./human-control-command-contract");
+    for (const key of permissions["media.delete"]) {
+      if (!await canUsePermission({ db: prisma, member: entry.member, key })) {
+        throw Object.assign(new Error(`${key} permission is required`), { code: "VAULT_DELETE_FORBIDDEN", status: 403 });
+      }
+    }
+  }
   return assertProviderBillingAccess({ db: prisma, ...entry });
 }
 
@@ -604,7 +618,7 @@ function pump(coordinator) {
       // and the device telemetry cache cannot authorize a later physical start.
       try {
         await requireGateAccess(entry);
-        const billing = await readJobBillingAdmission(entry);
+        const billing = await readProviderAdmission(entry);
         if (billing?.validUntil) permit.expiresAt = Math.min(permit.expiresAt, billing.validUntil.getTime());
         assertEntryCurrent(entry);
       } catch (error) {
@@ -690,7 +704,7 @@ async function acquireOfRequestSlot(input) {
   const operation = clean(input.operation, 160) || "unknown";
   const source = clean(input.source, 240) || null;
   const billingContext = { userId, member: input.member, retirementSnapshot: input.retirementSnapshot || null, billingRecovery: input.billingRecovery || null, jobLease: input.jobLease || null, operationReadback: input.operationReadback || null, physicalRequest: input.physicalRequest || null };
-  await readJobBillingAdmission({ ...billingContext, agencyId: access.agencyId, creatorId,
+  await readProviderAdmission({ ...billingContext, agencyId: access.agencyId, creatorId,
     deviceId: access.deviceId, capability, operation });
   if (stopping) throw stoppingError();
   if (input.protocol === PROVIDER_GATE_COOLDOWN_PROTOCOL) {

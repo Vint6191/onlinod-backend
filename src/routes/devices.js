@@ -316,6 +316,10 @@ router.post("/commands/:id/ack", async (req, res) => {
 
     return res.json({ ok: true, command: updated });
   } catch (err) {
+    if ((err?.status === 403 && err.code === "DEVICE_IDENTITY_MISMATCH")
+      || (err?.status === 401 && err.code === "DEVICE_BOUND_TOKEN_REQUIRED")) {
+      return res.status(err.status).json({ ok: false, code: err.code, error: err.message });
+    }
     console.error("[devices/commands/ack] failed:", err);
     return res.status(500).json({ ok: false, code: "COMMAND_ACK_FAILED", error: "Command ack failed" });
   }

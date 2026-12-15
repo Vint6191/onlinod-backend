@@ -8,7 +8,7 @@ const ledgerPath = require.resolve("./team-ppv-ledger-service");
 const projectionPath = require.resolve("./team-response-projection-service");
 const servicePath = require.resolve("./telemetry-ingest-service");
 
-function loadService({ failSideEffects = 0, failSideEffectAt = null, failCreatorLookup = false, assignedCreators = undefined,
+function loadService({ failSideEffects = 0, failSideEffectAt = null, failCreatorLookup = false, assignedCreators = ["creator-1"],
   commitFailures = 0, commitErrorCode = 'P2034', afterRollback = null } = {}) {
   const created = [];
   const rows = [];

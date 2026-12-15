@@ -161,7 +161,7 @@ function makeDb(seed = []) {
   return { db: commitDatabaseFixture(api), rows };
 }
 
-async function withAuthority(seed, run) {
+async function withAuthority(seed, run, canUsePermission = async () => true) {
   const fx = makeDb(seed);
   const restores = [];
   try {
@@ -169,7 +169,7 @@ async function withAuthority(seed, run) {
     restores.push(cacheModule("./billing-write-admission-service", { lockBillingWriteAdmission: async () => {}, assertBillingWriteAdmission: async () => ({ now: new Date() }) }));
     restores.push(cacheModule("./mass-delivery-scope-service", { isMass: kind => /MASS_/.test(kind), lockMassDeliveryScope: async () => {}, assertMassCreateAdmission: async () => {} }));
     restores.push(cacheModule("./mass-campaign-authority-service", { creatorMassCampaignBlockers: async () => ({ total: fx.rows.filter(require("./mass-delivery-contract").hasMassCurrentDebt).length }) }));
-    restores.push(cacheModule("./team-access-control", { canUsePermission: async () => true }));
+    restores.push(cacheModule("./team-access-control", { canUsePermission }));
     restores.push(cacheModule("./execution-access-fence-service", {
       ExecutionAccessFenceError: class ExecutionAccessFenceError extends Error {},
       assertExecutionAccessFence: async ({ agencyId, userId, memberId, accessEpoch, creatorId }) => ({ member: { id: memberId, agencyId, userId, accessEpoch, assignedCreators: [creatorId] }, accessEpoch }),
@@ -474,5 +474,25 @@ test("programmatic MASS prepare grants a revision-bound receipt capability befor
     assert.equal(rows[0].result.massSettlementTokenHash, require("node:crypto").createHash("sha256").update(prepared.settlementToken).digest("hex"));
     assert.equal(rows[0].result.massSettlementDeviceId, "device-a");
     assert.equal((await authority.prepareProgrammaticWrite(leased)).settlementToken, undefined);
+  });
+});
+
+test("F10-02 delayed native MASS rechecks schedule under the original actor fence before physical commit", async () => {
+  let scheduleChecks = 0;
+  await withAuthority([], async ({ authority, rows }) => {
+    const input = { ...actor, deviceId: "device-a", operation: "CREATE", requestKey: "scheduled-1", scheduled: true };
+    await assert.rejects(authority.authorizeNativeMassWrite(input), { code: "PROGRAMMATIC_WRITE_FORBIDDEN", status: 403 });
+    assert.ok(scheduleChecks >= 2);
+    assert.equal(rows.some(row => row.writeCommitAt), false);
+  }, async ({ key }) => key !== "chats.schedule" || ++scheduleChecks === 1);
+});
+
+test("F10-02 scheduled and immediate MASS payloads cannot share a preflight identity", async () => {
+  await withAuthority([], async ({ authority, rows }) => {
+    const input = { ...actor, deviceId: "device-a", operation: "CREATE", requestKey: "scheduled-2" };
+    const grant = await authority.authorizeNativeMassWrite({ ...input, scheduled: true });
+    assert.equal(grant.allowed, true);
+    await assert.rejects(authority.authorizeNativeMassWrite({ ...input, scheduled: false }), { code: "IDEMPOTENCY_CONFLICT" });
+    assert.equal(rows.length, 1);
   });
 });

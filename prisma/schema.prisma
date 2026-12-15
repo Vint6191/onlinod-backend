@@ -410,7 +410,7 @@ model AgencyMember {
   initials         String?
   tone             String?
   commission       Json?
-  assignedCreators Json?
+  assignedCreators Json? @default("[]")
   statusBadge      Json?
   lastSeenLabel    String?
   isTest           Boolean   @default(false)
@@ -1014,6 +1014,10 @@ model RefreshSession {
   ipAddress              String?
   expiresAt              DateTime
   revokedAt              DateTime?
+  // Only rotation writes this pair. Retries move the successor pointer,
+  // never the first rotation timestamp. Retention can prune the successor.
+  rotatedAt              DateTime?
+  replacedBySessionId    String?
   createdAt              DateTime  @default(now())
   lastUsedAt             DateTime?
   deviceId               String?

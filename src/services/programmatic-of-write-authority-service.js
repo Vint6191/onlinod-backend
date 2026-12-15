@@ -285,7 +285,11 @@ function assertPayloadBinding(existing, input, config) {
     throw new ProgrammaticOfWriteAuthorityError("IDEMPOTENCY_CONFLICT", "Idempotency key payload fingerprint does not match the existing write", 409);
   }
 }
-async function assertLiveActor({ db, agencyId, userId, memberId, accessEpoch, creatorId, permissionKey }) {
+function requiresSchedulePermission(kind, payload) {
+  return kind === "MASS_NATIVE_QUEUE_CREATE" && object(payload).nativeScheduled !== false;
+}
+
+async function assertLiveActor({ db, agencyId, userId, memberId, accessEpoch, creatorId, permissionKey, requireSchedule = false }) {
   let fenced;
   try {
     fenced = await assertExecutionAccessFence({ db, agencyId, userId, memberId, accessEpoch, creatorId, lock: true });
@@ -297,6 +301,9 @@ async function assertLiveActor({ db, agencyId, userId, memberId, accessEpoch, cr
   }
   if (permissionKey && !(await canUsePermission({ member: fenced.member, key: permissionKey, db }))) {
     throw new ProgrammaticOfWriteAuthorityError("PROGRAMMATIC_WRITE_FORBIDDEN", `${permissionKey} permission is required`, 403);
+  }
+  if (requireSchedule && !(await canUsePermission({ member: fenced.member, key: "chats.schedule", db }))) {
+    throw new ProgrammaticOfWriteAuthorityError("PROGRAMMATIC_WRITE_FORBIDDEN", "chats.schedule permission is required", 403);
   }
   return fenced;
 }
@@ -856,12 +863,15 @@ async function authorizeNativeMassWrite(input) {
   if (operation === "CANCEL" && !queueId) throw new ProgrammaticOfWriteAuthorityError("MASS_NATIVE_QUEUE_ID_REQUIRED", "Native MASS cancel requires the exact queue id", 400);
   const requestHash = crypto.createHash("sha256").update(requestKey).digest("hex");
   const idempotencyKey = `${operation === "CREATE" ? "mass-native-create" : "mass-native-cancel"}:${creatorId}:${deviceId}:${requestHash}`;
-  const payloadFingerprint = crypto.createHash("sha256").update(JSON.stringify({ kind, creatorId, deviceId, requestKey, queueId: queueId || null })).digest("hex");
+  // Leave legacy and cancellation fingerprints byte-compatible. A declaration
+  // is part of the immutable request identity and of each lease recheck.
+  const timing = operation === "CREATE" && typeof input.scheduled === "boolean" ? { nativeScheduled: input.scheduled } : {};
+  const payloadFingerprint = crypto.createHash("sha256").update(JSON.stringify({ kind, creatorId, deviceId, requestKey, queueId: queueId || null, ...timing })).digest("hex");
 
   try {
     let authority = await reserveProgrammaticWrite({
       agencyId, userId, memberId, accessEpoch, creatorId, deviceId, kind,
-      idempotencyKey, payloadFingerprint, payload: { nativeRequestKey: requestKey, nativeOperation: operation, nativeQueueId: queueId || null },
+      idempotencyKey, payloadFingerprint, payload: { nativeRequestKey: requestKey, nativeOperation: operation, nativeQueueId: queueId || null, ...timing },
       targetId: queueId || null, maxAttempts: 1,
     });
     if (!authority.lease) throw new ProgrammaticOfWriteAuthorityError("PROGRAMMATIC_WRITE_NOT_CLAIMABLE", "Native MASS authority has no active physical lease", 409);
@@ -1125,7 +1135,9 @@ async function reserveProgrammaticWrite(input, { db = prisma } = {}) {
       await lockCreatorPipelineLifecycle({ db: tx, agencyId, creatorId });
     }
     await assertDevice({ db: tx, agencyId, userId, deviceId });
-    await assertLiveActor({ db: tx, agencyId, userId, memberId, accessEpoch, creatorId, permissionKey: input.permissionKeyOverride === undefined ? config.permissionKey : input.permissionKeyOverride });
+    await assertLiveActor({ db: tx, agencyId, userId, memberId, accessEpoch, creatorId,
+      permissionKey: input.permissionKeyOverride === undefined ? config.permissionKey : input.permissionKeyOverride,
+      requireSchedule: requiresSchedulePermission(kind, input.payload) });
     // Default publication and first-profile pinning serialize before any model
     // fence reached by lease sweeping. Never acquire defaults after model.
     if (kind === "VAULT_CREATE_LIST" && object(input.payload).customDestination) {
@@ -1365,6 +1377,7 @@ async function requireProgrammaticLease(input, { db = prisma, allowTerminal = fa
       accessEpoch: delivery.leaseAccessEpoch,
       creatorId: delivery.creatorId,
       permissionKey: input.permissionKey === undefined ? config.permissionKey : input.permissionKey,
+      requireSchedule: requiresSchedulePermission(kind, delivery.payload),
     });
   }
   if (lock) await assertDevice({ db, agencyId: delivery.agencyId, userId: input.userId, deviceId: input.deviceId });

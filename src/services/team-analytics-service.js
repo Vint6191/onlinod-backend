@@ -1,6 +1,7 @@
 "use strict";
 
 const prisma = require("../prisma");
+const { isOwner } = require("./team-access-control");
 const { resolveRange, rangeForClient, whereForRange } = require("./range-service");
 const {
   summarizePendingRows, operationalOwnerMapForRows,
@@ -192,7 +193,7 @@ function memberShell(member) {
     status: member.deletedAt ? "removed" : (member.deactivatedAt ? "deactivated" : "active"),
     deactivatedAt: member.deactivatedAt || null,
     deletedAt: member.deletedAt || null,
-    assignedCreators: member.assignedCreators ?? "all",
+    assignedCreators: isOwner(member) ? "all" : (member.assignedCreators ?? []),
     functions: Array.from(new Set((member.teamFunctions || []).map((row) => String(row.functionKey || "").toUpperCase()).filter(Boolean))),
   };
 }

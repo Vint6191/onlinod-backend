@@ -15,6 +15,7 @@ const {
   acquireAuthorizationLineageLock,
   lockCurrentLoginAuthority,
   lockCurrentRefreshSession,
+  isRefreshRotationRetry,
   withAuthorizationUserLock,
 } = require("./authorization-session-authority-service");
 
@@ -330,7 +331,12 @@ async function refreshAccessToken({ refreshToken, req, deviceId = null, client =
   // Refuse legacy support before generic reuse handling: a stale support token
   // must not revoke the real customer's direct sessions as a side effect.
   if (session.impersonatedByAdminId) return {ok:false,code:"LEGACY_IMPERSONATION_RETIRED",error:"Support sessions cannot refresh customer access"};
-  if (session.revokedAt) {
+  const requestedIncarnation = String(authorizationScopeIncarnation || "").trim().slice(0, 220) || null;
+  const retryIdentity = {
+    deviceId: String(deviceId || "").trim(),
+    authorizationSessionId: requestedIncarnation,
+  };
+  if (session.revokedAt && !isRefreshRotationRetry(session, retryIdentity, now)) {
     await revokeRefreshReuseScope(session);
     return { ok: false, code: "REFRESH_REUSED", error: "Refresh token reuse detected. Please sign in again." };
   }
@@ -357,7 +363,6 @@ async function refreshAccessToken({ refreshToken, req, deviceId = null, client =
   const deviceBinding = resolveRefreshDeviceBinding(session.deviceId, deviceId);
   if (!deviceBinding.ok) return deviceBinding;
   const effectiveDeviceId = deviceBinding.deviceId;
-  const requestedIncarnation = String(authorizationScopeIncarnation || "").trim().slice(0, 220) || null;
   const existingLineage = String(session.authorizationSessionId || "").trim() || null;
 
   if (existingLineage && requestedIncarnation && requestedIncarnation !== existingLineage) {
@@ -384,12 +389,12 @@ async function refreshAccessToken({ refreshToken, req, deviceId = null, client =
         expectedAccessEpoch: membership.accessEpoch,
       });
       // Request-time refresh validation is not a commit fence. Re-lock the
-      // exact source token after the canonical USER/DEVICE locks and prove that
-      // it is still live using the database clock. This prevents a token that
-      // expired or was revoked while waiting on authorization serialization
-      // from publishing a replacement generation.
+      // exact source token after USER/DEVICE. Only a live source or an
+      // explicitly bound, recent rotation may continue. Its current successor
+      // is consumed conditionally in this same transaction.
       const sourceSession = await lockCurrentRefreshSession(tx, {
         sessionId: session.id,
+        retryIdentity,
         tokenHash,
         userId: session.userId,
         agencyId: session.agencyId,
@@ -431,6 +436,10 @@ async function refreshAccessToken({ refreshToken, req, deviceId = null, client =
       }
 
       const rotationNow = await dbAuthorityNow({ db: tx, fallbackNow: new Date() });
+      const retry = Boolean(sourceSession.revokedAt);
+      if (retry && !isRefreshRotationRetry(sourceSession, retryIdentity, rotationNow)) {
+        throw Object.assign(new Error("REFRESH_REUSED"), { code: "REFRESH_REUSED" });
+      }
       const nextExpiresAt = new Date(rotationNow.getTime() + refreshDaysForRememberDevice(session.rememberDevice) * 24 * 60 * 60 * 1000);
 
       // Replacement first: the DB boundary trigger on the old token observes
@@ -454,10 +463,24 @@ async function refreshAccessToken({ refreshToken, req, deviceId = null, client =
         select: { id: true },
       });
 
-      const revoked = await tx.refreshSession.updateMany({
+      // A retry consumes only the original's current, live and unrotated
+      // successor. A failed compare-and-set rolls back the insert as well.
+      // lastUsedAt is initialized on creation, so it cannot identify rotation.
+      const revoked = await tx.refreshSession.updateMany(retry ? {
+        where: {
+          ...refreshRevocationScope(sourceSession, rotationNow),
+          id: sourceSession.replacedBySessionId,
+          impersonatedByAdminId: null,
+          rotatedAt: null,
+          replacedBySessionId: null,
+        },
+        data: { revokedAt: rotationNow },
+      } : {
         where: { id: session.id, revokedAt: null },
         data: {
           revokedAt: rotationNow,
+          rotatedAt: rotationNow,
+          replacedBySessionId: replacement.id,
           lastUsedAt: rotationNow,
           ipAddress: req?.ip || session.ipAddress,
           userAgent: req?.headers?.["user-agent"] || session.userAgent,
@@ -470,6 +493,15 @@ async function refreshAccessToken({ refreshToken, req, deviceId = null, client =
         const error = new Error("REFRESH_REUSED");
         error.code = "REFRESH_REUSED";
         throw error;
+      }
+      if (retry) {
+        // Keep the first rotation time fixed, including across concurrent
+        // retries. The source row remains locked until the response commits.
+        await tx.refreshSession.update({
+          where: { id: sourceSession.id },
+          data: { replacedBySessionId: replacement.id },
+          select: { id: true },
+        });
       }
 
       if (adoptingLegacyLineage && effectiveDeviceId) {

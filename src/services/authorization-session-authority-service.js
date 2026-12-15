@@ -118,11 +118,23 @@ async function lockCurrentLoginAuthority(db, {
 }
 
 
+// The caller must present both existing bindings. Never infer either one
+// from an old token, or grant retries to a pre-migration revocation.
+function isRefreshRotationRetry(row, identity, now) {
+  if (!row.revokedAt || !row.rotatedAt || !row.replacedBySessionId
+      || !identity?.deviceId || !identity.authorizationSessionId
+      || row.deviceId !== identity.deviceId
+      || row.authorizationSessionId !== identity.authorizationSessionId) return false;
+  const ageMs = now.getTime() - row.rotatedAt.getTime();
+  return ageMs >= 0 && ageMs <= 120_000;
+}
+
 async function lockCurrentRefreshSession(db, {
   sessionId,
   tokenHash,
   userId,
   agencyId,
+  retryIdentity = null,
 } = {}) {
   const session = clean(sessionId, 220);
   const token = clean(tokenHash, 220);
@@ -140,6 +152,7 @@ async function lockCurrentRefreshSession(db, {
     const rows = await db.$queryRawUnsafe(`
       SELECT r."id", r."userId", r."agencyId", r."deviceId",
              r."authorizationSessionId", r."expiresAt", r."revokedAt",
+             r."rotatedAt", r."replacedBySessionId", r."impersonatedByAdminId",
              (r."expiresAt" <= clock_timestamp()) AS "expired"
         FROM "RefreshSession" r
        WHERE r."id"=$1 AND r."tokenHash"=$2
@@ -162,7 +175,8 @@ async function lockCurrentRefreshSession(db, {
     error.status = 401;
     throw error;
   }
-  if (row.revokedAt) {
+  if (row.revokedAt && (!retryIdentity
+      || !isRefreshRotationRetry(row, retryIdentity, await dbAuthorityNow({ db })))) {
     const error = new Error("Refresh token reuse detected. Please sign in again.");
     error.code = "REFRESH_REUSED";
     error.status = 401;
@@ -192,5 +206,6 @@ module.exports = {
   assertCurrentAuthorizationSession,
   lockCurrentLoginAuthority,
   lockCurrentRefreshSession,
+  isRefreshRotationRetry,
   withAuthorizationUserLock,
 };

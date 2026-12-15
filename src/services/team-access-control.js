@@ -8,13 +8,13 @@ const ZONES = Object.freeze([
   Object.freeze({
     key: "chats",
     label: "Chats",
-    hint: "Fan conversations and message tools",
+    hint: "Stored conversations require Read. Actions inside OnlyFans depend on the installed Onlinod interface.",
     kind: "access",
     permissions: Object.freeze([
       Object.freeze({ key: "chats.read", label: "Read fan messages", requiredLevel: "view" }),
-      Object.freeze({ key: "chats.reply", label: "Send replies", requiredLevel: "full" }),
-      Object.freeze({ key: "chats.mass_message", label: "Mass messages", requiredLevel: "full" }),
-      Object.freeze({ key: "chats.schedule", label: "Scheduled sends", requiredLevel: "full" }),
+      Object.freeze({ key: "chats.reply", ofInterfaceOnly: true, label: "Send replies", requiredLevel: "full" }),
+      Object.freeze({ key: "chats.mass_message", ofInterfaceOnly: true, label: "Mass messages", requiredLevel: "full" }),
+      Object.freeze({ key: "chats.schedule", ofInterfaceOnly: true, label: "Scheduled sends", requiredLevel: "full" }),
     ]),
   }),
   Object.freeze({
@@ -50,12 +50,12 @@ const ZONES = Object.freeze([
     hint: "Vault and content management",
     kind: "access",
     permissions: Object.freeze([
-      Object.freeze({ key: "content.manage", label: "Manage creator content", requiredLevel: "full" }),
+      Object.freeze({ key: "content.manage", ofInterfaceOnly: true, label: "Manage creator content", requiredLevel: "full" }),
       Object.freeze({ key: "content.review_customs", label: "Review custom submissions", requiredLevel: "full" }),
       Object.freeze({ key: "content.manage_vault", label: "Manage Vault", requiredLevel: "full" }),
       Object.freeze({ key: "content.resolve_vault_creation", label: "Accept unproven Vault creation candidates", requiredLevel: "destructive" }),
       Object.freeze({ key: "message_library.manage", label: "Manage Message Library", requiredLevel: "full" }),
-      Object.freeze({ key: "content.delete_posts", label: "Delete published content", requiredLevel: "destructive" }),
+      Object.freeze({ key: "content.delete_posts", ofInterfaceOnly: true, label: "Delete published content", requiredLevel: "destructive" }),
     ]),
   }),
   Object.freeze({
@@ -97,6 +97,12 @@ const ZONES = Object.freeze([
 
 
 const PUBLIC_PERMISSION_KEYS = Object.freeze([
+  "chats.read",
+  "chats.reply",
+  "chats.mass_message",
+  "chats.schedule",
+  "content.manage",
+  "content.delete_posts",
   "money.view_earnings",
   "money.view_attribution",
   "money.claim",
@@ -350,6 +356,12 @@ async function resolveEffectivePermissions({ member, db = null }) {
   for (const [key, value] of Object.entries(direct)) {
     if (typeof value === "boolean") effective[key] = value;
   }
+  // Mirror canUsePermission for legacy nested overrides as well as flat
+  // overrides. Keep unrelated explicit booleans for older Desktop versions.
+  for (const key of PERMISSION_BY_KEY.keys()) {
+    const value = directPermissionValue(direct, key);
+    if (value !== null) effective[key] = value;
+  }
   if (isOwner(member)) {
     for (const key of PERMISSION_BY_KEY.keys()) effective[key] = true;
   }
@@ -368,7 +380,7 @@ async function canUsePermission({ member, key, db = null }) {
 }
 
 function normalizeAssignedCreators(value) {
-  if (value === null || value === undefined || value === "all") return { mode: "all", creatorIds: [] };
+  if (value === "all") return { mode: "all", creatorIds: [] };
   if (Array.isArray(value)) {
     return { mode: "scoped", creatorIds: Array.from(new Set(value.map(String).map((id) => id.trim()).filter(Boolean))) };
   }
@@ -400,12 +412,9 @@ async function validateAssignedCreators({ agencyId, assignedCreators, db = null 
 }
 
 function publicPermissionZones() {
-  // V8 only exposes controls that the server can actually enforce today.
-  // Browser chat permissions remain reserved until the proven V7.6 Browser
-  // lifecycle can enforce them without renderer-side policy. Audit16 exposes
-  // only permissions that are enforced by current product routes.
+  // Native OF actions are bounded by the Onlinod interface. This flag
+  // describes that boundary only, not the checks on Onlinod data or commands.
   const exposedZones = ZONES
-    .filter((zone) => zone.key !== "chats")
     .map((zone) => ({
       ...zone,
       permissions: zone.permissions.filter((permission) => PUBLIC_PERMISSION_KEY_SET.has(permission.key)),
@@ -420,7 +429,7 @@ function publicPermissionZones() {
         ? "Creator management"
         : zone.label;
     const hint = zone.key === "content"
-      ? "Explicit permissions for Vault management, Custom review and the shared Message Library."
+      ? "Publishing, Vault, Custom review and Message Library. Actions inside OnlyFans depend on the installed Onlinod interface."
       : zone.key === "creators"
         ? "Manage creator accounts. Actual creator visibility is assigned explicitly per member."
         : zone.key === "automation"

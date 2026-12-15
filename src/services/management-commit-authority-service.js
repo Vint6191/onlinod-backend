@@ -120,8 +120,13 @@ async function assertManagementCommitAuthority({
   if (ownerOrAdmin && !isOwnerOrAdmin(member)) {
     throw fail("MANAGEMENT_OWNER_OR_ADMIN_REQUIRED", "OWNER or ADMIN authority is required", 403);
   }
-  if (permissionKey && !(await canUsePermission({ member, key: permissionKey, db: tx }))) {
-    throw fail("MANAGEMENT_PERMISSION_REVOKED", `${permissionKey} permission is required`, 403, { permissionKey });
+  // Composite commands need every permission from the same locked member,
+  // including when returning the result of an earlier command.
+  const required = Array.isArray(permissionKey) ? permissionKey : permissionKey ? [permissionKey] : [];
+  for (const key of required) {
+    if (!(await canUsePermission({ member, key, db: tx }))) {
+      throw fail("MANAGEMENT_PERMISSION_REVOKED", `${key} permission is required`, 403, { permissionKey: key });
+    }
   }
   const scopeRepository = relationalCreatorScope ? require("./home-scope-repository") : null;
   const compact = scopeRepository ? await scopeRepository.readHomeAuthority({db:tx,agencyId,member,billing:true}) : null;

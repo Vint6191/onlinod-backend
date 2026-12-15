@@ -20,7 +20,7 @@ function loadWithPrisma(fake) {
 }
 
 function memberFor(id) {
-  return { id, userId: `user-${id}`, displayName: id, role: id === "manager" ? "MANAGER" : "CHATTER", roleKey: id === "manager" ? "manager" : "chatter" };
+  return { id, userId: `user-${id}`, displayName: id, assignedCreators: ["creator-1"], role: id === "manager" ? "MANAGER" : "CHATTER", roleKey: id === "manager" ? "manager" : "chatter" };
 }
 
 function claimsFake(initialRow) {

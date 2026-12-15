@@ -69,12 +69,25 @@ router.post("/mass-native/preflight", async (req, res) => {
       creatorId: z.string().min(1).max(180),
       deviceId: z.string().min(1).max(180),
       operation: z.enum(["CREATE", "CANCEL"]),
+      scheduled: z.boolean().optional(),
       requestKey: z.string().min(3).max(500),
       queueId: z.string().min(1).max(180).optional().nullable(),
     }).parse(req.body || {});
     requireProductDevice(req, input.deviceId, { requiredCode: "PROGRAMMATIC_WRITE_DEVICE_REQUIRED", mismatchCode: "PROGRAMMATIC_WRITE_DEVICE_IDENTITY_MISMATCH" });
     await requireProductCreator(req, input.creatorId);
     await requireProductPermission(req, "chats.mass_message", { code: "PROGRAMMATIC_WRITE_PERMISSION_FORBIDDEN" });
+    // Older Desktop builds did not distinguish immediate and scheduled native
+    // sends. They remain compatible when the caller may perform either action.
+    if (input.operation === "CREATE" && input.scheduled !== false) {
+      try {
+        await requireProductPermission(req, "chats.schedule", { code: "PROGRAMMATIC_WRITE_PERMISSION_FORBIDDEN" });
+      } catch (error) {
+        if (input.scheduled === undefined && error.code === "PROGRAMMATIC_WRITE_PERMISSION_FORBIDDEN") {
+          throw new ProgrammaticOfWriteAuthorityError("MASS_SCHEDULE_DECLARATION_REQUIRED", "Update Desktop to send immediately without scheduling permission", 426);
+        }
+        throw error;
+      }
+    }
     return res.json(await authorizeNativeMassWrite({ ...actor(req), ...input }));
   } catch (error) {
     if (error instanceof z.ZodError) return res.status(400).json({ ok: false, code: "VALIDATION_ERROR", error: error.issues?.[0]?.message || "Validation error" });

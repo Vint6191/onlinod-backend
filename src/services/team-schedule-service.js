@@ -21,7 +21,7 @@ function scheduleMutation(work) {
     return runRootCommit(db, execute, { profile: "TEAM_MANAGEMENT", authority: { kind: "TEAM_MANAGEMENT", agencyId: input.agencyId, userId: input.actorUserId }, conflictCode: "TEAM_SCHEDULE_RETRY" });
   };
 }
-const { normalizeAssignedCreators } = require("./team-access-control");
+const { isOwner, normalizeAssignedCreators } = require("./team-access-control");
 const { assertManagementCommitAuthority, lockAgencyLifecycle } = require("./management-commit-authority-service");
 const { getRetentionSettings } = require("./retention-service");
 const { dbAuthorityNow } = require("./db-time-authority-service");
@@ -179,16 +179,17 @@ function rangeOverlapWhere(range, fieldStart = "startedAt", fieldEnd = "endedAt"
   };
 }
 
-function normalizeAssignedScope(value) {
-  const normalized = normalizeAssignedCreators(value);
+function normalizeAssignedScope(member) {
+  if (isOwner(member)) return null;
+  const normalized = normalizeAssignedCreators(member?.assignedCreators);
   return normalized.mode === "all" ? null : normalized.creatorIds;
 }
 
 function memberAllowsCurrentCreator(member, creatorId) {
   const id = String(creatorId || "").trim();
   if (!member || !id) return false;
-  const scope = normalizeAssignedCreators(member.assignedCreators);
-  return scope.mode === "all" || scope.creatorIds.map(String).includes(id);
+  const scope = normalizeAssignedScope(member);
+  return scope === null || scope.includes(id);
 }
 
 function filterShiftCurrentCreatorLinks(row) {
@@ -224,7 +225,7 @@ async function loadScheduleContext({ agencyId, allowedCreatorIds = null, canMana
     findAllById(db.agencyMember, {
       where: { agencyId, deletedAt: null, deactivatedAt: null, user: { is: { disabledAt: null } } },
       select: {
-        id: true, displayName: true, roleKey: true, assignedCreators: true,
+        id: true, displayName: true, role: true, roleKey: true, assignedCreators: true,
         user: { select: { name: true, email: true, disabledAt: true } },
         teamFunctions: { select: { functionKey: true }, orderBy: { functionKey: "asc" } },
       },
@@ -232,7 +233,7 @@ async function loadScheduleContext({ agencyId, allowedCreatorIds = null, canMana
   ]);
   const actorScope = Array.isArray(allowedCreatorIds) ? uniqueIds(allowedCreatorIds, Infinity) : null;
   const safeMembers = members.map((row) => {
-    const targetScope = normalizeAssignedScope(row.assignedCreators);
+    const targetScope = normalizeAssignedScope(row);
     const visibleScope = intersectScope(targetScope, actorScope);
     return {
       id: String(row.id),
@@ -451,7 +452,7 @@ async function buildTeamSchedule({ agencyId, rangeKey = "7d", allowedCreatorIds 
     findAllById(db.teamShift, {
       where: { agencyId, ...plannedShiftWhere(planningRange, allowedCreatorIds) },
       include: {
-        member: { select: { id: true, displayName: true, roleKey: true, assignedCreators: true, user: { select: { name: true, email: true } } } },
+        member: { select: { id: true, displayName: true, role: true, roleKey: true, assignedCreators: true, user: { select: { name: true, email: true } } } },
         creators: includeCreatorWhere,
       },
     }),
@@ -671,7 +672,7 @@ async function assertShiftTargets({ agencyId, memberId, creatorIds, actorAllowed
   const [member, creators] = await Promise.all([
     db.agencyMember.findFirst({
       where: { id: targetMemberId, agencyId, deletedAt: null, deactivatedAt: null, user: { is: { disabledAt: null } } },
-      select: { id: true, assignedCreators: true, displayName: true, user: { select: { name: true, email: true, disabledAt: true } } },
+      select: { id: true, role: true, roleKey: true, assignedCreators: true, displayName: true, user: { select: { name: true, email: true, disabledAt: true } } },
     }),
     db.creatorAccount.findMany({ where: { agencyId, deletedAt: null, id: { in: ids } }, select: { id: true }, take: 1000 }),
   ]);
@@ -680,7 +681,7 @@ async function assertShiftTargets({ agencyId, memberId, creatorIds, actorAllowed
   const unknown = ids.filter((id) => !found.has(id));
   if (unknown.length) throw error("TEAM_SCHEDULE_CREATOR_NOT_FOUND", "One or more creators were not found", 404, { creatorIds: unknown });
 
-  const targetScope = normalizeAssignedScope(member.assignedCreators);
+  const targetScope = normalizeAssignedScope(member);
   if (Array.isArray(targetScope)) {
     const allowed = new Set(targetScope.map(String));
     const outsideTargetScope = ids.filter((id) => !allowed.has(id));
@@ -692,11 +693,6 @@ async function assertShiftTargets({ agencyId, memberId, creatorIds, actorAllowed
 function actorFence(actorMember, actorMemberId, actorUserId) {
   if (actorMember?.id && actorMember?.userId) return actorMember;
   return { id: actorMemberId || null, userId: actorUserId || null, accessEpoch: actorMember?.accessEpoch ?? null };
-}
-
-function liveActorCreatorScope(member) {
-  const scope = normalizeAssignedCreators(member?.assignedCreators);
-  return scope.mode === "all" ? null : scope.creatorIds;
 }
 
 function intersectCreatorScopes(current, admitted) {
@@ -742,7 +738,7 @@ async function createTeamShift({ agencyId, actorUserId, actorMemberId, actorMemb
     });
     const targets = await assertShiftTargets({
       agencyId, memberId: input?.memberId, creatorIds: requestedCreatorIds,
-      actorAllowedCreatorIds: intersectCreatorScopes(liveActorCreatorScope(commit.member), actorAllowedCreatorIds), db: tx,
+      actorAllowedCreatorIds: intersectCreatorScopes(normalizeAssignedScope(commit.member), actorAllowedCreatorIds), db: tx,
     });
     await require("./product-billing-context-service").assertProductBillingTargets({ db: tx, agencyId, creatorIds: targets.creatorIds });
     return tx.teamShift.create({
@@ -795,7 +791,7 @@ async function updateTeamShift({ agencyId, shiftId, actorUserId, actorMemberId, 
     });
     const targets = await assertShiftTargets({
       agencyId, memberId, creatorIds: requestedCreatorIds,
-      actorAllowedCreatorIds: intersectCreatorScopes(liveActorCreatorScope(commit.member), actorAllowedCreatorIds), db: tx,
+      actorAllowedCreatorIds: intersectCreatorScopes(normalizeAssignedScope(commit.member), actorAllowedCreatorIds), db: tx,
     });
     await require("./product-billing-context-service").assertProductBillingTargets({ db: tx, agencyId, creatorIds: [...new Set([...requestedCreatorIds, ...existing.creators.map(row => row.creatorRefId).filter(Boolean)])] });
     await tx.teamShiftCreator.deleteMany({ where: { shiftId: id } });
