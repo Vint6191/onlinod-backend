@@ -1,4 +1,5 @@
 "use strict";
+const { fanUsdCents } = require("./currency-contract");
 
 function object(value) { return value && typeof value === "object" && !Array.isArray(value) ? value : {}; }
 function clean(value, max = 500) { const text = String(value ?? "").trim(); return text ? text.slice(0, max) : null; }
@@ -37,17 +38,10 @@ function normalizeSfsTarget(value, sourcePostIds = []) {
   const username = cleanUsername(row.username ?? row.userName);
   if (!targetUserId || !username) return null;
 
-  let subscribePriceCents = null;
-  if (Object.prototype.hasOwnProperty.call(row, "subscribePriceCents")) {
-    const cents = Number(row.subscribePriceCents);
-    subscribePriceCents = Number.isSafeInteger(cents) && cents >= 0 ? cents : null;
-  } else {
-    const rawPrice = row.subscribePrice ?? row.subscriptionPrice ?? row.price;
-    if (rawPrice !== null && rawPrice !== undefined && rawPrice !== "") {
-      const price = Number(rawPrice);
-      subscribePriceCents = Number.isFinite(price) && price >= 0 ? Math.round(price * 100) : null;
-    }
-  }
+  const price = Object.prototype.hasOwnProperty.call(row, "subscribePriceCents")
+    ? fanUsdCents(row.subscribePriceCents, "cents")
+    : fanUsdCents(row.subscribePrice ?? row.subscriptionPrice ?? row.price);
+  const subscribePriceCents = price !== null && price <= 2_147_483_647 ? price : null;
 
   let creatorFollowing = null;
   if (Object.prototype.hasOwnProperty.call(row, "subscribedBy")) {

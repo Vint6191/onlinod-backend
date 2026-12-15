@@ -1,6 +1,7 @@
 "use strict";
 const { moduleQueueCounts } = require("./automation-queue-metrics");
 const { readAutomationDay } = require("./automation-daily-quota-service");
+const { presentRelationship } = require("./fan-subscription-decision");
 const { dbAuthorityNow } = require("./db-time-authority-service");
 const { discoveryPart, dispatchSummary } = require("./discovery-run");
 const { likeDailyBalance, checkLikeDailyAdmission } = require("./likes-daily-admission");
@@ -128,16 +129,14 @@ async function eligibleDiscoveryFans({ agencyId, creatorId, settings, now, snaps
   if (!rows.length) return { fans: [], reason: "no_targets" };
   const ids = rows.map(row => row.fanId);
   const reservations = [];
-  const [hiddenStatuses, recentDiscovery, occupied] = await Promise.all([
-    db.hiddenOnlineUser.findMany({ where: { agencyId, creatorId, fanId: { in: ids }, status: { in: ["ignored", "blocked"] } }, select: { fanId: true } }),
+  const [recentDiscovery, occupied] = await Promise.all([
     coverage.likesStates(db, { agencyId, creatorId }, snapshotRunId, ids),
     coverage.occupiedLikes(db, { agencyId, creatorId }, snapshotRunId, ids, null, reservations),
   ]);
-  const excluded = new Set(hiddenStatuses.map(row => row.fanId));
   const states = new Map(recentDiscovery.map(row => [row.ownerFanId, row]));
   const owners = new Map();
   for (const hit of reservations) {
-    if (excluded.has(hit.id) || owners.has(hit.jobId)) continue;
+    if (owners.has(hit.jobId)) continue;
     const part = discoveryPart({ ...hit, id:hit.jobId, params:{ discoveryRunId:hit.runId, batchIndex:hit.batchIndex } }, now);
     owners.set(hit.jobId, { ...part, batchSize:hit.batchSize });
   }
@@ -145,7 +144,7 @@ async function eligibleDiscoveryFans({ agencyId, creatorId, settings, now, snaps
   const fresh = [], waits = [], selected = [];
   let deferredCount = 0;
   for (const row of rows) {
-    if (excluded.has(row.fanId) || occupied.has(row.fanId)) continue;
+    if (occupied.has(row.fanId)) continue;
     const debt = coverage.likesNeed(states.get(row.fanId), {
       snapshotRunId, force, postLimit: settings.discoveryPostLimit, contentMaxAgeDays: settings.contentMaxAgeDays,
       discoveryFreshnessHours: settings.discoveryFreshnessHours,
@@ -398,15 +397,6 @@ async function recordLikesDiscoveryFailure({ job, error, terminal = true, db = p
     ...(stale ? { sideEffect: "STALE_NOOP" } : {}), failureCode: clean(error?.code, 120) || "likes_discovery_interrupted" };
 }
 
-async function currentBlockedFans({ agencyId, creatorId, fanIds, db }) {
-  if (!fanIds.length) return new Set();
-  const hidden = await db.hiddenOnlineUser.findMany({
-    where: { agencyId, creatorId, fanId: { in: fanIds }, status: { in: ["ignored", "blocked"] } },
-    select: { fanId: true },
-  });
-  return new Set(hidden.map((row) => row.fanId));
-}
-
 // This is the common, side-effect-free admission path. It is also used for
 // reads, which must never schedule a refresh or edit candidate state.
 function likePostBlock(row, { settings, snapshot, control, day }) {
@@ -441,16 +431,14 @@ function likeDeliveryBlock(candidate, existing, active) {
 async function readLikeAdmissions(page, context) {
   const { db, agencyId, creatorId, balance, day, settings } = context;
   const fanIds = [...new Set(page.map(row => row.ownerFanId).filter(Boolean))];
-  const [currentByFan, blocked] = await Promise.all([
+  const [currentByFan] = await Promise.all([
     readFanCurrentMap(db, { agencyId, creatorId, fanIds }),
-    currentBlockedFans({ agencyId, creatorId, fanIds, db }),
     balance.load(fanIds),
   ]);
   return page.map(candidate => {
     const current = currentByFan.get(candidate.ownerFanId) || null;
     const postBlock = likePostBlock(candidate, context);
     if (postBlock) return { candidate, current, code: postBlock, postBlock };
-    if (blocked.has(candidate.ownerFanId)) return { candidate, current, code: "blocked", blocked: true };
     const eligibility = evaluateLikesCurrent(current, settings, day.now);
     if (!eligibility.eligible) return { candidate, current, code: eligibility.code, refresh: eligibility.refreshRequired === true, refreshFields: eligibility.refreshFields };
     const code = balance.reason(candidate.ownerFanId);
@@ -488,13 +476,6 @@ async function planLikesLocked({ db, agencyId, creatorId, userId = null, candida
   const checked = await readLikeAdmissions(page, { db, agencyId, creatorId, control, settings, snapshot, day, balance });
   const skipped = {};
   const refreshPlan = require("./fan-refresh-targets").newRefreshPlan();
-  const blockedRows = checked.filter(row => row.blocked).map(row => row.candidate);
-  if (blockedRows.length) {
-    await db.automationContentCandidate.updateMany({
-      where: { agencyId, creatorId, contentType: "post", OR: blockedRows.map(likeSnapshotWhere) },
-      data: { state: "BLOCKED", skipReason: "blocked", eligibilityReason: "blocked", latestError: "blocked" },
-    });
-  }
   const currentEligible = [];
   for (const { candidate, eligible, code, refresh, refreshFields, postBlock } of checked) {
     if (postBlock) continue;
@@ -719,8 +700,6 @@ async function validateLikeCandidate({ delivery, candidate, observation, control
   if (candidate.canToggleFavorite === false) return { ok: false, terminal: true, status: "SKIPPED", code: "cannot_like" };
   if (candidate.canViewMedia === false) return { ok: false, terminal: true, status: "SKIPPED", code: "cannot_view" };
   if (candidate.cooldownUntil && candidate.cooldownUntil > now) return { ok: false, terminal: false, code: "cooldown", retryAt: candidate.cooldownUntil };
-  const blocked = await currentBlockedFans({ agencyId: delivery.agencyId, creatorId: delivery.creatorId, fanIds: [candidate.ownerFanId], db });
-  if (blocked.has(candidate.ownerFanId)) return { ok: false, terminal: true, status: "CANCELED", code: "blocked_or_ignored" };
   const settings = normalizeLikesSettings(control.modules.likes.settings);
   if (likeContentTooOld(candidate, settings, now)) return { ok: false, terminal: true, status: "SKIPPED", code: "content_too_old" };
   const currentByFan = await readFanCurrentMap(db, {
@@ -754,7 +733,7 @@ async function validateLikeCandidate({ delivery, candidate, observation, control
   return {
     ok: true,
     candidate,
-    fanCurrentFence: buildFanCurrentFieldFence(current, likesRequiredFields(settings, current)),
+    fanCurrentFence: buildFanCurrentFieldFence(current, likesRequiredFields(settings, current, now), now),
   };
 }
 
@@ -831,7 +810,7 @@ async function projectLikeAdmissions(page, context) {
       eligibilityUntil: code === "like_cooldown" ? candidate.cooldownUntil
         : ["daily_limit", "fan_daily_limit"].includes(code) ? day.end : null,
       platformIdentity: current?.platformIdentity || null,
-      relationship: current?.relationship || null,
+      relationship: presentRelationship(current?.relationship, day.now),
       value: current?.value || null,
     };
   });

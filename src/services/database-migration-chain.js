@@ -15,6 +15,7 @@ function currentContract() {
     // An extension explicitly replaces the identity of an altered schema object.
     const additions = extension.extension[key] || [];
     const identities = new Set(additions.map(row => `${row.table || ""}|${row.name}`));
+    for (const identity of extension.retired?.[key] || []) identities.add(identity);
     result[key] = [...baseline[key].filter(row => !identities.has(`${row.table || ""}|${row.name}`)), ...additions];
   }
   return result;

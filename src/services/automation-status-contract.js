@@ -51,6 +51,12 @@ exports.AUTOMATION_REASON_LABELS = Object.freeze({
     FOLLOW_RELATIONSHIP_UNKNOWN: 'Статус подписки неизвестен. Повторим чтение профиля',
     FOLLOW_RELATIONSHIP_REFRESH_PENDING: 'Ждём свежие данные о подписке от FanData',
     FOLLOW_RELATIONSHIP_RECOVERY_EXHAUSTED: 'Статус подписки не подтверждён. Автоматические попытки исчерпаны',
+    fan_subscription_state_conflict: 'Свидетельства подписки расходятся. Требуется уточнение',
+    subscription_state_policy_allows: 'Статус неизвестен. Выбран фильтр «Все»',
+    clarification_required: 'Требуется уточнение данных фана',
+    clarification_exhausted: 'Уточнение не удалось. Попытки исчерпаны',
+    clarification_reading: 'Уточняем данные фана',
+    clarification_waiting: 'Ожидает уточнения',
     fan_subscription_state_unknown: 'Неизвестен статус подписки',
     fan_subscription_type_unknown: 'Неизвестен тип подписки',
     active_subscribers_disabled: 'Действующие подписки исключены',
@@ -179,4 +185,4 @@ function jobReasonLabel(reason, language = 'ru') {
     const labels = language === 'en' ? JOB_REASON_LABELS_EN : exports.AUTOMATION_REASON_LABELS;
     return reason && Object.prototype.hasOwnProperty.call(labels, reason) ? labels[reason] || null : null;
 }
-exports.sourceSHA256 = "31eb0e829141a1e2a808f1758dcc5a98d603d2b3ff33cf02268b3f8a111421a8";
+exports.sourceSHA256 = "225e53bb0f9290f729ed238824ffa3927dc4412efb3db0588e72e5f74a461e99";

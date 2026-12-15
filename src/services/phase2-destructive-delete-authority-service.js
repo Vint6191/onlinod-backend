@@ -922,6 +922,9 @@ async function processCreatorHardDeleteWorkItem({ db, item, ownerToken, batchSiz
     const creator = await tx.creatorAccount.findFirst({ where: { id: creatorId, agencyId }, select: { id: true, deletedAt: true } });
     if (!creator) return { ok: true, complete: true, alreadyDeleted: true };
     if (!creator.deletedAt) return { ok: false, code: "PHASE2_CREATOR_DELETE_BARRIER_MISSING" };
+    // Cascading a job may SET NULL on activeRefreshJobId before the
+    // CreatorFanRefreshDemand rows themselves are deleted.
+    await require("./campaign-transaction-lock-service").acquireCampaignTransactionLock(tx, creatorId);
 
     await assertCreatorCustomPipelineRetirable({ db: tx, agencyId, creatorId });
     await assertCreatorMassCampaignRetirable({ db: tx, agencyId, creatorId, requireFreshProviderSnapshot: false });

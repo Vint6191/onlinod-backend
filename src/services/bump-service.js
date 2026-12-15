@@ -4,6 +4,8 @@ const { attachSchedulerFailureCause, inheritSchedulerFailureCauses } = require("
 
 const prisma = require("../prisma");
 const { readSubscriberConsumerPage } = require("./fan-consumer-cursor-service");
+const { subscriptionSql, tariffSql } = require("./fan-subscription-decision");
+const { hiddenOnlineSql, relationshipJoinSql } = require("./published-subscriber-summary");
 const { assertAutomationDeliveryAdoption } = require("./automation-delivery-adoption-guard");
 const { runDbTransaction, withDbAdvisoryXactLock } = require("./db-transaction-service");
 const { lockSfsScope } = require("./sfs-mutation-authority-service");
@@ -25,6 +27,7 @@ const {
   triggerEnabled,
   templateTiming,
   eligibility,
+  bumpExclusion,
 } = require("./bump-rules");
 const {
   BUMPS_MODULE_KEY,
@@ -188,6 +191,15 @@ async function currentSubscriberRun({ agencyId, creatorId, db = prisma }) {
   });
 }
 
+async function hiddenOverrides(db, agencyId, creatorId, source, fanIds) {
+  if (source !== "hidden_online" || !fanIds.length) return new Map();
+  const overrides = await db.hiddenOnlineUser.findMany({
+    where: { agencyId, creatorId, fanId: { in: fanIds }, status: { in: ["ignored", "blocked"] } },
+    select: { fanId: true, status: true },
+  });
+  return new Map(overrides.map(row => [row.fanId, row.status]));
+}
+
 async function loadCandidates({ agencyId, creatorId, source, fanIds = [], limit = 100, db = prisma }) {
   const take = Math.max(1, Math.min(500, Number(limit) || 100));
   const ids = [...new Set((Array.isArray(fanIds) ? fanIds : []).map((x) => clean(x, 160)).filter(Boolean))];
@@ -304,6 +316,7 @@ async function planBumpsWithObservation({ agencyId, creatorId, userId = null, so
     };
     const candidates = await loadCandidates({ agencyId, creatorId, source: normalizedSource, fanIds, limit: take, db: tx });
     if (!candidates.length) return { ok: true, source: normalizedSource, planned: 0, skipped: [{ code: "no_candidates" }] };
+    const exclusions = await hiddenOverrides(tx, agencyId, creatorId, normalizedSource, candidates.map(row => row.fanId));
     const currentByFan = await readFanCurrentMap(tx, {
       agencyId,
       creatorId,
@@ -336,7 +349,8 @@ async function planBumpsWithObservation({ agencyId, creatorId, userId = null, so
       const canonicalCandidate = currentDecision.candidate;
       const fanState = await tx.automationBumpFanState.findUnique({ where: { creatorId_fanId: { creatorId, fanId: candidate.fanId } } });
       if (fanState) fanState.cooldownUntil = await persistPolicyDeadline(tx, fanState, settings);
-      const skip = eligibility({ candidate: canonicalCandidate, fanState, settings, source: normalizedSource, now });
+      const skip = eligibility({ candidate: canonicalCandidate, fanState, settings, source: normalizedSource, now,
+        hiddenStatus: exclusions.get(candidate.fanId) });
       if (skip) { skipped.push({ fanId: candidate.fanId, code: skip }); continue; }
       const active = await tx.automationDelivery.findFirst({
         where: { agencyId, creatorId, moduleKey: BUMPS_MODULE_KEY, actionType: SEND_ACTION, targetId: candidate.fanId, status: { in: ACTIVE_ACTION_STATUSES } },
@@ -522,6 +536,10 @@ async function recordDetailedObservations({
     const existing = existingByFan.get(row.fanId);
     const previous = stripPrivateRelationshipMetadata(existing?.metadata);
     const incoming = stripPrivateRelationshipMetadata(row.metadata);
+    // An observation may neither create nor erase the database attribution of
+    // legacy flags. Only the retired projector owned these two fields.
+    delete incoming.statusAuthority;
+    delete incoming.statusProjectedAt;
     const mergedFan = { ...object(previous.fan), ...object(incoming.fan) };
     const mergedMetadata = {
       ...previous,
@@ -686,8 +704,9 @@ async function inBumpMutation(db, delivery, work) {
     options: { timeout: 30_000 }, work });
 }
 
-async function validateBumpDelivery({ delivery, control = null, now = new Date(), db = prisma }) {
+async function validateBumpDelivery({ delivery, control = null, now = null, db = prisma }) {
   if (!delivery || delivery.moduleKey !== BUMPS_MODULE_KEY) return { ok: true };
+  if (!now) now = await dbAuthorityNow({ db, fallbackNow: new Date() });
   const payload = object(delivery.payload);
   const snapshot = control || await assertAutomationEnabled({ agencyId: delivery.agencyId, creatorId: delivery.creatorId, moduleKey: BUMPS_MODULE_KEY, db });
   const state = await db.automationBumpFanState.findUnique({ where: { creatorId_fanId: { creatorId: delivery.creatorId, fanId: delivery.fanId } } });
@@ -712,8 +731,9 @@ async function validateBumpDelivery({ delivery, control = null, now = new Date()
       const publicationFence = await validateSubscriberPublicationIdle({ db, agencyId: delivery.agencyId, creatorId: delivery.creatorId, now });
       if (publicationFence.ok === false) return publicationFence;
     }
-    if (state?.blocked) return { ok: false, terminal: true, status: "CANCELED", code: "blocked" };
-    if (state?.ignored) return { ok: false, terminal: true, status: "CANCELED", code: "ignored" };
+    const exclusions = await hiddenOverrides(db, delivery.agencyId, delivery.creatorId, derivedSource, [delivery.fanId]);
+    const excluded = bumpExclusion(state, derivedSource, exclusions.get(delivery.fanId));
+    if (excluded) return { ok: false, terminal: true, status: "CANCELED", code: excluded };
     if (state?.pendingMessageId && state.pendingDeliveryId !== delivery.id) return { ok: false, terminal: true, status: "SKIPPED", code: "pending_reply" };
     if (state && Number(state.sendGeneration || 0) > Number(delivery.generation || 0)) {
       return { ok: false, terminal: true, status: "SKIPPED", code: "bump_episode_superseded" };
@@ -760,7 +780,11 @@ async function validateBumpDelivery({ delivery, control = null, now = new Date()
       }
       return { ok: false, terminal: currentDecision.terminal !== false, status: "SKIPPED", code: currentDecision.code };
     }
-    fanCurrentFence = buildFanCurrentFieldFence(current, bumpRequiredFields(source));
+    // Only subscriber tariffs have an expiry. Bind their fence to the
+    // validation instant, even when the final write is delayed.
+    fanCurrentFence = source === "paid_subscriber" || source === "free_subscriber"
+      ? buildFanCurrentFieldFence(current, bumpRequiredFields(source), now)
+      : buildFanCurrentFieldFence(current, bumpRequiredFields(source));
     if (source === "online") {
       const observed = state?.lastOnlineAt;
       if (!onlineObservationFresh(observed, snapshot.modules.bumps.settings.onlineObservationTtlMs, now)) {
@@ -1385,17 +1409,16 @@ async function getBumpOverview({ agencyId, creatorId, db = prisma }) {
   });
   if (snapshot?.currentRunId) {
     const [counts] = await db.$queryRawUnsafe(`
-      SELECT COUNT(*) FILTER (WHERE r."lastSeenAt" IS NULL AND r."lastSeenAtAuthorityVersion" IS NOT NULL) AS hidden,
-        COUNT(*) FILTER (WHERE r."fanSubscriptionActive"=TRUE AND r."fanSubscriptionActiveAuthorityVersion" IS NOT NULL
-          AND r."fanSubscriptionTypeAuthorityVersion" IS NOT NULL
-          AND LOWER(r."fanSubscriptionType") NOT LIKE '%expired%' AND LOWER(r."fanSubscriptionType") NOT LIKE '%free%'
-          AND (LOWER(r."fanSubscriptionType") LIKE '%paid%' OR LOWER(r."fanSubscriptionType") LIKE '%active%')) AS paid,
-        COUNT(*) FILTER (WHERE r."fanSubscriptionActive"=TRUE AND r."fanSubscriptionActiveAuthorityVersion" IS NOT NULL
-          AND r."fanSubscriptionTypeAuthorityVersion" IS NOT NULL
-          AND LOWER(r."fanSubscriptionType") NOT LIKE '%expired%' AND LOWER(r."fanSubscriptionType") LIKE '%free%') AS free
-        FROM "SubscriberScanItem" i
-        JOIN "CreatorFanRelationshipCurrent" r ON r."agencyId"=i."agencyId" AND r."creatorId"=i."creatorId" AND r."onlyFansUserId"=i."fanId"
-       WHERE i."agencyId"=$1 AND i."creatorId"=$2 AND i."runId"=$3`, agencyId, creatorId, snapshot.currentRunId);
+      SELECT COUNT(*) FILTER (WHERE hidden) AS hidden,
+        COUNT(*) FILTER (WHERE tariff='paid') AS paid,
+        COUNT(*) FILTER (WHERE tariff='free') AS free
+      FROM (
+        SELECT ${hiddenOnlineSql()} AS hidden,
+          CASE WHEN ${subscriptionSql("r", "$4")}='ACTIVE' THEN ${tariffSql("r")} END AS tariff
+        FROM "SubscriberScanItem" i ${relationshipJoinSql()}
+        WHERE i."agencyId"=$1 AND i."creatorId"=$2 AND i."runId"=$3
+        OFFSET 0
+      ) cohort`, agencyId, creatorId, snapshot.currentRunId, now);
     candidateCounts.hidden_online = Number(counts?.hidden || 0);
     candidateCounts.paid_subscriber = Number(counts?.paid || 0);
     candidateCounts.free_subscriber = Number(counts?.free || 0);

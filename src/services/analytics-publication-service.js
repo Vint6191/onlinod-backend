@@ -106,9 +106,12 @@ async function acceptAnalyticsPublication({ db, job, userId, deviceId, leaseToke
   return response(row);
 }
 
-async function lockDomain(db, job) {
+async function lockDomain(db, job, candidate) {
   if (job.jobKey === "fetch_campaigns") {
-    await acquireCampaignTransactionLock(db, job.creatorId);
+    // The Campaign lock precedes JobInstance on both the unit and error paths.
+    // A stale pre-read cannot authorize taking a different owner lock here.
+    if (candidate.job?.jobKey !== job.jobKey || candidate.creatorId !== job.creatorId || candidate.agencyId !== job.agencyId)
+      throw fault("JOB_LEASE_STALE");
     return require("./campaign-causal-activation-service").enterCampaignBoundedExecution({ db });
   }
   if (job.jobKey === "financial_transactions_scan") {
@@ -358,13 +361,15 @@ async function settle(db, job, row, sideEffect, now, { forceTerminal = false, pu
 }
 
 async function runAnalyticsPublicationUnit({ db, publicationId, claim = null }) {
-  const candidate = await db.analyticsPublication.findUnique({ where: { id: publicationId } });
+  const candidate = await db.analyticsPublication.findUnique({ where: { id: publicationId },
+    include: { job: { select: { jobKey: true } } } });
   const jobId = candidate?.jobId;
   if (!candidate || candidate.state !== "PENDING") return candidate ? response(candidate) : { skipped: true };
   const result = await runRootCommit(db, async ({ tx }) => {
     const perform = async () => {
     const lifecycle = await lockAgencyLifecycleBarrier({ db: tx, agencyId: candidate.agencyId });
     const creators = await tx.$queryRawUnsafe('SELECT "id" FROM "CreatorAccount" WHERE "id"=$1 AND "agencyId"=$2 AND "deletedAt" IS NULL FOR SHARE', candidate.creatorId, candidate.agencyId);
+    if (candidate.job?.jobKey === "fetch_campaigns") await acquireCampaignTransactionLock(tx, candidate.creatorId);
     const jobs = await tx.$queryRawUnsafe('SELECT * FROM "JobInstance" WHERE "id"=$1 FOR UPDATE SKIP LOCKED', jobId);
     if (!jobs.length) return { skipped: true, reason: "job_locked_or_removed" };
     const job = jobs[0];
@@ -383,7 +388,7 @@ async function runAnalyticsPublicationUnit({ db, publicationId, claim = null }) 
       if (job.status === "PUBLISHING") await tx.jobInstance.update({ where: { id: job.id }, data: { status: "CANCELLED", completedAt: now, lastError: "PUBLICATION_SCOPE_RETIRED" } });
       return result;
     }
-    await lockDomain(tx, job);
+    await lockDomain(tx, job, candidate);
     if (!await currentGeneration(tx, job)) return settle(tx, job, row, { ok: true, superseded: true, type: "analytics_publication" }, now);
     const verified = validatePublicationPayload(job, row.payload);
     if (job.jobKey === "fetch_earnings") {
@@ -445,7 +450,8 @@ async function runAnalyticsPublicationSweep({ db, limit = 8, maxRuntimeMs = 5000
     const item = batch.items?.[0];
     if (!item) break;
     const publicationId = item.objectId;
-    const candidate = await db.analyticsPublication.findUnique({ where: { id: publicationId } });
+    const candidate = await db.analyticsPublication.findUnique({ where: { id: publicationId },
+      include: { job: { select: { jobKey: true } } } });
     const jobId = candidate?.jobId;
     let attempted = null;
     try {
@@ -484,6 +490,7 @@ async function runAnalyticsPublicationSweep({ db, limit = 8, maxRuntimeMs = 5000
         const lifecycle = await lockAgencyLifecycleBarrier({ db: tx, agencyId: candidate.agencyId });
         const creators = await tx.$queryRawUnsafe('SELECT "id" FROM "CreatorAccount" WHERE "id"=$1 AND "agencyId"=$2 AND "deletedAt" IS NULL FOR SHARE', candidate.creatorId, candidate.agencyId);
         if (!lifecycle.row || lifecycle.row.deletedAt || !creators.length) return;
+        if (candidate.job?.jobKey === "fetch_campaigns") await acquireCampaignTransactionLock(tx, candidate.creatorId);
         const jobs = await tx.$queryRawUnsafe('SELECT * FROM "JobInstance" WHERE "id"=$1 FOR UPDATE', jobId);
         await tx.$queryRawUnsafe('SELECT "id" FROM "AnalyticsPublication" WHERE "id"=$1 FOR UPDATE', publicationId);
         const row = await tx.analyticsPublication.findUnique({ where: { id: publicationId } });
@@ -492,7 +499,7 @@ async function runAnalyticsPublicationSweep({ db, limit = 8, maxRuntimeMs = 5000
         if (row.stage !== attempted.stage || row.attempts !== attempted.attempts || row.inputRevision !== attempted.inputRevision
           || +row.updatedAt !== +attempted.updatedAt || canonical(row.cursor) !== canonical(attempted.cursor)) return;
         if (!(await lockDomainWorkClaimForCommit({ db: tx, item, ownerToken: batch.ownerToken })).current) return;
-        await lockDomain(tx, jobs[0]);
+        await lockDomain(tx, jobs[0], candidate);
         const attempt = Math.min(2_147_483_647, Number(row.attempts || 0) + 1), at = await dbAuthorityNow({ db: tx });
         const semanticRepair=["MONEY_RESOLUTION_LEDGER_DIVERGED","FINANCIAL_PROOF_POLICY_REVERIFY_REQUIRED"].includes(error?.code||error?.message);
         if(semanticRepair) await require("./financial-recovery-intent-service").requestFull({db:tx,

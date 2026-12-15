@@ -30,6 +30,10 @@ function compatibleFieldsSatisfied(fan, fields, cutoff, now, isFresh, params = {
     const fact = relationship[field];
     // A dated explicit null may mean hidden presence or no expiration.
     if (["lastSeenAt", "creatorFollowExpiresAt", "fanSubscriptionExpiresAt"].includes(field)) return true;
+    if (field === "fanSubscriptionActive" && require("./fan-audience-budget").applies(params, { refreshFields:fields })) {
+      const decision = require("./fan-subscription-decision").resolveSubscription(relationship, now);
+      return decision.active !== null && decision.active === fact;
+    }
     if (field === "subscribePriceCents") return Number.isSafeInteger(fact) && fact >= 0;
     if (field === "fanSubscriptionType")
       return !activeTypeDecision(fact, { paidSubscribers: true, freeSubscribers: false }).refreshRequired;

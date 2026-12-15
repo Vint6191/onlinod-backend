@@ -5,10 +5,12 @@ const { parseFanDate: date, FIRST_VALID_FAN_TIME } = require("./fan-date");
 const { exactFanId, boundedFanIds } = require("./fan-data-input");
 const { valueFieldAuthority } = require("./fan-value-field-authority");
 const { requireUsdCurrency } = require("./usd-money-contract");
+const { fanUsdCents } = require("./currency-contract");
 const { runDbTransaction } = require("./db-transaction-service");
 
 
 const crypto = require("node:crypto");
+const { SUBSCRIPTION_FIELDS, CONFLICT_SOURCE } = require("./fan-subscription-decision");
 const { dbAuthorityNow } = require("./db-time-authority-service");
 const { consumeFanObservationToken } = require("./fan-observation-token-service");
 const { lockDbAdvisoryXact } = require("./db-transaction-service");
@@ -159,7 +161,7 @@ function sameGenerationContradiction(leftVersion, rightVersion) {
   return Boolean(
     left && right
     && left.observedAt === right.observedAt
-    && left.source === right.source
+    && left.source === right.source && left.source !== CONFLICT_SOURCE
     && left.digest !== right.digest
   );
 }
@@ -174,10 +176,43 @@ function fanDataConflict(kind, fanId, field, currentVersion, incomingVersion) {
   return error;
 }
 
+// Same instant, different sources: record the disagreement on the canonical
+// field itself. Priority 9999 outranks any ordinary source at this instant;
+// a later ISO timestamp always wins. Replay keeps the marker, including when
+// the winning source in the old priority order arrives last. Only fingerprints
+// are kept, so a contradictory replay by the same source still fails closed.
+function subscriptionConflict(left, right, fanId, field) {
+  if (!left || !right || !SUBSCRIPTION_FIELDS.includes(field)) return null;
+  const a = authorityFactIdentity(left), b = authorityFactIdentity(right);
+  if (!a || !b || a.observedAt !== b.observedAt) return null;
+  if (a.source !== CONFLICT_SOURCE && b.source !== CONFLICT_SOURCE && a.digest === b.digest) return null;
+  const entries = new Map();
+  for (const [fact, version] of [[a,left],[b,right]]) {
+    const pairs = fact.source === CONFLICT_SOURCE
+      ? version.split("|").slice(4)
+      : [crypto.createHash("sha256").update(fact.source).digest("hex").slice(0,12) + ":" + fact.digest];
+    for (const pair of pairs) {
+      const [source, digest] = pair.split(":");
+      if (!digest || (entries.has(source) && entries.get(source) !== digest)) {
+        throw fanDataConflict("relationship", fanId, field, left, right);
+      }
+      entries.set(source,digest);
+    }
+  }
+  const pairs = Array.from(entries, ([source,digest]) => source + ":" + digest).sort();
+  const marker = [a.observedAt,"9999",CONFLICT_SOURCE,String(entries.size).padStart(3,"0"),...pairs].join("|");
+  if (marker.length > 500) throw fanDataConflict("relationship", fanId, field, left, right);
+  return marker;
+}
+
 function chooseAuthorityEntry(current, candidate, context) {
   if (!candidate?.version) return current || null;
   if (current?.version && sameGenerationContradiction(current.version, candidate.version)) {
     throw fanDataConflict(context.kind, context.fanId, context.field, current.version, candidate.version);
+  }
+  if (context.kind === "relationship") {
+    const conflict = subscriptionConflict(current?.version, candidate.version, context.fanId, context.field);
+    if (conflict) return { ...candidate, value: null, version: conflict };
   }
   if (!current?.version || candidate.version > current.version) return candidate;
   return current;
@@ -348,7 +383,8 @@ function relationshipData(observation) {
       if (parsed) result[field] = parsed;
     }
   }
-  if (observation.fanSubscriptionType !== undefined) result.fanSubscriptionType = text(observation.fanSubscriptionType, 100);
+  const type = observation.fanSubscriptionType;
+  if (type === null || (typeof type === "string" && type.trim().length <= 100)) result.fanSubscriptionType = text(type, 100);
   if (observation.subscribePriceCents === null) result.subscribePriceCents = null;
   else if (Number.isSafeInteger(observation.subscribePriceCents) && observation.subscribePriceCents >= 0) result.subscribePriceCents = observation.subscribePriceCents;
   return result;
@@ -547,10 +583,12 @@ async function projectFanRelationship(tx, observation) {
 
   for (const [field, versionField] of RELATIONSHIP_FIELDS) {
     if (!Object.prototype.hasOwnProperty.call(fields, field)) continue;
-    const version = authorityVersion(observedAt, source, fields[field]);
+    const incoming = authorityVersion(observedAt, source, fields[field]);
+    const conflict = subscriptionConflict(existing?.[versionField], incoming, externalId, field);
+    const version = conflict || incoming;
     await tx.creatorFanRelationshipCurrent.updateMany({
       where: { creatorId: observation.creatorId, onlyFansUserId: externalId, ...newerVersionWhere(versionField, version) },
-      data: { [field]: fields[field], [versionField]: version },
+      data: { [field]: conflict ? null : fields[field], [versionField]: version },
     });
   }
   if (Object.keys(fields).length) {
@@ -569,9 +607,8 @@ async function projectFanRelationship(tx, observation) {
 function nullableBigInt(value) {
   if (value === null || value === undefined || value === "") return null;
   if (typeof value === "bigint") return value >= 0n ? value : null;
-  if (!["number", "string"].includes(typeof value) || (typeof value === "string" && !value.trim())) return null;
-  const number = Number(value);
-  return Number.isSafeInteger(number) && number >= 0 ? BigInt(number) : null;
+  const cents = fanUsdCents(value, "cents");
+  return cents === null ? null : BigInt(cents);
 }
 function normalizeAvailability(value) {
   const key = String(value || "NOT_FETCHED").toUpperCase();
@@ -891,6 +928,11 @@ async function assertNoPersistedBulkAuthorityConflicts(tx, { creatorId, fanRows,
     if (!current) continue;
     for (const [field, versionField] of RELATIONSHIP_FIELDS) {
       assertStoredVersionCompatible("relationship", incoming.onlyFansUserId, field, current[versionField], incoming[versionField]);
+      const conflict = subscriptionConflict(current[versionField], incoming[versionField], incoming.onlyFansUserId, field);
+      if (conflict) {
+        incoming[field] = null;
+        incoming[versionField] = conflict;
+      }
     }
   }
 
@@ -1643,7 +1685,9 @@ function fanDataPointRefreshDecisionDurable(decision) {
   if (!decision || typeof decision !== "object") return false;
   if (Array.isArray(decision.outcomes)) {
     return decision.outcomes.length > 0 && decision.outcomes.every(item => Boolean(item?.jobId)
-      && (item.reason === "recently_done" || item.refreshScheduled === true));
+      && (item.reason === "recently_done" || item.refreshScheduled === true
+        || item.reason === "clarification_exhausted"
+        || (item.reason === "retry_delayed" && item.audienceAttempt > 0 && item.retryAt)));
   }
   const durableJobId = decision.jobId || decision.job?.id || null;
   if (decision.created === true) return Boolean(durableJobId);

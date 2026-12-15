@@ -1,5 +1,5 @@
 {
-  "version": "nod_current_v59_fan_repair_ownership",
+  "version": "nod_current_v60_fan_audience",
   "migrations": [
     {
       "migration": "20261014000000_notification_source_ledger",
@@ -264,6 +264,14 @@
     {
       "migration": "20261215000000_fan_repair_ownership",
       "checksum": "b22fad9b3d7e48194bfdd81969a6a0d9666240d3a519a9f50174ccfe3072c31f"
+    },
+    {
+      "migration": "20261215010000_hidden_online_scope",
+      "checksum": "ef1e11a4c9a4e5ba75bb11adac0f20208b771e4ecf505b4d496b94be3c5dec5b"
+    },
+    {
+      "migration": "20261215020000_fan_audience_read_budget",
+      "checksum": "cc729aba62cb4730c5cdd9bef77ab902b1e9d58d5c5f38533217196e21495a1c"
     }
   ],
   "extension": {
@@ -6321,6 +6329,22 @@
         "udt_name": "text",
         "is_nullable": "YES",
         "column_default": null
+      },
+      {
+        "table": "FanPointReceipt",
+        "name": "audienceAttempt",
+        "data_type": "smallint",
+        "udt_name": "int2",
+        "is_nullable": "YES",
+        "column_default": null
+      },
+      {
+        "table": "FanPointReceipt",
+        "name": "audienceGrantedAt",
+        "data_type": "timestamp with time zone",
+        "udt_name": "timestamptz",
+        "is_nullable": "YES",
+        "column_default": null
       }
     ],
     "enums": [],
@@ -10912,6 +10936,14 @@
         "expressions": null,
         "predicate": null
       }
+    ]
+  },
+  "retired": {
+    "triggers": [
+      "HiddenOnlineUser|trg_phase3_hidden_status_projection"
+    ],
+    "functions": [
+      "|phase3_project_hidden_status_to_bump"
     ]
   }
 }

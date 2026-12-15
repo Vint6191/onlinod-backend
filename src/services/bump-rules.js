@@ -97,12 +97,23 @@ function templateTiming(template, settings, source) {
   };
 }
 
-function eligibility({ candidate, fanState, settings, source, now }) {
+// A pre-upgrade projection may still contain both a live Bump workflow
+// and flags copied from HiddenOnlineUser. Only those copied flags are inert.
+// Keep independent blocks, delivery ownership and cooldowns intact.
+function bumpExclusion(fanState, source, hiddenStatus) {
+  if (fanState?.metadata?.statusAuthority !== "HiddenOnlineUser") {
+    if (fanState?.blocked) return "blocked";
+    if (fanState?.ignored) return "ignored";
+  }
+  return source === "hidden_online" && ["blocked", "ignored"].includes(hiddenStatus) ? hiddenStatus : null;
+}
+
+function eligibility({ candidate, fanState, settings, source, now, hiddenStatus }) {
   if (!candidate?.fanId) return "invalid_target";
   if (!candidate.dialogId) return "missing_dialog";
   if (candidate.canReceiveChatMessage === false) return "cannot_message";
-  if (fanState?.blocked) return "blocked";
-  if (fanState?.ignored) return "ignored";
+  const excluded = bumpExclusion(fanState, source, hiddenStatus);
+  if (excluded) return excluded;
   if (fanState?.pendingMessageId) return "pending_reply";
   if (fanState?.cooldownUntil && fanState.cooldownUntil > now) return "fan_cooldown";
   if (source === "online") {
@@ -119,4 +130,5 @@ module.exports = {
   triggerEnabled,
   templateTiming,
   eligibility,
+  bumpExclusion,
 };

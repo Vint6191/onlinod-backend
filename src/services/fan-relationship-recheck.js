@@ -5,7 +5,7 @@ const { runDbTransaction } = require("./db-transaction-service");
 const { dbAuthorityNow } = require("./db-time-authority-service");
 const { lockRefreshCreator } = require("./fan-refresh-retirement-service");
 
-const BACKOFF = [60_000, 120_000, 240_000];
+const BACKOFF = Object.freeze([60_000, 120_000, 240_000]);
 const MAX_READS = 1 + BACKOFF.length;
 const WATCHDOG_MS = 300_000;
 
@@ -155,6 +155,7 @@ async function maintainRelationshipRechecks({ db, deliveryId = null, limit = 5, 
 }
 
 module.exports = {
+  BACKOFF, MAX_READS,
   registerRelationshipRecheck, authorizeRelationshipRead, settleRelationshipRead,
   interruptRelationshipRead, maintainRelationshipRechecks,
 };

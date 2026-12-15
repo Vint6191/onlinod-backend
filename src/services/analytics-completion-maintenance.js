@@ -23,6 +23,8 @@ function verifyOne(db, observed) {
     if (!lifecycle.row || lifecycle.row.deletedAt) return false;
     const [creator] = await tx.$queryRawUnsafe('SELECT "id" FROM "CreatorAccount" WHERE "id"=$1 AND "agencyId"=$2 AND "deletedAt" IS NULL FOR SHARE', creatorId, agencyId);
     if (!creator) return false;
+    if (jobKey === "fetch_campaigns" &&
+        !await require("./campaign-transaction-lock-service").tryCampaignTransactionLock(tx, creatorId)) return false;
     const [job] = await tx.$queryRawUnsafe(`SELECT * FROM "JobInstance" WHERE "id"=$1 AND ${pending} FOR UPDATE SKIP LOCKED`, id);
     if (!job || job.agencyId !== agencyId || job.creatorId !== creatorId || job.jobKey !== jobKey
         || job.leaseRevision !== leaseRevision || job.status !== observed.status) return false;

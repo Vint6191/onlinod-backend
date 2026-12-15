@@ -967,6 +967,7 @@ async function claimActionDelivery({ userId, deviceId, leaseMs, actionTypes = ["
         await lockCleanupMutation(tx,candidate);
         if (candidate.moduleKey !== SFS_MODULE_KEY) await lockBillingWriteAdmission({ db: tx, agencyId: candidate.agencyId });
         let liveControl;
+        let claimFence;
         if (!reconciliationClaim) {
           await lockAutomationWriteCommitFence({db:tx,agencyId:candidate.agencyId,creatorId:candidate.creatorId});
           try { liveControl = await assertDeliveryControl(candidate, { db: tx }); }
@@ -977,7 +978,11 @@ async function claimActionDelivery({ userId, deviceId, leaseMs, actionTypes = ["
           if (candidate.moduleKey === SFS_MODULE_KEY || candidate.moduleKey === "bumps") {
             const validate = candidate.moduleKey === SFS_MODULE_KEY ? validateSfsDelivery : validateBumpDelivery;
             const liveValidation = await validate({ delivery: candidate, control: liveControl, now, db: tx });
-            if (liveValidation.ok === false) return null;
+            if (liveValidation.ok === false) {
+              if (liveValidation.refreshRequired) refreshAfterClaim = liveValidation;
+              return null;
+            }
+            claimFence = liveValidation.fanCurrentFence;
           }
         }
         // Reconciliation reads an existing effect. It may never adopt a different owner.
@@ -988,6 +993,14 @@ async function claimActionDelivery({ userId, deviceId, leaseMs, actionTypes = ["
         await assertExecutionAccessFence({ db: tx, userId, agencyId: candidate.agencyId, memberId: member.id, accessEpoch: Number(member.accessEpoch || 1), creatorId: candidate.creatorId, lock: true });
         if (!reconciliationClaim) {
           const { now: claimAt } = await assertBillingWriteAdmission({ db: tx, agencyId: candidate.agencyId, creatorId: candidate.creatorId });
+          if (candidate.moduleKey === FOLLOW_AUTOMATION_MODULE_KEY && candidate.actionType === "UNFOLLOW_FAN") {
+            const live = await validateFollowAutomationDelivery({ delivery: candidate, control: liveControl, now: claimAt, db: tx });
+            if (!live.ok) {
+              if (live.refreshRequired) refreshAfterClaim = live;
+              return null;
+            }
+            claimFence = live.fanCurrentFence;
+          }
           if (likeObservation) {
             // A control write may have won after the initial scan. Keep both
             // the candidate (including publishedAt) and its owner locked.
@@ -997,6 +1010,7 @@ async function claimActionDelivery({ userId, deviceId, leaseMs, actionTypes = ["
               if (live.refreshRequired) refreshAfterClaim = live;
               return null;
             }
+            claimFence = live.fanCurrentFence;
           }
           if (followBackObservation) {
             const settings = liveControl.modules.follow_back.settings;
@@ -1019,6 +1033,7 @@ async function claimActionDelivery({ userId, deviceId, leaseMs, actionTypes = ["
               }
               return null;
             }
+            claimFence = decision.fanCurrentFence;
           }
         }
         // Legacy Audit13 rows may still be RETRY_SCHEDULED while carrying the
@@ -1040,6 +1055,10 @@ async function claimActionDelivery({ userId, deviceId, leaseMs, actionTypes = ["
         if (followBackTarget.isFollowBack(candidate)) {
           if (reconciliationClaim) await followBackTarget.admitReconciliation(tx,candidate);
           else if (await followBackTarget.otherTarget(tx,candidate,false)) return null;
+        }
+        if (claimFence?.subscriptionVersions) {
+          const same = await assertFanCurrentFieldFence({ db: tx, agencyId: candidate.agencyId, fence: claimFence });
+          if (!same.ok) return null;
         }
         const updated = await tx.automationDelivery.updateMany({
           where: {
@@ -1706,6 +1725,13 @@ async function prepareWriteActionDelivery(input) {
         throw new ActionDeliveryError(admission.code || "DAILY_QUOTA_ADMISSION_FAILED", "Execution-day quota admission was not granted");
       }
       await tx.$executeRawUnsafe("RELEASE SAVEPOINT automation_daily_quota_prepare");
+    }
+    // The locked field versions cannot change. A deadline can still pass while
+    // quota or pacing waits for a lock. Roll back the private permit and debit.
+    if (fanCurrentFence?.validUntil && await dbAuthorityNow({db:tx}) >= fanCurrentFence.validUntil) {
+      const error = new ActionDeliveryError("FAN_CURRENT_COMMIT_FENCE_STALE", "Subscription expired before write commit permit");
+      error.fanCurrentChangedFields = ["fanSubscriptionExpiresAt"];
+      throw error;
     }
     return { ok: true, duplicate: false, id: committing.id, status: committing.status,
       leaseRevision: committing.leaseRevision, writeCommitRevision: committing.writeCommitRevision, writeCommitAt: committing.writeCommitAt,

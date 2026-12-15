@@ -1,4 +1,5 @@
 "use strict";
+const { subscriptionSql, subscriptionProjectionSql, resolveSubscription, presentRelationship } = require("./fan-subscription-decision");
 const { inheritSchedulerFailureCauses } = require("./scheduler-failure-cause");
 
 const prisma = require("../prisma");
@@ -23,7 +24,6 @@ const { evaluateCandidate, activeTypeSql } = require("./follow-back-rules");
 const { readFanCurrent, scheduleFanDataPointRefresh, scheduleDurableFanDataRefreshDebt } = require("./fan-data-authority-service");
 const { assertSubscriberPublicationIdle } = require("./subscriber-publication-fence-service");
 const {
-  followBackRequiredFields,
   readFanCurrentMap,
   evaluateFollowBackCurrent,
 } = require("./fan-current-consumer-service");
@@ -49,9 +49,9 @@ async function projectFollowBackProjectionChunk({ db = prisma, agencyId, creator
     )
     SELECT
       'follow_' || md5(i."creatorId" || ':' || i."fanId"), i."agencyId", i."creatorId", i."fanId", i."dialogId",
-      f."username", f."displayName", f."avatarUrl", r."fanSubscriptionType", r."fanSubscriptionActive", r."canReceiveChatMessage",
+      f."username", f."displayName", f."avatarUrl", r."fanSubscriptionType", effective.active, r."canReceiveChatMessage",
       r."creatorFollowsFan", $2, r."lastSeenAt",
-      CASE WHEN r."creatorFollowsFan" = true THEN 'already_followed' WHEN r."fanSubscriptionActive" = false THEN 'expired_subscriber' ELSE 'active_subscriber' END,
+      CASE WHEN r."creatorFollowsFan" = true THEN 'already_followed' WHEN effective.active = false THEN 'expired_subscriber' WHEN effective.active = true THEN 'active_subscriber' ELSE 'fan_subscription_state_unknown' END,
       false, false, CASE WHEN r."creatorFollowsFan" = true THEN 'FOLLOWED' ELSE 'CANDIDATE' END,
       1, NULL, i."runId",
       COALESCE(i."metadata", '{}'::jsonb) || jsonb_build_object(
@@ -60,12 +60,13 @@ async function projectFollowBackProjectionChunk({ db = prisma, agencyId, creator
     FROM "SubscriberScanItem" i
     JOIN "CreatorFan" f ON f."creatorId" = i."creatorId" AND f."onlyFansUserId" = i."fanId"
     JOIN "CreatorFanRelationshipCurrent" r ON r."creatorId" = i."creatorId" AND r."onlyFansUserId" = i."fanId"
+    ${subscriptionProjectionSql()}
     WHERE i."runId" = $1 AND i."id" = ANY($4::text[])
     ON CONFLICT ("creatorId", "fanId") DO UPDATE SET
       "dialogId" = EXCLUDED."dialogId", "username" = EXCLUDED."username", "displayName" = EXCLUDED."displayName", "avatarUrl" = EXCLUDED."avatarUrl",
       "subscriptionType" = EXCLUDED."subscriptionType", "isActive" = EXCLUDED."isActive", "canReceiveChatMessage" = EXCLUDED."canReceiveChatMessage",
       "subscribedByCreator" = EXCLUDED."subscribedByCreator", "lastSeenAt" = EXCLUDED."lastSeenAt",
-      "eligibilityReason" = CASE WHEN "FollowBackCandidate"."blocked" = true THEN 'blocked' WHEN "FollowBackCandidate"."ignored" = true THEN 'ignored' WHEN EXCLUDED."subscribedByCreator" = true THEN 'already_followed' WHEN EXCLUDED."isActive" = false THEN 'expired_subscriber' ELSE 'active_subscriber' END,
+      "eligibilityReason" = CASE WHEN "FollowBackCandidate"."blocked" = true THEN 'blocked' WHEN "FollowBackCandidate"."ignored" = true THEN 'ignored' WHEN EXCLUDED."subscribedByCreator" = true THEN 'already_followed' WHEN EXCLUDED."isActive" = false THEN 'expired_subscriber' WHEN EXCLUDED."isActive" = true THEN 'active_subscriber' ELSE 'fan_subscription_state_unknown' END,
       "state" = CASE WHEN "FollowBackCandidate"."blocked" = true THEN 'BLOCKED' WHEN "FollowBackCandidate"."ignored" = true THEN 'IGNORED' WHEN EXCLUDED."subscribedByCreator" = true THEN 'FOLLOWED' ELSE 'CANDIDATE' END,
       "generation" = CASE WHEN "FollowBackCandidate"."subscribedByCreator" = true AND EXCLUDED."subscribedByCreator" = false THEN "FollowBackCandidate"."generation" + 1 ELSE "FollowBackCandidate"."generation" END,
       "cooldownUntil" = CASE WHEN "FollowBackCandidate"."subscribedByCreator" = true AND EXCLUDED."subscribedByCreator" = false THEN $2 + ($3 * INTERVAL '1 day') ELSE "FollowBackCandidate"."cooldownUntil" END,
@@ -108,12 +109,13 @@ async function refreshFollowBackProjection({ db = prisma, agencyId, creatorId, r
     )
     SELECT
       'follow_' || md5(i."creatorId" || ':' || i."fanId"), i."agencyId", i."creatorId", i."fanId", i."dialogId",
-      f."username", f."displayName", f."avatarUrl", r."fanSubscriptionType", r."fanSubscriptionActive", r."canReceiveChatMessage",
+      f."username", f."displayName", f."avatarUrl", r."fanSubscriptionType", effective.active, r."canReceiveChatMessage",
       r."creatorFollowsFan", $2, r."lastSeenAt",
       CASE
         WHEN r."creatorFollowsFan" = true THEN 'already_followed'
-        WHEN r."fanSubscriptionActive" = false THEN 'expired_subscriber'
-        ELSE 'active_subscriber'
+        WHEN effective.active = false THEN 'expired_subscriber'
+        WHEN effective.active = true THEN 'active_subscriber'
+        ELSE 'fan_subscription_state_unknown'
       END,
       false, false,
       CASE WHEN r."creatorFollowsFan" = true THEN 'FOLLOWED' ELSE 'CANDIDATE' END,
@@ -124,6 +126,7 @@ async function refreshFollowBackProjection({ db = prisma, agencyId, creatorId, r
     FROM "SubscriberScanItem" i
     JOIN "CreatorFan" f ON f."creatorId" = i."creatorId" AND f."onlyFansUserId" = i."fanId"
     JOIN "CreatorFanRelationshipCurrent" r ON r."creatorId" = i."creatorId" AND r."onlyFansUserId" = i."fanId"
+    ${subscriptionProjectionSql()}
     WHERE i."runId" = $1
     ON CONFLICT ("creatorId", "fanId") DO UPDATE SET
       "dialogId" = EXCLUDED."dialogId",
@@ -140,7 +143,8 @@ async function refreshFollowBackProjection({ db = prisma, agencyId, creatorId, r
         WHEN "FollowBackCandidate"."ignored" = true THEN 'ignored'
         WHEN EXCLUDED."subscribedByCreator" = true THEN 'already_followed'
         WHEN EXCLUDED."isActive" = false THEN 'expired_subscriber'
-        ELSE 'active_subscriber'
+        WHEN EXCLUDED."isActive" = true THEN 'active_subscriber'
+        ELSE 'fan_subscription_state_unknown'
       END,
       "state" = CASE
         WHEN "FollowBackCandidate"."blocked" = true THEN 'BLOCKED'
@@ -536,18 +540,23 @@ async function countEligibleCandidates({ agencyId, creatorId, settings, now = ne
       AND c."ignored" = false
       AND c."state" <> 'STALE'
       AND r."creatorFollowsFanAuthorityVersion" IS NOT NULL
-      AND (NOT $8 OR r."fanSubscriptionActiveAuthorityVersion" IS NOT NULL)
+      AND (r."fanSubscriptionActiveAuthorityVersion" IS NOT NULL
+        OR r."fanSubscribesToCreatorAuthorityVersion" IS NOT NULL OR r."fanSubscriptionExpiresAtAuthorityVersion" IS NOT NULL
+        OR ($4 AND $5 AND $6 AND $7))
       AND COALESCE(c."generation", 1) <= 1
-      AND (c."cooldownUntil" IS NULL OR c."cooldownUntil" <= $3)
-      AND COALESCE(r."creatorFollowsFan", false) = false
-      AND CASE WHEN r."fanSubscriptionActive" IS FALSE THEN $5 ELSE $4 AND (${activeTypeSql}) END
+      AND (c."cooldownUntil" IS NULL OR c."cooldownUntil" <= ($3::timestamptz AT TIME ZONE 'UTC'))
+      AND r."creatorFollowsFan" IS NOT TRUE
+      AND CASE ${subscriptionSql("r","$3")}
+        WHEN 'EXPIRED' THEN $5
+        WHEN 'ACTIVE' THEN $4 AND (${activeTypeSql})
+        WHEN 'UNKNOWN' THEN $4 AND $5 AND $6 AND $7
+        ELSE false END
     `,
     agencyId, creatorId, now,
     settings.activeSubscribers === true,
     settings.expiredSubscribers === true,
     settings.freeSubscribers === true,
     settings.paidSubscribers === true,
-    followBackRequiredFields(settings).includes("fanSubscriptionActive"),
   );
   return Number(rows?.[0]?.count || 0);
 }
@@ -621,15 +630,18 @@ async function listFollowBack({ agencyId, creatorId, search = "", state = null, 
     agencyId, creatorId, onlyFansUserIds: items.map((item) => item.fanId).filter(Boolean),
   });
   const currentByFan = new Map(currentRows.map((row) => [String(row.onlyFansUserId), row]));
+  const clarificationPlan = require("./fan-refresh-targets").newRefreshPlan();
   const publicItems = items.map((item) => {
     const current = currentByFan.get(String(item.fanId || '')) || null;
     const eligibility = evaluateFollowBackCurrent(item, current, settings, now);
+    if (eligibility.refreshRequired && eligibility.refreshFields?.length && item.fanId)
+      clarificationPlan.add(item.fanId, eligibility.refreshFields, item);
     return {
       ...item,
       currentEligibility: eligibility.code,
       eligible: eligibility.eligible,
       platformIdentity: current?.platformIdentity || null,
-      relationship: current?.relationship || null,
+      relationship: presentRelationship(current?.relationship, now),
       value: current?.value || null,
       username: current?.platformIdentity?.username ?? item.username ?? null,
       displayName: current?.platformIdentity?.platformDisplayName ?? item.displayName ?? null,
@@ -638,10 +650,16 @@ async function listFollowBack({ agencyId, creatorId, search = "", state = null, 
       valueAvailability: current?.value?.availability ?? 'NOT_FETCHED',
       // Compatibility aliases are derived from the canonical relationship at response time.
       subscriptionType: current?.relationship?.fanSubscriptionType ?? null,
-      isActive: current?.relationship?.fanSubscriptionActive ?? null,
+      isActive: resolveSubscription(current?.relationship, now).active,
       subscribedByCreator: current?.relationship?.creatorFollowsFan ?? null,
     };
   });
+  const progress = await require("./fan-point-coverage").audienceProgress(
+    prisma, { agencyId, creatorId }, "follow_back", clarificationPlan.result().refreshTargets, now);
+  for (const item of publicItems) {
+    const clarification = progress.get(item.fanId);
+    if (clarification) item.clarification = clarification;
+  }
   return {
     ok: true,
     creatorId,

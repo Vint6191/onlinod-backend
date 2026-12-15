@@ -48,12 +48,14 @@ function compact(value) {
   return Object.fromEntries(Object.entries(value).filter(([, item]) => item !== null && item !== undefined));
 }
 function subscriptionRelationshipObservation(event) {
-  const explicit = object(event.relationship);
-  let fanSubscriptionType = clean(explicit.fanSubscriptionType, 100);
-  if (!fanSubscriptionType) {
-    if (event.isPaidSubscription === true || /paid/i.test(String(event.eventType || ""))) fanSubscriptionType = "paid";
-    else if (event.isFreeSubscription === true || /free/i.test(String(event.eventType || ""))) fanSubscriptionType = "free";
-  }
+  // This is an event hint only. A fresh profile must still establish the
+  // current tariff. Reject conflicting hints and unrecognised event names.
+  const value = object(event.relationship).fanSubscriptionType;
+  const explicit = typeof value === "string" ? value.trim().toLowerCase() : "";
+  const type = typeof event.eventType === "string" ? event.eventType.trim().toLowerCase() : "";
+  const paid = explicit === "paid" || type === "paid_subscribed" || event.isPaidSubscription === true;
+  const free = explicit === "free" || type === "free_subscribed" || event.isFreeSubscription === true;
+  const fanSubscriptionType = paid === free ? null : paid ? "paid" : "free";
   return compact({
     // The event itself proves a current subscription edge. Keep this as typed
     // relationship evidence rather than retaining any raw/private profile snapshot.

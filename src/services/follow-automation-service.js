@@ -1,4 +1,5 @@
 "use strict";
+const { subscriptionSql, subscriptionProjectionSql, resolveSubscription, presentRelationship } = require("./fan-subscription-decision");
 const { moduleQueueCounts } = require("./automation-queue-metrics");
 const { inheritSchedulerFailureCauses } = require("./scheduler-failure-cause");
 
@@ -73,20 +74,21 @@ async function projectFollowAutomationProjectionChunk({ db = prisma, agencyId, c
     )
     SELECT
       'follow_auto_' || md5(i."creatorId" || ':' || i."fanId"), i."agencyId", i."creatorId", i."fanId",
-      i."dialogId", f."username", f."displayName", f."avatarUrl", r."fanSubscriptionType", r."fanSubscriptionActive", r."creatorFollowsFan", r."fanSubscribesToCreator",
+      i."dialogId", f."username", f."displayName", f."avatarUrl", r."fanSubscriptionType", effective.active, r."creatorFollowsFan", r."fanSubscribesToCreator",
       COALESCE(r."subscribePriceCents", 0), COALESCE(r."blocked", false), COALESCE(r."restricted", false), COALESCE(r."performer", false),
       $2, r."lastSeenAt",
-      CASE WHEN r."fanSubscriptionActive" = false AND r."creatorFollowsFan" = true THEN 'fan_expired_creator_following' WHEN r."fanSubscriptionActive" = true THEN 'fan_active' WHEN r."creatorFollowsFan" = false THEN 'creator_not_following' ELSE 'subscription_state_unknown' END,
+      CASE WHEN effective.active = false AND r."creatorFollowsFan" = true THEN 'fan_expired_creator_following' WHEN effective.active = true THEN 'fan_active' WHEN r."creatorFollowsFan" = false THEN 'creator_not_following' ELSE 'subscription_state_unknown' END,
       false, false,
-      CASE WHEN r."fanSubscriptionActive" = false AND r."creatorFollowsFan" = true THEN 'CANDIDATE' WHEN r."fanSubscriptionActive" = true THEN 'NOT_ELIGIBLE' WHEN r."creatorFollowsFan" = false THEN 'NOT_FOLLOWING' ELSE 'NOT_ELIGIBLE' END,
+      CASE WHEN effective.active = false AND r."creatorFollowsFan" = true THEN 'CANDIDATE' WHEN effective.active = true THEN 'NOT_ELIGIBLE' WHEN r."creatorFollowsFan" = false THEN 'NOT_FOLLOWING' ELSE 'NOT_ELIGIBLE' END,
       'IDLE', 0, 0, NULL, NULL, i."runId",
       COALESCE(i."metadata", '{}'::jsonb) || jsonb_build_object(
         'source', 'fan_relationship_current', 'snapshotRunId', i."runId", 'fanSubscribesToCreator', r."fanSubscribesToCreator",
-        'creatorFollowsFan', r."creatorFollowsFan", 'fanSubscriptionActive', r."fanSubscriptionActive", 'relationshipObservedAt', r."observedAt"
+        'creatorFollowsFan', r."creatorFollowsFan", 'fanSubscriptionActive', effective.active, 'relationshipObservedAt', r."observedAt"
       ), $2, $2
     FROM "SubscriberScanItem" i
     JOIN "CreatorFan" f ON f."creatorId" = i."creatorId" AND f."onlyFansUserId" = i."fanId"
     JOIN "CreatorFanRelationshipCurrent" r ON r."creatorId" = i."creatorId" AND r."onlyFansUserId" = i."fanId"
+    ${subscriptionProjectionSql()}
     WHERE i."runId" = $1 AND i."id" = ANY($4::text[])
     ON CONFLICT ("creatorId", "fanId") DO UPDATE SET
       "dialogId" = EXCLUDED."dialogId", "username" = EXCLUDED."username", "displayName" = EXCLUDED."displayName", "avatarUrl" = EXCLUDED."avatarUrl",
@@ -134,30 +136,31 @@ async function refreshFollowAutomationProjection({ db = prisma, agencyId, creato
     )
     SELECT
       'follow_auto_' || md5(i."creatorId" || ':' || i."fanId"), i."agencyId", i."creatorId", i."fanId",
-      i."dialogId", f."username", f."displayName", f."avatarUrl", r."fanSubscriptionType", r."fanSubscriptionActive", r."creatorFollowsFan", r."fanSubscribesToCreator",
+      i."dialogId", f."username", f."displayName", f."avatarUrl", r."fanSubscriptionType", effective.active, r."creatorFollowsFan", r."fanSubscribesToCreator",
       COALESCE(r."subscribePriceCents", 0), COALESCE(r."blocked", false), COALESCE(r."restricted", false), COALESCE(r."performer", false),
       $2, r."lastSeenAt",
       CASE
-        WHEN r."fanSubscriptionActive" = false AND r."creatorFollowsFan" = true THEN 'fan_expired_creator_following'
-        WHEN r."fanSubscriptionActive" = true THEN 'fan_active'
+        WHEN effective.active = false AND r."creatorFollowsFan" = true THEN 'fan_expired_creator_following'
+        WHEN effective.active = true THEN 'fan_active'
         WHEN r."creatorFollowsFan" = false THEN 'creator_not_following'
         ELSE 'subscription_state_unknown'
       END,
       false, false,
       CASE
-        WHEN r."fanSubscriptionActive" = false AND r."creatorFollowsFan" = true THEN 'CANDIDATE'
-        WHEN r."fanSubscriptionActive" = true THEN 'NOT_ELIGIBLE'
+        WHEN effective.active = false AND r."creatorFollowsFan" = true THEN 'CANDIDATE'
+        WHEN effective.active = true THEN 'NOT_ELIGIBLE'
         WHEN r."creatorFollowsFan" = false THEN 'NOT_FOLLOWING'
         ELSE 'NOT_ELIGIBLE'
       END,
       'IDLE', 0, 0, NULL, NULL, i."runId",
       COALESCE(i."metadata", '{}'::jsonb) || jsonb_build_object(
         'source', 'fan_relationship_current', 'snapshotRunId', i."runId", 'fanSubscribesToCreator', r."fanSubscribesToCreator",
-        'creatorFollowsFan', r."creatorFollowsFan", 'fanSubscriptionActive', r."fanSubscriptionActive", 'relationshipObservedAt', r."observedAt"
+        'creatorFollowsFan', r."creatorFollowsFan", 'fanSubscriptionActive', effective.active, 'relationshipObservedAt', r."observedAt"
       ), $2, $2
     FROM "SubscriberScanItem" i
     JOIN "CreatorFan" f ON f."creatorId" = i."creatorId" AND f."onlyFansUserId" = i."fanId"
     JOIN "CreatorFanRelationshipCurrent" r ON r."creatorId" = i."creatorId" AND r."onlyFansUserId" = i."fanId"
+    ${subscriptionProjectionSql()}
     WHERE i."runId" = $1
     ON CONFLICT ("creatorId", "fanId") DO UPDATE SET
       "dialogId" = EXCLUDED."dialogId",
@@ -477,7 +480,7 @@ async function validateFollowAutomationDelivery({ delivery, control, now = new D
   return {
     ok: true,
     candidate,
-    fanCurrentFence: buildFanCurrentFieldFence(current, refollowRequiredFields(current)),
+    fanCurrentFence: buildFanCurrentFieldFence(current, refollowRequiredFields(current, now), now),
   };
 }
 
@@ -556,8 +559,7 @@ async function finalizeFollowAutomationSuccess({ delivery, outcomeCode, result =
     const proposed = future(settings.refollowCooldownDays * 24 * 60 * 60_000, now);
     const currentByFan = await readFanCurrentMap(db, { agencyId: delivery.agencyId, creatorId: delivery.creatorId, fanIds: [fanId] });
     const relationship = currentByFan.get(String(fanId))?.relationship;
-    const returned = relationship?.fanSubscriptionActive === true
-      && Boolean(relationship.fieldAuthority?.fanSubscriptionActive?.authorityVersion);
+    const returned = resolveSubscription(relationship, now).active === true;
     const waitReturnUntil = returned ? null : maxFollowDeadline(candidate.waitReturnUntil, proposed);
     const cooldownUntil = maxFollowDeadline(candidate.cooldownUntil, proposed);
     await db.followAutomationCandidate.updateMany({
@@ -664,15 +666,16 @@ async function countCanonicalEligibleRefollowCandidates({ agencyId, creatorId, s
       AND c."ignored" = false
       AND c."state" <> 'STALE'
       AND (c."phase" IS NULL OR c."phase" IN ('IDLE', 'WAIT_RETURN', 'DONE'))
-      AND (c."cooldownUntil" IS NULL OR c."cooldownUntil" <= $3)
+      AND (c."cooldownUntil" IS NULL OR c."cooldownUntil" <= ($3::timestamptz AT TIME ZONE 'UTC'))
       AND COALESCE(c."nudgeCount", 0) < $4
-      AND r."fanSubscriptionActiveAuthorityVersion" IS NOT NULL
+      AND ((r."fanSubscriptionActive" = false AND r."fanSubscriptionActiveAuthorityVersion" IS NOT NULL)
+        OR r."fanSubscribesToCreator" = false OR r."fanSubscriptionExpiresAt" IS NOT NULL)
       AND r."creatorFollowsFanAuthorityVersion" IS NOT NULL
       AND r."blockedAuthorityVersion" IS NOT NULL
       AND r."restrictedAuthorityVersion" IS NOT NULL
       AND r."performerAuthorityVersion" IS NOT NULL
       AND r."subscribePriceCentsAuthorityVersion" IS NOT NULL
-      AND r."fanSubscriptionActive" = false
+      AND ${subscriptionSql("r","$3")} = 'EXPIRED'
       AND r."creatorFollowsFan" = true
       AND r."blocked" IS NOT NULL
       AND r."restricted" IS NOT NULL
@@ -745,11 +748,11 @@ async function listFollowAutomation({ agencyId, creatorId, search = "", state = 
       currentEligibility: followEpisodeBlockReason(pendingByFan.get(item.fanId)) || eligibility.code,
       episodeBlockReason: followEpisodeBlockReason(pendingByFan.get(item.fanId)),
       platformIdentity: current?.platformIdentity || null,
-      relationship: current?.relationship || null,
+      relationship: presentRelationship(current?.relationship, now),
       value: current?.value || null,
       // Compatibility aliases are derived from canonical current relationship at response time.
       subscriptionType: current?.relationship?.fanSubscriptionType ?? null,
-      isActive: current?.relationship?.fanSubscriptionActive ?? null,
+      isActive: resolveSubscription(current?.relationship, now).active,
       subscribedByCreator: current?.relationship?.creatorFollowsFan ?? null,
       subscribedOn: current?.relationship?.fanSubscribesToCreator ?? null,
     };

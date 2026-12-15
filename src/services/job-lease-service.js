@@ -33,7 +33,7 @@ const { capabilityFreshnessWindow, isCapabilityTimestampFresh } = require("./cap
 const { createFanObservationToken } = require("./fan-observation-token-service");
 const fairPages = require("./campaign-fair-pages-service");
 const campaignTraversal = require("./campaign-traversal-authority-service");
-const { acquireCampaignTransactionLock } = require("./campaign-transaction-lock-service");
+const { acquireCampaignTransactionLock, tryCampaignTransactionLock } = require("./campaign-transaction-lock-service");
 const {
   FanObservationReadLeaseError,
   FAN_OBSERVATION_READ_LEASE_TTL_MS,
@@ -675,15 +675,26 @@ async function retireForeignVaultJob(db, job, now) {
   return result.count === 1;
 }
 
+function ownsCampaignWork(job) {
+  return job.jobKey === "fan_data_point_refresh" || job.jobKey === "fetch_campaigns";
+}
+
+function campaignOwnerChanged(before, locked) {
+  return (ownsCampaignWork(before) || ownsCampaignWork(locked)) &&
+    (before.creatorId !== locked.creatorId || before.agencyId !== locked.agencyId || before.jobKey !== locked.jobKey);
+}
+
 async function expireObservedLease(db, candidate, { background = false } = {}) {
   return runRootCommit(db, async ({ tx }) => {
+    if (ownsCampaignWork(candidate) && !await tryCampaignTransactionLock(tx, candidate.creatorId)) return false;
     if (candidate.jobKey === "vault_unsorted_scan") await vaultOwner.lockCatalog(tx, candidate);
     await require("./sfs-mutation-authority-service").lockSfsJobMutation(tx,candidate);
     const locked = typeof tx.$queryRawUnsafe === "function"
       ? (await tx.$queryRawUnsafe('SELECT * FROM "JobInstance" WHERE "id"=$1 FOR UPDATE SKIP LOCKED', candidate.id))?.[0]
       : await tx.jobInstance.findUnique({ where: { id: candidate.id } });
     const currentNow = await dbAuthorityNow({ db: tx, fallbackNow: new Date() });
-    if (!locked || locked.status !== "CLAIMED" || locked.leaseRevision !== candidate.leaseRevision
+    if (!locked || campaignOwnerChanged(candidate, locked)
+        || locked.status !== "CLAIMED" || locked.leaseRevision !== candidate.leaseRevision
         || (locked.leaseUntil && new Date(locked.leaseUntil) > currentNow)) return false;
     const job = locked;
     if (job.jobKey === "vault_unsorted_scan" && !await vaultOwner.ownsCatalog(tx, job))
@@ -1080,6 +1091,10 @@ async function requireLease({ jobId, userId, deviceId, leaseToken, leaseRevision
   let job = await db.jobInstance.findUnique({ where: { id: jobId } });
   if (!job) throw new JobLeaseError("JOB_NOT_FOUND", "Job not found", 404);
   if (job.agencyId && job.agencyId !== device.agencyId) throw new JobLeaseError("JOB_DEVICE_AGENCY_MISMATCH", "Job belongs to a different device agency", 403);
+  // A terminal/partial write can acquire Campaign even without value facts
+  // (failure, quarantine or a late release). Always enter before the job.
+  // The SKIP LOCKED keepalive writes only its lease and never joins the queue.
+  if (lock && !nowait && ownsCampaignWork(job)) await acquireCampaignTransactionLock(db, job.creatorId);
   if (lock) await require("./sfs-mutation-authority-service").lockSfsJobMutation(db,job);
   try {
     await assertExecutionAccessFence({ db, userId, agencyId: device.agencyId,
@@ -1105,7 +1120,10 @@ async function requireLease({ jobId, userId, deviceId, leaseToken, leaseRevision
     // A busy keepalive is an expected scheduling outcome. SKIP LOCKED avoids
     // aborting PostgreSQL (and emitting a Prisma error) just to discover it.
     const rows = await db.$queryRawUnsafe('SELECT * FROM "JobInstance" WHERE "id"=$1 FOR UPDATE' + (nowait ? ' SKIP LOCKED' : ''), jobId);
-    job = rows?.[0];
+    const locked = rows?.[0];
+    if (locked && campaignOwnerChanged(job, locked))
+      throw new JobLeaseError("JOB_LEASE_STALE", "Job owner changed before lease mutation");
+    job = locked;
     if (!job && nowait && await db.jobInstance.findUnique({ where: { id: jobId }, select: { id: true } })) {
       throw Object.assign(new JobLeaseError("JOB_LEASE_BUSY", "Job update is busy; retry the same lease mutation", 503),
         { retryable: true, retryAfterMs: 1000 });
@@ -1218,7 +1236,7 @@ async function acquireJobFanObservationReadLease({ jobId, userId, deviceId, leas
       if (!current) throw new JobLeaseError("JOB_LEASE_STALE", "Job lease changed before observation read acquisition", 409);
       if (normalizedPurpose === "campaign_claimers_page" && campaignTraversal.enabled(job)) {
         campaignTraversal.assertPage(job, campaignPage);
-        // Global order remains job -> Campaign -> creator observation lease.
+        // requireLease has acquired lifecycle -> Campaign -> job.
         // No provider request runs while these transaction locks are held.
         await enterCampaignBoundedExecution({ db: tx });
         await acquireCampaignTransactionLock(tx, job.creatorId);
@@ -1229,6 +1247,10 @@ async function acquireJobFanObservationReadLease({ jobId, userId, deviceId, leas
         db: tx, jobId: job.id, agencyId: job.agencyId, creatorId: job.creatorId, deviceId, leaseRevision,
         purpose: normalizedPurpose, requestId,
       });
+      if (acquired.acquired && job.params?.audienceBudgetVersion === 1
+          && !await require("./fan-audience-budget").authorize(tx, job, recheckedBatch, acquired)) {
+        throw new JobLeaseError("FAN_AUDIENCE_READ_ALREADY_GRANTED", "Audience clarification was already granted", 409);
+      }
       if (acquired.acquired && job.params?.relationshipRecheckVersion === 1
           && !await require("./fan-relationship-recheck").authorizeRelationshipRead(tx, job, acquired)) {
         throw new JobLeaseError("FAN_RELATIONSHIP_READ_ALREADY_GRANTED", "This effect read was already granted", 409);
@@ -1744,6 +1766,7 @@ async function completeJob({ jobId, userId, deviceId, leaseToken, leaseRevision,
       handedOff = false;
       const lifecycle = await require("./agency-lifecycle-barrier-service").lockAgencyLifecycleBarrier({ db: tx, agencyId: observedJob.agencyId });
       if (!lifecycle.row || lifecycle.row.deletedAt) throw new JobLeaseError("EXECUTION_ACCESS_REVOKED", "Agency is retired", 403);
+      if (ownsCampaignWork(observedJob)) await acquireCampaignTransactionLock(tx, observedJob.creatorId);
       const users = await tx.$queryRawUnsafe('SELECT "id" FROM "User" WHERE "id"=$1 AND "disabledAt" IS NULL FOR SHARE', userId);
       if (!users.length) throw new JobLeaseError("EXECUTION_ACCESS_REVOKED", "User is disabled", 403);
       const { device } = await requireOwnedDevice({ userId, deviceId, db: tx });
@@ -1755,6 +1778,7 @@ async function completeJob({ jobId, userId, deviceId, leaseToken, leaseRevision,
       if (!creators.length) throw new JobLeaseError("EXECUTION_CREATOR_NOT_READY", "Creator is retired or unavailable", 409);
       const locked = (await tx.$queryRawUnsafe('SELECT * FROM "JobInstance" WHERE "id"=$1 FOR UPDATE', jobId))?.[0];
       if (!locked) throw new JobLeaseError("JOB_NOT_FOUND", "Job not found", 404);
+      if (campaignOwnerChanged(observedJob, locked)) throw new JobLeaseError("JOB_LEASE_STALE", "Campaign owner changed");
       const receipt = await tx.analyticsPublication.findUnique({ where: { jobId_leaseRevision: { jobId, leaseRevision } } });
       if (receipt) return publication.assertReplay(receipt, { userId, deviceId, leaseToken, leaseRevision, result });
       const current = await requireLease({ jobId, userId, deviceId, leaseToken, leaseRevision, db: tx });

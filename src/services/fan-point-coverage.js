@@ -8,6 +8,7 @@ const { boundedFanIds } = require("./fan-data-input");
 const { targetsFor, commonFields } = require("./fan-refresh-targets");
 const { compatibleFieldsSatisfied, requestsValue } = require("./fan-data-batch-authority");
 
+const budget = require("./fan-audience-budget");
 const FRESH_MS = 120_000;
 const RETRY_MS = 60_000;
 const POINT_KEY = "fan_data_point_refresh";
@@ -82,18 +83,18 @@ const LOOKUP_SQL = `
   )
   SELECT w."fanId", p.* FROM wanted w
   CROSS JOIN LATERAL (
-    SELECT j.id, j.status, j."completedAt", j."updatedAt",
+    SELECT j.id, j.status, j."completedAt", j."updatedAt", r."audienceAttempt",
       CASE WHEN r.outcome='PENDING' AND j.status='DONE' THEN j.params END AS params,
       CASE WHEN r.outcome='PENDING' AND j.status='DONE' THEN j.result END AS result,
       r.outcome, r."freshUntil", r."retryAt", r.code
     FROM "FanPointReceipt" r JOIN "JobInstance" j ON j.id=r."jobId"
     WHERE r."agencyId"=$1 AND r."creatorId"=$2 AND r."demandKey"=w."demandKey" AND r."fanId"=w."fanId"
       AND j."agencyId"=$1 AND j."creatorId"=$2 AND j."jobKey"='fan_data_point_refresh'
-      AND (r.outcome <> 'PENDING' OR j.status <> 'CANCELLED')
+      AND (r.outcome <> 'PENDING' OR j.status <> 'CANCELLED' OR r."audienceGrantedAt" IS NOT NULL)
     ORDER BY r."confirmedAt" DESC, r."jobId" DESC LIMIT 1
   ) p
   UNION ALL (
-    SELECT null, j.id, j.status, j."completedAt", j."updatedAt", j.params, j.result,
+    SELECT null, j.id, j.status, j."completedAt", j."updatedAt", null::smallint, j.params, j.result,
       null, null, null, null
     FROM "JobInstance" j
     WHERE j."jobKey"='fan_data_point_refresh' AND j."agencyId"=$1 AND j."creatorId"=$2
@@ -111,10 +112,18 @@ async function findCoverage(db, { agencyId, creatorId, params, ids, now }) {
   const expected = demandsFor(params);
   const wanted = ids.map(fanId => ({ fanId, demandKey: expected(fanId) }));
   const rows = await db.$queryRawUnsafe(LOOKUP_SQL, agencyId, creatorId, JSON.stringify(wanted), stamp(now, -FRESH_MS));
-  const matches = new Map(), observed = new Set();
+  const matches = new Map(), observed = new Set(), attempts = new Map();
+  const target = targetsFor(params);
+  for (const id of ids) if (budget.applies(params, target(id))) attempts.set(id,1);
   function consider(id, job, receipt) {
     if (observed.has(id)) return;
     observed.add(id);
+    const prior = attempts.has(id) && receipt && budget.failure(receipt, now);
+    if (prior) {
+      if (prior.next) attempts.set(id,prior.next);
+      else matches.set(id,prior);
+      return;
+    }
     const item = disposition(id, job, receipt, now);
     if (item) matches.set(id, item);
   }
@@ -127,7 +136,7 @@ async function findCoverage(db, { agencyId, creatorId, params, ids, now }) {
       if (interested.has(id) && lookup(id) === expected(id)) consider(id, job, null);
     }
   }
-  return { matches, missing: ids.filter(id => !matches.has(id)) };
+  return { matches, attempts, missing: ids.filter(id => !matches.has(id)) };
 }
 
 function decision(outcomes, created) {
@@ -153,12 +162,17 @@ async function scheduleFanPoint({ db, agencyId, creatorId, params, priority, now
     // Share NOD_263 admission order even when no insertion proves necessary.
     await lockDbAdvisoryXact({ db: tx, key: FAN_DATA_REFRESH_SCHEDULE_LOCK_KEY });
     const at = now ?? await dbAuthorityNow({ db: tx });
-    const { matches, missing } = await findCoverage(tx, { agencyId, creatorId, params, ids, now: at });
+    const { matches, attempts, missing } = await findCoverage(tx, { agencyId, creatorId, params, ids, now: at });
     let created = false;
     if (missing.length) {
       const key = demandsFor(params);
       const rangeKey = "fan-data:targets:" + digest(missing.map(id => [id, key(id)]));
       const pending = { ...params, rangeKey, fanIds: missing, fanPointCoverageVersion: 1 };
+      if (missing.some(id => attempts.has(id))) {
+        // The retry schedule belongs to the server, not the inner Desktop loop.
+        pending.audienceBudgetVersion = 1;
+        pending.fanDataProfileMaxAttempts = 1;
+      }
       const selected = new Set(missing);
       if (params.refreshTargets) {
         pending.refreshTargets = params.refreshTargets.filter(item => selected.has(item.fanId));
@@ -179,10 +193,10 @@ async function scheduleFanPoint({ db, agencyId, creatorId, params, priority, now
       });
       if (!job?.id || !PENDING.has(job.status)) throw new Error("FAN_DATA_POINT_JOB_NOT_ACTIVE");
       await tx.$executeRawUnsafe(`
-        INSERT INTO "FanPointReceipt" ("jobId","agencyId","creatorId","fanId","demandKey",outcome,"confirmedAt")
-        SELECT $1,$2,$3,x."fanId",x."demandKey",'PENDING',$4::timestamptz
-        FROM jsonb_to_recordset($5::jsonb) AS x("fanId" text,"demandKey" text)`,
-        job.id, agencyId, creatorId, at, JSON.stringify(missing.map(fanId => ({ fanId, demandKey:key(fanId) }))));
+        INSERT INTO "FanPointReceipt" ("jobId","agencyId","creatorId","fanId","demandKey",outcome,"confirmedAt","audienceAttempt")
+        SELECT $1,$2,$3,x."fanId",x."demandKey",'PENDING',$4::timestamptz,x.attempt
+        FROM jsonb_to_recordset($5::jsonb) AS x("fanId" text,"demandKey" text, attempt smallint)`,
+        job.id, agencyId, creatorId, at, JSON.stringify(missing.map(fanId => ({ fanId, demandKey:key(fanId), attempt:attempts.get(fanId) }))));
       created = true;
       for (const fanId of missing) matches.set(fanId, {
         fanId, reason: "scheduled", jobId: job.id,
@@ -213,6 +227,12 @@ async function recordFanPoint({ db, job, chunkResult, failureReceipt, now }) {
   }) : [];
   const byId = new Map(current.map(fan => [fan.onlyFansUserId,fan]));
   const { campaignFanRefreshIsFresh } = require("./campaign-fan-refresh-queue-service");
+  const reads = new Map();
+  if (job.params?.audienceBudgetVersion === 1) {
+    const rows = await db.$queryRawUnsafe(`SELECT "fanId","audienceAttempt" FROM "FanPointReceipt"
+      WHERE "jobId"=$1 AND "fanId"=ANY($2::text[]) AND "audienceAttempt" IS NOT NULL`,job.id,ids);
+    for (const row of rows) reads.set(row.fanId,row.audienceAttempt);
+  }
   const records = ids.map(fanId => {
     const raw = items.get(fanId);
     const reuse = cached.has(fanId);
@@ -235,7 +255,9 @@ async function recordFanPoint({ db, job, chunkResult, failureReceipt, now }) {
     const freshFrom = reuse ? job.createdAt : now;
     return { fanId, outcome, code, demandKey:key(fanId),
       freshUntil: outcome === "FAILED" ? null : stamp(freshFrom, FRESH_MS),
-      retryAt: outcome === "FAILED" && !quarantined.has(fanId) ? stamp(now, RETRY_MS) : null };
+      retryAt: outcome === "FAILED" && !quarantined.has(fanId)
+        ? reads.has(fanId) ? budget.retryAt(now,reads.get(fanId)) : stamp(now, RETRY_MS)
+        : null };
   });
   await saveReceipts(db, job, records, now);
   if (job.params.relationshipRecheckVersion === 1)
@@ -265,7 +287,7 @@ async function finishFanPoint({ db, job, demandCoverage }) {
       "freshUntil"=CASE WHEN outcome IN ('CONFIRMED','UNAVAILABLE') AND "freshUntil">$4::timestamptz
         THEN $5::timestamptz ELSE "freshUntil" END
     WHERE "jobId"=$1 AND "agencyId"=$2 AND "creatorId"=$3
-    RETURNING "fanId",outcome,"retryAt",code,"demandKey"`,
+    RETURNING "fanId",outcome,"retryAt",code,"demandKey","audienceAttempt"`,
     job.id,job.agencyId,job.creatorId,now,stamp(now,FRESH_MS));
   const receipts = new Map(rows.map(r => [r.fanId, r]));
   const campaign = !!job.params?.campaignRefreshQueueVersion;
@@ -303,7 +325,8 @@ async function finishFanPoint({ db, job, demandCoverage }) {
       const code = missing ? "FAN_REFRESH_EVIDENCE_MISSING" : row.code || "FAN_REFRESH_DEMAND_UNSATISFIED";
       const demand = debt.get(fanId);
       const externalBudget = campaign || job.params?.relationshipRecheckVersion === 1;
-      const retryAt = demand ? demand.nextRetryAt : row?.retryAt || (externalBudget ? null : stamp(now,RETRY_MS));
+      const retryAt = row?.audienceAttempt ? (missing ? budget.retryAt(now,row.audienceAttempt) : row.retryAt)
+        : demand ? demand.nextRetryAt : row?.retryAt || (externalBudget ? null : stamp(now,RETRY_MS));
       if (demand?.quarantinedAt || (campaign && !demand && row?.outcome === "FAILED" && !retryAt)) summary.quarantined++;
       if (retryAt) retryTimes.push(retryAt);
       if (failures.length < 10) failures.push({ fanId, code });
@@ -328,4 +351,18 @@ async function finishFanPoint({ db, job, demandCoverage }) {
       errors:summary.failed, failures, complete:coverageStatus === "COMPLETE", coverage, retryAt } };
 }
 
-module.exports = { scheduleFanPoint, recordFanPoint, finishFanPoint, legacyCovered };
+// Screen reads reuse the exact fan/generation/field coordinates without
+// reserving jobs, bumping attempts or changing planner cursors.
+async function audienceProgress(db, scope, consumer, refreshTargets, now) {
+  if (!refreshTargets.length || typeof db.$queryRawUnsafe !== "function") return new Map();
+  const ids = refreshTargets.map(target => target.fanId);
+  const { matches } = await findCoverage(db, { ...scope, ids, now, params:{ consumer, refreshTargets } });
+  return new Map(ids.map(id => {
+    const row = matches.get(id);
+    const reason = ["retry_delayed", "already_in_flight", "clarification_exhausted"].includes(row?.reason)
+      ? row.reason : "clarification_required";
+    return [id, { reason, retryAt:row?.retryAt || null }];
+  }));
+}
+
+module.exports = { audienceProgress, scheduleFanPoint, recordFanPoint, finishFanPoint, legacyCovered };

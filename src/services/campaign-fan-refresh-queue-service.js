@@ -1706,8 +1706,21 @@ async function runCampaignFanRefreshPromotionMaintenance({
         // Lock ordering remains signal-claim commit -> creator Campaign authority.
         // The signal token itself is revalidated against PostgreSQL time only after
         // creator authority is held; every final signal mutation is token-guarded.
+        if (!await lockRefreshCreator(tx, creatorId, agencyId, { tryPromotion: true })) {
+          // Yield without spending an attempt or disturbing a newer producer.
+          // Keep the short lease so the same busy creator cannot take the
+          // front of every claim. If the signal itself is locked, its original
+          // bounded lease remains the crash-recovery fallback.
+          await tx.$executeRawUnsafe(`UPDATE "CampaignFanRefreshPromotionSignal" s
+            SET "claimUntil"=LEAST(s."claimUntil", (clock_timestamp() AT TIME ZONE 'UTC') + interval '5 seconds')
+            WHERE s.id IN (SELECT id FROM "CampaignFanRefreshPromotionSignal"
+              WHERE id=$1 AND "claimToken"=$2 FOR UPDATE SKIP LOCKED)
+              AND s."claimToken"=$2`, signal.id, signal.claimToken);
+          return { stale: true };
+        }
+        // Re-enter the lock we now own to install the transaction-local
+        // Campaign writer generation, without a wait on a competing owner.
         await acquireCampaignTransactionLock(tx, creatorId);
-        if (!await lockRefreshCreator(tx, creatorId, agencyId)) return { stale: true };
         const authorityNow = await dbAuthorityNow({ db: tx, fallbackNow });
         const [current] = await tx.$queryRawUnsafe(`SELECT * FROM "CampaignFanRefreshPromotionSignal"
           WHERE "id"=$1 AND "claimToken"=$2 AND "claimUntil">"phase3_utc_timestamp"($3::timestamptz) AND "revision"=$4`,

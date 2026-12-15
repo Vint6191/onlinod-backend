@@ -40,18 +40,28 @@ async function publishRefreshWrite(tx, creatorId) {
 // Producers take this before creating or rebinding debt. Retirement and the
 // destructive worker take FOR UPDATE on the very same creator. Claims alone
 // grant no right to publish work after a change of lifecycle.
-async function lockRefreshCreator(db, creatorId, agencyId = null) {
+async function lockRefreshCreator(db, creatorId, agencyId = null, { tryPromotion = false } = {}) {
   if (!db?.creatorAccount?.findFirst) return true; // in-memory queue adapters
   if (typeof db.$queryRawUnsafe !== "function") {
     return Boolean(await db.creatorAccount.findFirst({ where: {
       id: creatorId, ...(agencyId ? { agencyId } : {}), deletedAt: null, agency: { deletedAt: null },
     }, select: { id: true } }));
   }
-  const rows = await db.$queryRawUnsafe(`
+  const liveCreator = `
     SELECT c.id FROM "CreatorAccount" c JOIN "Agency" a ON a.id=c."agencyId"
     WHERE c.id=$1 AND ($2::text IS NULL OR c."agencyId"=$2)
       AND c."deletedAt" IS NULL AND a."deletedAt" IS NULL
-    FOR KEY SHARE OF c`, creatorId, agencyId);
+    FOR KEY SHARE OF c`;
+  if (tryPromotion) {
+    // Never wait for Campaign while holding a weaker lifecycle lock. Its
+    // current owner may be entering retirement and requesting FOR UPDATE.
+    const key = require("./campaign-transaction-lock-service").campaignTransactionLockKey(creatorId);
+    const [owner] = await db.$queryRawUnsafe(`
+      SELECT pg_try_advisory_xact_lock(hashtext($3)) AS held
+      FROM (${liveCreator} SKIP LOCKED) AS eligible`, creatorId, agencyId, key);
+    return owner?.held === true;
+  }
+  const rows = await db.$queryRawUnsafe(liveCreator, creatorId, agencyId);
   return rows.length === 1;
 }
 
@@ -90,6 +100,7 @@ async function repairRetiredFanRefreshBatch({ db, cursor = "", limit = 100 }) {
       WHERE id>$1 AND "deletedAt" IS NOT NULL ORDER BY id LIMIT 1 FOR UPDATE`, after);
     if (!creator) return { cursor: after, processed: 0, done: true };
     const { id, agencyId } = creator;
+    await require("./campaign-transaction-lock-service").acquireCampaignTransactionLock(tx, id);
     const jobs = await tx.$executeRawUnsafe(`
       UPDATE "JobInstance" SET "status"='CANCELLED',"leaseUntil"=NULL,"leaseTokenHash"=NULL,
         "claimedAt"=NULL,"claimedByDeviceId"=NULL,"completedAt"=CURRENT_TIMESTAMP AT TIME ZONE 'UTC',

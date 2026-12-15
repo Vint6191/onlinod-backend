@@ -1,4 +1,5 @@
 "use strict";
+const { decimalUsdCents } = require("./currency-contract");
 const { runDbTransaction } = require("./db-transaction-service");
 
 
@@ -76,10 +77,8 @@ function strictDate(value) {
 function moneyCents(value) {
   if (typeof value !== "number" && typeof value !== "string") return null;
   if (typeof value === "string" && !/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)$/.test(value.trim())) return null;
-  const parsed = Number(value);
-  if (!Number.isFinite(parsed)) return null;
-  const cents = Math.round(parsed * 100);
-  return Number.isSafeInteger(cents) && Math.abs(cents) <= 2_147_483_647 ? cents : null;
+  const cents = decimalUsdCents(value);
+  return cents !== null && Math.abs(cents) <= 2_147_483_647 ? cents : null;
 }
 function sourceCents(value, raw) {
   if (value === undefined) return moneyCents(raw);

@@ -3,6 +3,17 @@
 const { scopeSql, scopeParams } = require("./home-scope-repository");
 const { runDbTransaction } = require("./db-transaction-service");
 const { dbAuthorityNow } = require("./db-time-authority-service");
+const { authorityTimeSql } = require("./fan-subscription-decision");
+
+// A published scan fixes membership, not visibility. For all SQL readers
+// r is the current relationship and i is a member of that same cohort.
+function relationshipJoinSql() {
+  return `JOIN "CreatorFanRelationshipCurrent" r
+    ON r."agencyId"=i."agencyId" AND r."creatorId"=i."creatorId" AND r."onlyFansUserId"=i."fanId"`;
+}
+function hiddenOnlineSql() {
+  return `(r."lastSeenAt" IS NULL AND ${authorityTimeSql("r", "lastSeenAt")} IS NOT NULL)`;
+}
 
 // Count metadata is committed with the published head. Do not COUNT subscriber
 // rows or expose the partially built next generation while it is scanning.
@@ -43,17 +54,25 @@ async function readCreatorAudience({ db, creatorId, now }) {
 // before the first source pass, so its default zero counts are not evidence of
 // an empty audience. Keep its control metadata and the head proof in one MVCC
 // snapshot; callers can join this read with rows/status in that same snapshot.
-async function readPublishedSubscriberDirectory({ db, agencyId, creatorId }) {
+async function readPublishedSubscriberDirectory({ db, agencyId, creatorId, countOnPage = false }) {
   return runDbTransaction(db, async tx => {
     const now = await dbAuthorityNow({ db: tx });
+    // Only the Automation screens need live visibility. The list gets both
+    // counters in its own filtered aggregate; Home stays head-only.
+    const hidden = countOnPage ? "" : `, CASE WHEN sr.id IS NOT NULL THEN (
+      SELECT COUNT(*) FROM "SubscriberScanItem" i ${relationshipJoinSql()}
+       WHERE i."runId"=sr.id AND i."creatorId"=c.id AND i."agencyId"=c."agencyId" AND ${hiddenOnlineSql()}
+    ) END AS current_hidden_count`;
     const [state, rows] = await Promise.all([
       tx.subscriberDirectoryState.findFirst({ where: { agencyId, creatorId } }),
-      tx.$queryRawUnsafe(`SELECT sr.id AS published_run_id, ${subscriberHeadColumns("$3")}
+      tx.$queryRawUnsafe(`SELECT sr.id AS published_run_id, ${subscriberHeadColumns("$3")}${hidden}
         FROM "CreatorAccount" c ${subscriberHeadJoins()}
         WHERE c.id=$1 AND c."agencyId"=$2 AND c."deletedAt" IS NULL`, creatorId, agencyId, now),
     ]);
     const published = Boolean(rows[0]?.published_run_id);
-    return { state: state || null, published, fresh: published && rows[0].subscribers_stale === false };
+    const projected = published && state && !countOnPage
+      ? { ...state, currentHiddenCount: count(rows[0].current_hidden_count) } : state;
+    return { state: projected || null, published, fresh: published && rows[0].subscribers_stale === false, serverNow: now };
   }, { isolationLevel: "RepeatableRead" });
 }
 async function readHomeAudience(input) {
@@ -68,4 +87,5 @@ async function readHomeAudience(input) {
     oldestPublishedAt:complete?iso(row?.oldest):null};
 }
 
-module.exports={subscriberHeadJoins,subscriberHeadColumns,readCreatorAudience,readHomeAudience,audienceFromRow,readPublishedSubscriberDirectory};
+module.exports={subscriberHeadJoins,subscriberHeadColumns,readCreatorAudience,readHomeAudience,audienceFromRow,readPublishedSubscriberDirectory,
+  relationshipJoinSql, hiddenOnlineSql};

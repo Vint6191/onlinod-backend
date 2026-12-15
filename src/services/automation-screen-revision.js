@@ -152,7 +152,7 @@ async function observeAutomationScreen(db, agencyId, creatorId, p, userId, {lock
     return subscriberScreen(creatorId, state, active || latest, job);
   }
   if (family === "hidden") {
-    const row = await db.hiddenOnlineUser.findUnique({ where:{creatorId_fanId:{creatorId,fanId:input.fanId}},
+    const row = await db.hiddenOnlineUser.findUnique({ where:{creatorId_fanId:{creatorId,fanId:input.fanId},agencyId},
       select:{status:true,updatedAt:true} });
     return hiddenScreen(creatorId, state, input.fanId, row?.status, row?.updatedAt);
   }

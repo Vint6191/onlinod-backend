@@ -2,7 +2,7 @@
 const { parseFanDate: dateOrNull } = require("./fan-date");
 const { performance } = require("node:perf_hooks");
 const { runDbTransaction } = require("./db-transaction-service");
-const { readPublishedSubscriberDirectory } = require("./published-subscriber-summary");
+const { readPublishedSubscriberDirectory, subscriberHeadJoins, relationshipJoinSql, hiddenOnlineSql } = require("./published-subscriber-summary");
 
 
 const crypto = require("node:crypto");
@@ -620,13 +620,16 @@ function normalizeChunkItem(item, {
     lastSeenAt: "lastSeenAt",
   };
   const relationshipFieldValid = {
-    subscriptionType: value => typeof value === "string",
+    subscriptionType: value => typeof value === "string" && value.trim().length <= 100,
     fanSubscriptionExpiresAt: validDateField,
     creatorFollowExpiresAt: validDateField,
     lastSeenAt: validDateField,
     subscribePriceCents: validCentsField,
   };
   const observedRelationshipFields = Object.entries(relationshipInputToCanonical)
+    // An older producer sent {lastSeenAt:null,lastSeenIsNull:false} for
+    // malformed blank input. It is not an observation of hidden presence.
+    .filter(([field]) => field !== "lastSeenAt" || raw.lastSeenAt !== null || raw.lastSeenIsNull !== false)
     .filter(([inputField]) => fieldObserved(inputField, relationshipFieldValid[inputField] || (value => typeof value === "boolean")))
     .map(([, canonicalField]) => canonicalField);
   const observedIdentityFields = [
@@ -663,7 +666,8 @@ function normalizeChunkItem(item, {
     isActive: boolOrNull(raw.isActive),
     subscribedOn: boolOrNull(raw.subscribedOn),
     subscribedBy: boolOrNull(raw.subscribedBy),
-    subscriptionType: textField(raw.subscriptionType ?? raw.type, 80),
+    subscriptionType: relationshipFieldValid.subscriptionType(raw.subscriptionType)
+      ? textField(raw.subscriptionType, 100) : null,
     fanSubscribesToCreator: boolOrNull(raw.fanSubscribesToCreator),
     fanSubscriptionActive: boolOrNull(raw.fanSubscriptionActive),
     fanSubscriptionExpiresAt: dateField(raw.fanSubscriptionExpiresAt),
@@ -1948,6 +1952,75 @@ async function getSubscriberDirectoryStatus({ agencyId, creatorId, db = prisma }
   }, { isolationLevel: "RepeatableRead" });
 }
 
+async function presentHiddenItems(tx, agencyId, creatorId, state, rawItems, serverNow) {
+  const currentRows = await readFanCurrent(tx, {
+    agencyId, creatorId, onlyFansUserIds: rawItems.map((item) => item.fanId).filter(Boolean),
+  });
+  const currentByFan = new Map(currentRows.map((row) => [String(row.onlyFansUserId), row]));
+  const { hiddenScreen } = require("./automation-screen-revision");
+  const { presentRelationship } = require("./fan-subscription-decision");
+  return rawItems.map((item) => {
+    const canonical = currentByFan.get(String(item.fanId || ''));
+    const current = canonical && { ...canonical, relationship: presentRelationship(canonical.relationship, serverNow) };
+    return {
+      ...item,
+      expectedRevision: hiddenScreen(creatorId, state, item.fanId, item.status, item.statusUpdatedAt).revision,
+      platformIdentity: current?.platformIdentity || null,
+      relationship: current?.relationship || null,
+      value: current?.value || null,
+      username: current?.platformIdentity?.username ?? item.username ?? null,
+      name: current?.platformIdentity?.platformDisplayName ?? item.name ?? null,
+      avatarUrl: current?.platformIdentity?.avatarUrl ?? item.avatarUrl ?? null,
+      totalSpentCents: current?.value?.availability === 'AVAILABLE'
+        ? current.value.platformReportedTotalSpendCents
+        : null,
+      platformReportedTotalSpendCents: current?.value?.platformReportedTotalSpendCents ?? null,
+      valueAvailability: current?.value?.availability ?? 'NOT_FETCHED',
+      // Legacy flat aliases are response-time derivations of canonical current.
+      canReceiveChatMessage: current?.relationship?.canReceiveChatMessage ?? null,
+      isActive: current?.relationship?.fanSubscriptionActive ?? null,
+      subscribedOn: current?.relationship?.fanSubscribesToCreator ?? null,
+      subscribedBy: current?.relationship?.creatorFollowsFan ?? null,
+      subscriptionType: current?.relationship?.fanSubscriptionType ?? null,
+      lastSeenAt: current?.relationship?.lastSeenAt ?? null,
+      metadata: object(item.metadata),
+    };
+  });
+}
+
+// Overrides survive scan replacement. This read deliberately has no cohort
+// predicate. It cannot be used as the input to a hidden-online send.
+async function listHiddenOverrides({ tx, agencyId, creatorId, search, offset, limit, sort }) {
+  const { state, published, serverNow } = await readPublishedSubscriberDirectory({ db: tx, agencyId, creatorId });
+  const query = (clean(search, 160) || "").replace(/[\\%_]/g, "\\$&");
+  const take = integer(limit, 100, 1, MAX_HIDDEN_LIST_LIMIT);
+  const skip = integer(offset, 0, 0, 10_000_000);
+  const order = sort === "name"
+    ? 'COALESCE(f."displayName", h."name", f."username", h."username", h."fanId") ASC, h."fanId" ASC'
+    : sort === "recent"
+      ? 'h."lastSignalAt" DESC NULLS LAST, h."fanId" ASC'
+      : `CASE WHEN v."availability"='AVAILABLE' THEN v."totalNetCents" END DESC NULLS LAST,
+         h."lastSignalAt" DESC NULLS LAST, h."fanId" ASC`;
+  const from = `FROM "HiddenOnlineUser" h
+    JOIN "CreatorAccount" c ON c.id=h."creatorId" AND c."agencyId"=h."agencyId" AND c."deletedAt" IS NULL
+    LEFT JOIN "CreatorFan" f ON f."agencyId"=$1 AND f."creatorId"=$2 AND f."onlyFansUserId"=h."fanId"
+    LEFT JOIN "CreatorFanValueCurrent" v ON v."agencyId"=$1 AND v."creatorId"=$2 AND v."fanId"=f.id
+    WHERE h."agencyId"=$1 AND h."creatorId"=$2 AND h.status IN ('ignored','blocked')
+      AND ($3='' OR h."fanId" ILIKE ('%'||$3||'%')
+        OR COALESCE(f.username,h.username,'') ILIKE ('%'||$3||'%')
+        OR COALESCE(f."displayName",h.name,'') ILIKE ('%'||$3||'%'))`;
+  const [rows, totals] = await Promise.all([
+    tx.$queryRawUnsafe(`SELECT h."fanId", h."dialogId", h.username, h.name, h.status,
+      h."lastSignalAt" AS "observedAt", NULL::boolean AS "lastSeenIsNull", h."updatedAt" AS "statusUpdatedAt"
+      ${from} ORDER BY ${order} LIMIT $4 OFFSET $5`, agencyId, creatorId, query, take, skip),
+    tx.$queryRawUnsafe(`SELECT COUNT(*) AS count ${from}`, agencyId, creatorId, query),
+  ]);
+  const items = await presentHiddenItems(tx, agencyId, creatorId, state, rows, serverNow);
+  const count = asNumber(totals[0].count);
+  return { ok: true, creatorId, published, state, items, count, offset: skip,
+    nextOffset: skip + items.length, hasMore: skip + items.length < count };
+}
+
 async function listHiddenOnline({
   db = prisma,
   agencyId,
@@ -1959,7 +2032,8 @@ async function listHiddenOnline({
   sort = "spent_desc",
 }) {
   return runDbTransaction(db, async tx => {
-    const { state, published } = await readPublishedSubscriberDirectory({ db: tx, agencyId, creatorId });
+    if (status === "exclusions") return listHiddenOverrides({ tx, agencyId, creatorId, search, offset, limit, sort });
+    const { state, published, serverNow } = await readPublishedSubscriberDirectory({ db: tx, agencyId, creatorId, countOnPage: true });
     if (!published)
       return { ok: true, creatorId, items: [], count: 0, offset: 0, nextOffset: 0, hasMore: false, state, published: false };
 
@@ -1982,15 +2056,16 @@ async function listHiddenOnline({
     // identity and value returned below. The snapshot owns cohort membership only.
     const baseSql = `
       FROM "SubscriberScanItem" i
+      ${relationshipJoinSql()}
       LEFT JOIN "CreatorFan" f
         ON f."agencyId" = $2 AND f."creatorId" = $3 AND f."onlyFansUserId" = i."fanId"
       LEFT JOIN "CreatorFanValueCurrent" v
         ON v."agencyId" = $2 AND v."creatorId" = $3 AND v."fanId" = f."id"
       LEFT JOIN "HiddenOnlineUser" h
         ON h."agencyId" = $2 AND h."creatorId" = $3 AND h."fanId" = i."fanId"
-      WHERE i."runId" = $1
-        AND i."lastSeenIsNull" = true
-        AND ($4 = 'all' OR (CASE WHEN h."status" IN ('ignored', 'blocked') THEN h."status" ELSE 'active' END) = $4)
+      WHERE i."runId" = $1 AND i."agencyId" = $2 AND i."creatorId" = $3
+        AND ${hiddenOnlineSql()}`;
+    const filterSql = `($4 = 'all' OR (CASE WHEN h."status" IN ('ignored', 'blocked') THEN h."status" ELSE 'active' END) = $4)
         AND (
           $5 = '' OR i."fanId" ILIKE ('%' || $5 || '%')
           OR COALESCE(f."username", i."username", '') ILIKE ('%' || $5 || '%')
@@ -2002,13 +2077,13 @@ async function listHiddenOnline({
         `
         SELECT
           i."fanId", i."dialogId", i."username", i."name", i."avatarUrl",
-          i."totalSpentCents", i."lastSeenAt", i."lastSeenIsNull",
+          i."totalSpentCents", r."lastSeenAt", TRUE AS "lastSeenIsNull",
           i."canReceiveChatMessage", i."isActive", i."subscribedOn", i."subscribedBy",
           i."subscriptionType", i."observedAt",
           (CASE WHEN h."status" IN ('ignored', 'blocked') THEN h."status" ELSE 'active' END) AS "status",
           (COALESCE(i."metadata", '{}'::jsonb) || COALESCE(h."metadata", '{}'::jsonb)) AS "metadata",
           h."updatedAt" AS "statusUpdatedAt"
-        ${baseSql}
+        ${baseSql} AND ${filterSql}
         ORDER BY ${orderSql}
         LIMIT $6 OFFSET $7
       `,
@@ -2021,7 +2096,7 @@ async function listHiddenOnline({
         skip
       ),
       tx.$queryRawUnsafe(
-        `SELECT COUNT(*)::bigint AS count ${baseSql}`,
+        `SELECT COUNT(*) FILTER (WHERE ${filterSql}) AS count, COUNT(*) AS "currentHiddenCount" ${baseSql}`,
         state.currentRunId,
         agencyId,
         creatorId,
@@ -2032,38 +2107,8 @@ async function listHiddenOnline({
 
     const count = asNumber(countRows?.[0]?.count);
     const rawItems = Array.isArray(rows) ? rows : [];
-    const currentRows = await readFanCurrent(tx, {
-      agencyId, creatorId, onlyFansUserIds: rawItems.map((item) => item.fanId).filter(Boolean),
-    });
-    const currentByFan = new Map(currentRows.map((row) => [String(row.onlyFansUserId), row]));
-    const { hiddenScreen, bumpsScreen } = require("./automation-screen-revision");
-    const items = rawItems.map((item) => {
-      const current = currentByFan.get(String(item.fanId || '')) || null;
-      return {
-        ...item,
-        expectedRevision: hiddenScreen(creatorId, state, item.fanId, item.status, item.statusUpdatedAt).revision,
-        platformIdentity: current?.platformIdentity || null,
-        relationship: current?.relationship || null,
-        value: current?.value || null,
-        username: current?.platformIdentity?.username ?? item.username ?? null,
-        name: current?.platformIdentity?.platformDisplayName ?? item.name ?? null,
-        avatarUrl: current?.platformIdentity?.avatarUrl ?? item.avatarUrl ?? null,
-        totalSpentCents: current?.value?.availability === 'AVAILABLE'
-          ? current.value.platformReportedTotalSpendCents
-          : null,
-        platformReportedTotalSpendCents: current?.value?.platformReportedTotalSpendCents ?? null,
-        valueAvailability: current?.value?.availability ?? 'NOT_FETCHED',
-        // Legacy flat aliases are response-time derivations of canonical current.
-        // lastSeenIsNull remains immutable snapshot/cohort evidence.
-        canReceiveChatMessage: current?.relationship?.canReceiveChatMessage ?? null,
-        isActive: current?.relationship?.fanSubscriptionActive ?? null,
-        subscribedOn: current?.relationship?.fanSubscribesToCreator ?? null,
-        subscribedBy: current?.relationship?.creatorFollowsFan ?? null,
-        subscriptionType: current?.relationship?.fanSubscriptionType ?? null,
-        lastSeenAt: current?.relationship?.lastSeenAt ?? null,
-        metadata: object(item.metadata),
-      };
-    });
+    const items = await presentHiddenItems(tx, agencyId, creatorId, state, rawItems, serverNow);
+    const { bumpsScreen } = require("./automation-screen-revision");
     return {
       ok: true,
       creatorId,
@@ -2073,13 +2118,16 @@ async function listHiddenOnline({
       offset: skip,
       nextOffset: skip + items.length,
       hasMore: skip + items.length < count,
-      state,
+      state: { ...state, currentHiddenCount: asNumber(countRows[0].currentHiddenCount) },
       published,
     };
   }, { isolationLevel: "RepeatableRead" });
 }
 
 async function setHiddenOnlineStatus({ agencyId, creatorId, fanId, status, db = prisma }) {
+  if (!["active", "ignored", "blocked"].includes(status)) {
+    throw Object.assign(new Error("Invalid hidden status"), { code: "VALIDATION_ERROR", status: 400 });
+  }
   const normalizedStatus = normalizeStatus(status);
   return runWithAutomationWriteCommitFence({
     db,
@@ -2089,19 +2137,45 @@ async function setHiddenOnlineStatus({ agencyId, creatorId, fanId, status, db = 
       // Canonical lock order matches Subscriber publication:
       // Agency automation fence -> creator publication lock -> current rows.
       await lockSubscriberPublicationCreator(tx, agencyId, creatorId);
+      const previous = await tx.hiddenOnlineUser.findFirst({
+        where: { agencyId, creatorId, fanId },
+        select: { id: true, status: true, updatedAt: true, metadata: true },
+      });
+      const now = await dbAuthorityNow({ db: tx });
+      const changedAt = now.toISOString();
+      // The transport binds the row status and timestamp. Keep that stamp
+      // advancing even through an A -> B -> A within a database millisecond.
+      const updatedAt = previous && previous.updatedAt >= now ? new Date(previous.updatedAt.getTime() + 1) : now;
+      if (normalizedStatus === "active") {
+        if (!previous || !["ignored", "blocked"].includes(previous.status)) {
+          throw Object.assign(new Error("Hidden online exclusion not found"), { code: "HIDDEN_ONLINE_NOT_FOUND", status: 404 });
+        }
+        const changed = await tx.hiddenOnlineUser.updateMany({
+          where: { id: previous.id, agencyId, creatorId, fanId, status: previous.status, updatedAt: previous.updatedAt },
+          data: { status: "active", updatedAt, metadata: { ...object(previous.metadata), statusChangedAt: changedAt } },
+        });
+        if (changed.count !== 1) throw Object.assign(new Error("Exclusion changed"), { code: "OPERATION_VERSION_CONFLICT", status: 409 });
+        return { ok: true, creatorId, fanId, status: "active" };
+      }
       const state = await tx.subscriberDirectoryState.findFirst({ where: { agencyId, creatorId } });
       if (!state?.currentRunId) {
         throw Object.assign(new Error("Subscriber snapshot is not ready"), { code: "SUBSCRIBER_SNAPSHOT_NOT_READY" });
       }
-      const item = await tx.subscriberScanItem.findUnique({
-        where: { runId_fanId: { runId: state.currentRunId, fanId } },
-      });
-      if (!item || !item.lastSeenIsNull) {
+      // The selected fan must still belong to the published cohort and
+      // have a confirmed hidden status. Keep that fact stable until commit.
+      const [item] = await tx.$queryRawUnsafe(`
+        SELECT i."dialogId", i."username", i."name", i."totalSpentCents", i."observedAt"
+          FROM "CreatorAccount" c ${subscriberHeadJoins()}
+          JOIN "SubscriberScanItem" i ON i."runId"=sr.id AND i."agencyId"=c."agencyId" AND i."creatorId"=c.id
+          ${relationshipJoinSql()}
+         WHERE c."agencyId"=$1 AND c.id=$2 AND c."deletedAt" IS NULL
+           AND i."runId"=$3 AND i."fanId"=$4 AND ${hiddenOnlineSql()}
+         FOR SHARE OF r`, agencyId, creatorId, state.currentRunId, fanId);
+      if (!item) {
         throw Object.assign(new Error("Hidden online candidate not found"), { code: "HIDDEN_ONLINE_NOT_FOUND" });
       }
-      const changedAt = new Date().toISOString();
       const row = await tx.hiddenOnlineUser.upsert({
-        where: { creatorId_fanId: { creatorId, fanId } },
+        where: { creatorId_fanId: { creatorId, fanId }, agencyId },
         create: {
           agencyId,
           creatorId,
@@ -2110,7 +2184,7 @@ async function setHiddenOnlineStatus({ agencyId, creatorId, fanId, status, db = 
           username: item.username,
           name: item.name,
           totalSpentCents: item.totalSpentCents,
-          status: normalizedStatus,
+          status: normalizedStatus, updatedAt,
           signals: ["lastSeen:null"],
           metadata: {
             source: "subscriber_directory",
@@ -2124,7 +2198,7 @@ async function setHiddenOnlineStatus({ agencyId, creatorId, fanId, status, db = 
           username: item.username,
           name: item.name,
           totalSpentCents: item.totalSpentCents,
-          status: normalizedStatus,
+          status: normalizedStatus, updatedAt,
           metadata: {
             source: "subscriber_directory",
             scanRunId: state.currentRunId,
@@ -2133,8 +2207,6 @@ async function setHiddenOnlineStatus({ agencyId, creatorId, fanId, status, db = 
           lastSignalAt: item.observedAt,
         },
       });
-      // The database trigger projects ignored/blocked to AutomationBumpFanState
-      // in this same transaction. HiddenOnlineUser is the only status authority.
       return { ok: true, creatorId, fanId, status: row.status, item: row };
     },
   });
