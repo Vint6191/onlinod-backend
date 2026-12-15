@@ -1,4 +1,6 @@
 "use strict";
+
+const { confirmedValueAt, confirmedValueTimeSql } = require("./fan-value-field-authority");
 const { runDbTransaction } = require("./db-transaction-service");
 
 
@@ -160,7 +162,7 @@ async function healExistingCanonicalCampaignDebt({ db, creatorId, now = null, li
       ORDER BY d."id" LIMIT $2 FOR UPDATE OF d SKIP LOCKED
     )
     SELECT d."id", d."onlyFansUserId",
-      (v."fetchedAt">=d."requestedFreshnessCutoffAt" AND v."fetchedAt"<=$3) AS fresh
+      (${confirmedValueTimeSql()} BETWEEN d."requestedFreshnessCutoffAt" AND $3) AS fresh
     FROM page d
     LEFT JOIN "CreatorFan" f
       ON f."creatorId" = d."creatorId"
@@ -545,21 +547,22 @@ async function reconcileCampaignFanRefreshDemandsFromCanonicalObservationsSetBas
              d."requestedRevision",
              d."creatorId",
              d."onlyFansUserId",
-             v."fetchedAt" AS "observedAt",
+             proof."at" AS "observedAt",
              CASE WHEN UPPER(COALESCE(v."availability", '')) = 'AVAILABLE' THEN 'SUCCEEDED' ELSE 'UNAVAILABLE' END AS "outcome"
       FROM "CreatorFanRefreshDemand" d
       JOIN "CreatorFan" f
         ON f."creatorId" = d."creatorId" AND f."onlyFansUserId" = d."onlyFansUserId"
       JOIN "CreatorFanValueCurrent" v
         ON v."creatorId" = f."creatorId" AND v."fanId" = f."id"
+      CROSS JOIN LATERAL (SELECT ${confirmedValueTimeSql()} AS "at" OFFSET 0) proof
       WHERE d."creatorId" = $1
         AND d."onlyFansUserId" = ANY($2::text[])
         AND d."status" IN ('QUEUED', 'FAILED')
         AND d."satisfiedRevision" < d."requestedRevision"
         AND v."availability" IN ('AVAILABLE', 'UNAVAILABLE')
         AND (v."availability" = 'UNAVAILABLE' OR v."totalNetCents" IS NOT NULL)
-        AND v."fetchedAt" >= d."requestedFreshnessCutoffAt"
-        AND v."fetchedAt" <= $4
+        AND proof."at" >= d."requestedFreshnessCutoffAt"
+        AND proof."at" <= $4
       ORDER BY d."id"
       FOR UPDATE OF d
     ), demand_update AS (
@@ -777,17 +780,18 @@ async function reconcileCampaignFanRefreshDemandsFromCanonicalObservations({ db,
   if (!demands.length) return { healed: 0, reason: "no_open_demands" };
   const fans = await db.creatorFan.findMany({
     where: { creatorId: scopedCreatorId, onlyFansUserId: { in: demands.map((row) => row.onlyFansUserId) } },
-    include: { valueCurrent: true },
+    include: { valueCurrent: true, fieldIssueState: true },
   });
-  const currentByFan = new Map((fans || []).map((fan) => [String(fan.onlyFansUserId), fan.valueCurrent || null]));
+  const currentByFan = new Map((fans || []).map((fan) => [String(fan.onlyFansUserId), fan]));
   const effectiveNow = asDate(now) || await dbAuthorityNow({ db, fallbackNow: new Date() });
   let healed = 0;
   for (const demand of demands) {
     const requestedRevision = Math.max(1, Number(demand.requestedRevision || 1));
     const satisfiedRevision = Math.max(0, Number(demand.satisfiedRevision || 0));
     if (satisfiedRevision >= requestedRevision) continue;
-    const value = currentByFan.get(String(demand.onlyFansUserId));
-    const observedAt = asDate(value?.valueObservedAt);
+    const fan = currentByFan.get(String(demand.onlyFansUserId));
+    const value = fan?.valueCurrent;
+    const observedAt = confirmedValueAt(value, fan?.fieldIssueState);
     if (!observedAt || !campaignFanRefreshIsFresh(observedAt, demand.requestedFreshnessCutoffAt, effectiveNow)) continue;
     if (!["AVAILABLE", "UNAVAILABLE"].includes(String(value?.availability || "").toUpperCase())) continue;
     if (String(value?.availability || "").toUpperCase() === "AVAILABLE" && value?.platformReportedTotalSpendCents == null && value?.totalNetCents == null) continue;
@@ -2103,9 +2107,9 @@ async function recordCampaignFanRefreshChunk({ db, job, chunkResult, applied: pr
 
   const fans = await db.creatorFan.findMany({
     where: { creatorId: job.creatorId, onlyFansUserId: { in: ids } },
-    include: { valueCurrent: true },
+    include: { valueCurrent: true, fieldIssueState: true },
   });
-  const currentByFan = new Map((fans || []).map((fan) => [String(fan.onlyFansUserId), fan.valueCurrent || null]));
+  const currentByFan = new Map((fans || []).map((fan) => [String(fan.onlyFansUserId), fan]));
   await lockDemandRowsByRefreshJob(db, job.id, creatorId);
   const demands = await db.creatorFanRefreshDemand.findMany({
     where: { creatorId: job.creatorId, onlyFansUserId: { in: ids }, activeRefreshJobId: job.id },
@@ -2114,8 +2118,9 @@ async function recordCampaignFanRefreshChunk({ db, job, chunkResult, applied: pr
   let applied = 0;
   for (const demand of demands) {
     if (!ownsActiveAttempt(demand, job)) continue;
-    const value = currentByFan.get(String(demand.onlyFansUserId));
-    const observedAt = asDate(value?.valueObservedAt);
+    const fan = currentByFan.get(String(demand.onlyFansUserId));
+    const value = fan?.valueCurrent;
+    const observedAt = confirmedValueAt(value, fan?.fieldIssueState);
     if (!observedAt || !campaignFanRefreshIsFresh(observedAt, demand.requestedFreshnessCutoffAt, now)) continue;
     if (!["AVAILABLE", "UNAVAILABLE"].includes(String(value?.availability || "").toUpperCase())) continue;
     if (String(value?.availability || "").toUpperCase() === "AVAILABLE" && value?.platformReportedTotalSpendCents == null && value?.totalNetCents == null) continue;

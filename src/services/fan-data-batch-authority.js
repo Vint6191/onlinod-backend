@@ -2,6 +2,8 @@
 const { isDeepStrictEqual } = require("node:util");
 const { targetsFor } = require("./fan-refresh-targets");
 const { activeTypeDecision } = require("./follow-back-rules");
+const { parseFanDate } = require("./fan-date");
+const { confirmedValueAt, hasConflict, fieldAuthority, TOTAL } = require("./fan-value-field-authority");
 const MAX_BATCH = 20;
 function fail(code, message = code) { throw Object.assign(new Error(message), { code, status: 409 }); }
 function state(value) { const row = value && typeof value === "object" ? value : {}; return row.driverPhase ? row.jobContinuation || {} : row; }
@@ -22,19 +24,27 @@ function compatibleFieldsSatisfied(fan, fields, cutoff, now, isFresh, params = {
   if (!cutoff || !Number.isFinite(+new Date(cutoff)) || !fields.length) return false;
   const freshVersion = value => typeof value === "string" && isFresh(value.split("|")[0], cutoff, now);
   const value = fan?.valueCurrent, relationship = fan?.relationshipCurrent;
-  const knownValue = () => ["AVAILABLE", "UNAVAILABLE"].includes(value?.availability)
-    && isFresh(value.valueObservedAt ?? value.fetchedAt, cutoff, now)
-    && (value.availability === "UNAVAILABLE" || value.platformReportedTotalSpendCents != null || value.totalNetCents != null);
+  const knownValue = () => {
+    const at = confirmedValueAt(value, fan?.fieldIssueState);
+    return Boolean(at && isFresh(at, cutoff, now));
+  };
+  const identityKnown = field => {
+    const canonical = field === "displayName" ? "platformDisplayName" : field;
+    const fact = fan?.[canonical === "platformDisplayName" ? "displayName" : field];
+    return !hasConflict(fan?.fieldIssueState, canonical) && freshVersion(fan?.[IDENTITY_FIELDS[field]])
+      && typeof fact === "string" && Boolean(fact.trim());
+  };
   const relationshipKnown = field => {
-    if (!freshVersion(relationship?.[`${field}AuthorityVersion`])) return false;
+    if (hasConflict(fan?.fieldIssueState, field) || !freshVersion(relationship?.[`${field}AuthorityVersion`])) return false;
     const fact = relationship[field];
-    // A dated explicit null may mean hidden presence or no expiration.
-    if (["lastSeenAt", "creatorFollowExpiresAt", "fanSubscriptionExpiresAt"].includes(field)) return true;
+    // A dated null is a supported hidden-presence marker only.
+    if (field === "lastSeenAt" && fact === null) return true;
+    if (["lastSeenAt", "creatorFollowExpiresAt", "fanSubscriptionExpiresAt"].includes(field)) return Boolean(parseFanDate(fact));
     if (field === "fanSubscriptionActive" && require("./fan-audience-budget").applies(params, { refreshFields:fields })) {
       const decision = require("./fan-subscription-decision").resolveSubscription(relationship, now);
       return decision.active !== null && decision.active === fact;
     }
-    if (field === "subscribePriceCents") return Number.isSafeInteger(fact) && fact >= 0;
+    if (field === "subscribePriceCents") return Number.isSafeInteger(fact) && fact >= 0 && fact <= 2147483647;
     if (field === "fanSubscriptionType")
       return !activeTypeDecision(fact, { paidSubscribers: true, freeSubscribers: false }).refreshRequired;
     if (field === "creatorFollowsFan" && (params.relationshipRecheckVersion === 1 || (params.sourceDeliveryId && params.effectCausalUpperAt)))
@@ -42,13 +52,16 @@ function compatibleFieldsSatisfied(fan, fields, cutoff, now, isFresh, params = {
     return typeof fact === "boolean";
   };
   return fields.every(field => {
-    if (field === "value") return knownValue();
-    if (field === "identity") return ["usernameAuthorityVersion", "displayNameAuthorityVersion", "avatarAuthorityVersion", "headerAuthorityVersion"].every(key => freshVersion(fan?.[key]));
+    if (field === "value" || field === TOTAL) return knownValue();
+    if (hasConflict(fan?.fieldIssueState, field)) return false;
+    if (field === "identity") return ["username", "displayName", "avatarUrl", "headerUrl"].every(identityKnown);
     if (field === "relationship") return RELATIONSHIP_FIELDS.every(relationshipKnown);
-    if (IDENTITY_FIELDS[field]) return freshVersion(fan?.[IDENTITY_FIELDS[field]]);
+    if (Object.hasOwn(IDENTITY_FIELDS, field)) return identityKnown(field);
     if (RELATIONSHIP_FIELDS.includes(field)) return relationshipKnown(field);
-    if (VALUE_FIELDS.includes(field)) return freshVersion(value?.[`${field}AuthorityVersion`])
-      || (field === "platformReportedTotalSpendCents" && knownValue());
+    if (VALUE_FIELDS.includes(field)) {
+      const at = fieldAuthority(value?.[`${field}AuthorityVersion`])?.observedAt;
+      return Boolean(at && value[field] != null && isFresh(at, cutoff, now));
+    }
     return false;
   });
 }
@@ -75,7 +88,7 @@ async function recheckFanDataBatchDemand({ db, job, batch, now = new Date() }) {
   });
   const demands = Number(job.params?.campaignRefreshQueueVersion || 0) >= 1
     ? await db.creatorFanRefreshDemand.findMany({ where: { creatorId: job.creatorId, onlyFansUserId: { in: checked.fanIds } }, take: MAX_BATCH }) : [];
-  const fans = await db.creatorFan.findMany({ where: { creatorId: job.creatorId, onlyFansUserId: { in: checked.fanIds } }, include: { valueCurrent: true, relationshipCurrent: true }, take: MAX_BATCH });
+  const fans = await db.creatorFan.findMany({ where: { creatorId: job.creatorId, onlyFansUserId: { in: checked.fanIds } }, include: { valueCurrent: true, relationshipCurrent: true, fieldIssueState: true }, take: MAX_BATCH });
   const byId = new Map(fans.map(fan => [String(fan.onlyFansUserId), fan]));
   const demandById = new Map(demands.map(row => [String(row.onlyFansUserId), row]));
   const reusedFanIds = [], reusedUnavailableFanIds = [], readFanIds = [];
@@ -86,7 +99,7 @@ async function recheckFanDataBatchDemand({ db, job, batch, now = new Date() }) {
     // but a value timestamp cannot certify a relationship/identity field. Each
     // requested field must have server-owned authority after this job's request.
     const { refreshFields: explicitFields, attempt } = target(fanId);
-    const observed = value?.valueObservedAt ?? value?.fetchedAt;
+    const observed = confirmedValueAt(value, fan?.fieldIssueState);
     const matchingDemand = demand && (job.params.campaignRefreshAttempts == null
       ? (demand.activeRefreshJobId === job.id && demand.activeRefreshRevision === demand.requestedRevision)
         || (!demand.activeRefreshJobId && ["COMPLETE", "UNAVAILABLE"].includes(demand.status)

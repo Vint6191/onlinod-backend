@@ -1,4 +1,7 @@
 "use strict";
+const { mergeClaimers, identityFields, FAN_MONEY_FIELDS } = require("./campaign-fan-page");
+const { normalizeFanMoney, sanitizeFieldIssues, foreignCurrency, TOTAL } = require("./fan-field-merge");
+const { confirmedValueAt } = require("./fan-value-field-authority");
 const directoryCounts = require("./campaign-directory-count-authority");
 const boundedFrontiers = require("./campaign-bounded-frontier-service");
 const fairPages = require("./campaign-fair-pages-service");
@@ -14,7 +17,7 @@ const crypto = require("node:crypto");
 const prisma = require("../prisma");
 const { parseStrictIsoDateTime } = require("./strict-date-time");
 const { upsertLocalMessageCoverage } = require("./creator-analytics-projection-service");
-const { projectFanIdentity, projectFanObservationBatch } = require("./fan-data-authority-service");
+const { projectFanObservationBatch } = require("./fan-data-authority-service");
 const { displayRangeBounds, scanContractFromJob } = require("./analytics-range-contract");
 const {
   collectionCommand, COLLECTOR_TYPES, acceptCampaignGeneration, completeCampaignCollection,
@@ -67,11 +70,6 @@ function integer(value, max = 2_147_483_647) {
 }
 function cents(value) {
   return integer(value);
-}
-function safeBigIntCents(value) {
-  if (value === null || value === undefined || value === "" || typeof value === "boolean") return null;
-  const n = Number(value);
-  return Number.isSafeInteger(n) && n >= 0 ? BigInt(n) : null;
 }
 function strictDate(value) {
   return parseStrictIsoDateTime(value);
@@ -280,10 +278,14 @@ async function projectCampaignMembershipBatch(tx, {
         FROM annotated AS a
         WHERE a."newerGeneration" = false
         ON CONFLICT ("campaignId", "fanId") DO UPDATE SET
-          "externalClaimerId" = COALESCE(EXCLUDED."externalClaimerId", "CreatorCampaignFan"."externalClaimerId"),
-          "claimerUsernameAtEvent" = EXCLUDED."claimerUsernameAtEvent",
-          "claimerDisplayNameAtEvent" = EXCLUDED."claimerDisplayNameAtEvent",
-          "claimerAvatarUrlAtEvent" = EXCLUDED."claimerAvatarUrlAtEvent",
+          "externalClaimerId" = CASE
+            WHEN "CreatorCampaignFan"."attributedAt" IS NOT NULL
+              AND (EXCLUDED."attributedAt" IS NULL OR EXCLUDED."attributedAt" > "CreatorCampaignFan"."attributedAt")
+            THEN "CreatorCampaignFan"."externalClaimerId"
+            ELSE COALESCE(EXCLUDED."externalClaimerId", "CreatorCampaignFan"."externalClaimerId") END,
+          "claimerUsernameAtEvent" = COALESCE(EXCLUDED."claimerUsernameAtEvent", "CreatorCampaignFan"."claimerUsernameAtEvent"),
+          "claimerDisplayNameAtEvent" = COALESCE(EXCLUDED."claimerDisplayNameAtEvent", "CreatorCampaignFan"."claimerDisplayNameAtEvent"),
+          "claimerAvatarUrlAtEvent" = COALESCE(EXCLUDED."claimerAvatarUrlAtEvent", "CreatorCampaignFan"."claimerAvatarUrlAtEvent"),
           "attributedAt" = CASE
             WHEN "CreatorCampaignFan"."attributedAt" IS NULL THEN EXCLUDED."attributedAt"
             WHEN EXCLUDED."attributedAt" IS NULL THEN "CreatorCampaignFan"."attributedAt"
@@ -393,7 +395,10 @@ async function inTransaction(db, callback) {
 
 async function beginBatch(tx, { job, agencyId, creatorId, deviceId, idempotencyKey, dataType, rangeFrom, rangeTo, sourceTimezone = "UTC", collectorVersion, schemaVersion, payload, existingBatch = undefined }) {
   const payloadChecksum = checksum(payload);
-  const existing = existingBatch === undefined ? await tx.analyticsIngestBatch.findUnique({ where: { idempotencyKey } }) : existingBatch;
+  const existing = existingBatch === undefined ? await tx.analyticsIngestBatch.findUnique({
+    where: { idempotencyKey },
+    ...(dataType === "CAMPAIGNS" ? { include: { fanFieldReceipt: true } } : {}),
+  }) : existingBatch;
   if (existing) {
     if (existing.payloadChecksum !== payloadChecksum) {
       throw new Error(`Analytics idempotency conflict for ${idempotencyKey}`);
@@ -429,6 +434,7 @@ async function finishBatch(tx, batchId, counts, status = "COMMITTED", errorCode 
     where: { id: batchId },
     data: {
       status,
+      ...(counts.fanFieldReceipt ? { fanFieldReceipt: { create: { receipt: counts.fanFieldReceipt } } } : {}),
       receivedRows: counts.received || 0,
       insertedRows: counts.inserted || 0,
       updatedRows: counts.updated || 0,
@@ -884,7 +890,12 @@ function campaignSourceId(value, max = 220) {
   // invented identities, and an unsafe number has already lost its exact ID.
   if (typeof value !== "string" && !(typeof value === "number" && Number.isSafeInteger(value) && value > 0)) return null;
   const id = String(value).trim();
-  return id && id.length <= max && !/[\x00-\x1f\x7f]/.test(id) && !/[\uD800-\uDFFF]/u.test(id) ? id : null;
+  if (!id || id.length > max) return null;
+  for (const char of id) {
+    const point = char.codePointAt(0);
+    if (point < 32 || point === 127 || (point >= 0xd800 && point <= 0xdfff)) return null;
+  }
+  return id;
 }
 
 function normalizeCampaign(raw) {
@@ -919,7 +930,7 @@ function normalizeCampaign(raw) {
     clicksCount,
   };
 }
-function normalizeClaimer(raw) {
+function normalizeClaimer(raw, envelope = null) {
   const row = object(raw);
   const nestedKeys = ["user", "fan", "subscriber"].filter(key => Object.hasOwn(row, key));
   if (nestedKeys.some(key => row[key] != null && (typeof row[key] !== "object" || Array.isArray(row[key])))) return null;
@@ -945,35 +956,14 @@ function normalizeClaimer(raw) {
   const attributedAtRaw = row.attributedAt ?? row.createdAt ?? row.created_at ?? row.claimedAt;
   const attributedAt = attributedAtRaw == null ? null : strictDate(attributedAtRaw);
   if (attributedAtRaw != null && !attributedAt) return null;
-  const username = text(user.username, 200);
-  const displayName = text(user.name ?? user.displayName, 500);
-  const avatarUrl = text(user.avatar ?? user.avatarUrl ?? object(user.avatarThumbs).c144 ?? object(user.avatarThumbs).c50, 1200);
-  const embeddedRaw = object(row.embeddedValue);
-  let embeddedValue = null;
-  if (Object.keys(embeddedRaw).length) {
-    try {
-      embeddedValue = normalizeCampaignFanValueItem({
-        ...embeddedRaw,
-        fanOnlyFansUserId: onlyFansUserId,
-        available: true,
-        username,
-        displayName,
-        avatarUrl,
-      }, embeddedRaw.observedAt);
-    } catch {
-      return null;
-    }
-    if (embeddedValue.available !== true) return null;
-  }
-  return {
-    onlyFansUserId,
-    username,
-    displayName,
-    avatarUrl,
-    externalClaimerId,
-    attributedAt,
-    embeddedValue,
-  };
+  const fieldIssues = sanitizeFieldIssues(row.fieldIssues);
+  const identity = identityFields(user, fieldIssues);
+  const rawValue = object(row.embeddedValue);
+  const embeddedValue = Object.keys(rawValue).length
+    ? normalizeCampaignFanValueItem({ ...rawValue, fanOnlyFansUserId: onlyFansUserId, available: true }, null, { ...foreignCurrency(envelope, row, user), fieldIssues })
+    : null;
+  if (embeddedValue) fieldIssues.push(...embeddedValue.fieldIssues);
+  return { onlyFansUserId, ...identity, externalClaimerId, attributedAt, embeddedValue, fieldIssues };
 }
 
 async function ingestCampaignChunk({ db = prisma, job, deviceId, chunk }) {
@@ -1010,14 +1000,14 @@ async function ingestCampaignChunk({ db = prisma, job, deviceId, chunk }) {
     // responses must be acknowledged from the immutable receipt before target
     // or directory admission for new work. Replays never accept a generation,
     // consume an observation token or mutate facts/counters a second time.
-    const existingBatch = await tx.analyticsIngestBatch.findUnique({ where: { idempotencyKey } });
+    const existingBatch = await tx.analyticsIngestBatch.findUnique({ where: { idempotencyKey }, include: { fanFieldReceipt: true } });
     if (existingBatch) {
       if (existingBatch.payloadChecksum !== checksum(payload)) throw new Error(`Analytics idempotency conflict for ${idempotencyKey}`);
       if (existingBatch.agencyId !== job.agencyId || existingBatch.creatorId !== job.creatorId || existingBatch.sourceJobId !== job.id) {
         throw new Error("CAMPAIGN_INGEST_RECEIPT_SCOPE_MISMATCH");
       }
       if (["COMMITTED", "PARTIAL"].includes(existingBatch.status)) {
-        return { replay: true, batchId: existingBatch.id, status: existingBatch.status };
+        return { ...object(existingBatch.fanFieldReceipt?.receipt), replay: true, batchId: existingBatch.id, status: existingBatch.status };
       }
     }
 
@@ -1198,27 +1188,8 @@ async function ingestCampaignChunk({ db = prisma, job, deviceId, chunk }) {
       stagedRunId: saved.stagedCatchupFrontierRunId,
       stagedStartedAt: saved.stagedCatchupFrontierStartedAt,
     });
-    const uniqueClaimers = new Map();
-    let backendRejected = 0;
-    for (const rawClaimer of rawRows) {
-      const claimer = normalizeClaimer(rawClaimer);
-      if (!claimer) {
-        rejected += 1;
-        backendRejected += 1;
-        continue;
-      }
-      const existingClaimer = uniqueClaimers.get(claimer.onlyFansUserId);
-      uniqueClaimers.set(claimer.onlyFansUserId, existingClaimer ? {
-        ...existingClaimer,
-        ...claimer,
-        username: claimer.username || existingClaimer.username || null,
-        displayName: claimer.displayName || existingClaimer.displayName || null,
-        avatarUrl: claimer.avatarUrl || existingClaimer.avatarUrl || null,
-        embeddedValue: claimer.embeddedValue || existingClaimer.embeddedValue || null,
-      } : claimer);
-    }
-    const duplicateClaimers = rawRows.length - backendRejected - uniqueClaimers.size;
-    unchanged += duplicateClaimers;
+    const { uniqueClaimers, invalidRows, duplicateRows, conflictingRows, mergedRows } = mergeClaimers(rawRows, raw => normalizeClaimer(raw, payload));
+    rejected += invalidRows;
 
     const activation = await campaignCausalV1State({ db: tx, lockForCommit: true });
     const observationTokenRequired = activation.active === true || Number(object(job.params).observationTokenVersion || 0) >= 1;
@@ -1241,29 +1212,27 @@ async function ingestCampaignChunk({ db = prisma, job, deviceId, chunk }) {
 
     const claimerObservations = [...uniqueClaimers.values()].map((claimer) => ({
       onlyFansUserId: claimer.onlyFansUserId,
+      fieldIssues: claimer.fieldIssues,
       identity: {
+        headerUrl: claimer.headerUrl,
         username: claimer.username,
         platformDisplayName: claimer.displayName,
         avatarUrl: claimer.avatarUrl,
         observedAt: identityObservedAt,
-        activityObservedAt: identityObservedAt,
         source: "CAMPAIGN_CLAIMER",
       },
-      ...(claimer.embeddedValue?.available === true ? {
+      ...(claimer.embeddedValue ? {
         value: {
-          availability: "AVAILABLE",
-          totalSpentCents: claimer.embeddedValue.values.totalSpentCents,
-          messagesSpentCents: claimer.embeddedValue.values.messagesSpentCents,
-          subscriptionsSpentCents: claimer.embeddedValue.values.subscriptionsSpentCents,
-          tipsSpentCents: claimer.embeddedValue.values.tipsSpentCents,
-          postsSpentCents: claimer.embeddedValue.values.postsSpentCents,
-          streamsSpentCents: claimer.embeddedValue.values.streamsSpentCents,
-          lastActivityAt: claimer.embeddedValue.lastActivityAt,
+          ...claimer.embeddedValue.values,
+          ...(claimer.embeddedValue.available ? { availability: "AVAILABLE" } : {}),
+          ...(claimer.embeddedValue.lastActivityAt ? { lastActivityAt: claimer.embeddedValue.lastActivityAt } : {}),
           observedAt: identityObservedAt,
           source: "CAMPAIGN_CLAIMER",
         },
       } : {}),
     }));
+    const fieldIssues = [...uniqueClaimers.values()].flatMap(c =>
+      c.fieldIssues.map(issue => ({ onlyFansUserId: c.onlyFansUserId, ...issue })));
     if (claimerObservations.length) {
       await projectFanObservationBatch(tx, {
         agencyId: job.agencyId,
@@ -1284,14 +1253,14 @@ async function ingestCampaignChunk({ db = prisma, job, deviceId, chunk }) {
     if (projectedFanIds.length && typeof tx.creatorFan?.findMany === "function") {
       projectedFans = await tx.creatorFan.findMany({
         where: { creatorId: job.creatorId, onlyFansUserId: { in: projectedFanIds } },
-        select: { id: true, onlyFansUserId: true, valueCurrent: { select: { valueObservedAt: true, availability: true, platformReportedTotalSpendCents: true } } },
+        select: { id: true, onlyFansUserId: true, fieldIssueState: true, valueCurrent: { select: { valueObservedAt: true, availability: true, platformReportedTotalSpendCents: true, platformReportedTotalSpendCentsAuthorityVersion: true, availabilityAuthorityVersion: true } } },
         take: projectedFanIds.length,
       });
     } else if (projectedFanIds.length && typeof tx.creatorFan?.findUnique === "function") {
       projectedFans = (await Promise.all(projectedFanIds.map(async (onlyFansUserId) => {
         const fan = await tx.creatorFan.findUnique({
           where: { creatorId_onlyFansUserId: { creatorId: job.creatorId, onlyFansUserId } },
-          select: { id: true, onlyFansUserId: true, valueCurrent: { select: { valueObservedAt: true, availability: true, platformReportedTotalSpendCents: true } } },
+          select: { id: true, onlyFansUserId: true, fieldIssueState: true, valueCurrent: { select: { valueObservedAt: true, availability: true, platformReportedTotalSpendCents: true, platformReportedTotalSpendCentsAuthorityVersion: true, availabilityAuthorityVersion: true } } },
         });
         return fan ? { ...fan, onlyFansUserId: fan.onlyFansUserId || onlyFansUserId } : null;
       }))).filter(Boolean);
@@ -1336,9 +1305,8 @@ async function ingestCampaignChunk({ db = prisma, job, deviceId, chunk }) {
         onlyFansUserId: claimer.onlyFansUserId,
         embeddedValueAvailable: claimer.embeddedValue?.available === true,
         valueObservedAt: (() => {
-          const value = fanByOnlyFansUserId.get(String(claimer.onlyFansUserId))?.valueCurrent;
-          return value?.availability === "UNAVAILABLE" || (value?.availability === "AVAILABLE" && value?.platformReportedTotalSpendCents != null)
-            ? value.valueObservedAt : null;
+          const fan = fanByOnlyFansUserId.get(String(claimer.onlyFansUserId));
+          return confirmedValueAt(fan?.valueCurrent, fan?.fieldIssueState);
         })(),
         valueAvailability: fanByOnlyFansUserId.get(String(claimer.onlyFansUserId))?.valueCurrent?.availability || null,
       }));
@@ -1514,10 +1482,19 @@ async function ingestCampaignChunk({ db = prisma, job, deviceId, chunk }) {
     // campaign -> fan fact from a scanner page. New scans only add or refresh
     // evidence. CreatorCampaign.isActive is reconciled separately after a fully
     // proven campaign-list scan.
+    // Quality of optional facts is independent of membership completion.
+    // Each original row is counted once; conflicts never enter unchanged.
+    const fanFieldReceipt = {
+      received, inserted, updated, unchanged, rejected, mergedRows, duplicateRows,
+      conflictingRows, fieldIssues, campaignComplete, knownBoundaryReached,
+      serverDeepBoundaryReached, serverNoProgressDetected, externalCampaignId,
+    };
     await finishBatch(
       tx,
       batch.id,
-      { received, inserted, updated, unchanged, rejected },
+      // The SQL ledger counts distinct memberships plus invalid input.
+      // Physical row counts and grouping outcomes live in the receipt.
+      { received: uniqueClaimers.size + rejected, inserted, updated, unchanged, rejected, fanFieldReceipt },
       rejected ? "PARTIAL" : "COMMITTED",
       rejected ? "CAMPAIGN_CLAIMER_PAGE_REJECTED_ROWS" : null,
     );
@@ -1527,42 +1504,54 @@ async function ingestCampaignChunk({ db = prisma, job, deviceId, chunk }) {
     await require("./campaign-fan-change-publication").publishCanonicalCampaignChanges({ db: tx,
       agencyId: job.agencyId, creatorId: job.creatorId, campaignIds: [saved.id] });
     return {
-      replay: false, batchId: batch.id, inserted, updated, unchanged, rejected, campaignComplete,
-      knownBoundaryReached, serverDeepBoundaryReached, serverNoProgressDetected, externalCampaignId, fanRefreshQueue, superseded: false,
+      ...fanFieldReceipt, replay: false, batchId: batch.id, fanRefreshQueue, superseded: false,
     };
   });
 }
 
-function normalizeCampaignFanValueItem(payload, inheritedObservedAt = null) {
+function normalizeCampaignFanValueItem(payload, inheritedObservedAt = null, inherited = null) {
   const item = object(payload);
-  require("./usd-money-contract").requireUsdCurrency(item.currency, { allowMissing: true });
-  // Desktop observation time is retained as provenance only. Canonical FanData
-  // ordering is server-owned: causal jobs consume the post-read token chronology;
-  // pre-cutover legacy jobs retain PostgreSQL receipt time as their rollout fallback.
+  const onlyFansUserId = campaignSourceId(item.fanOnlyFansUserId, 180);
+  if (!onlyFansUserId) throw new Error("Invalid campaign fan value item contract");
   const clientObservedAt = strictDate(item.observedAt ?? inheritedObservedAt);
-  const onlyFansUserId = text(item.fanOnlyFansUserId, 180);
-  if (!clientObservedAt || !onlyFansUserId) throw new Error("Invalid campaign fan value item contract");
+  // The producer clock is diagnostic. A page is bound to the server token
+  // even if the producer could not send an optional timestamp.
+  if (inherited === null && !clientObservedAt) throw new Error("Invalid campaign fan value item contract");
+  const money = normalizeFanMoney(item, inherited || {});
   if (item.available !== true) {
-    return { available: false, clientObservedAt, onlyFansUserId, reasonCode: text(item.reasonCode, 180) || "FAN_VALUE_UNAVAILABLE" };
+    // An unavailable legacy result without a profile observation owns no facts.
+    delete money.totalSpentCents;
+    if (!FAN_MONEY_FIELDS.some(field => money[field] != null) && !item.lastActivityAt && !money.fieldIssues.length) {
+      return { available: false, clientObservedAt, onlyFansUserId, reasonCode: text(item.reasonCode, 180) || "FAN_VALUE_UNAVAILABLE" };
+    }
   }
-  const values = {
-    totalSpentCents: safeBigIntCents(item.totalSpentCents ?? item.totalNetCents),
-    messagesSpentCents: safeBigIntCents(item.messagesSpentCents ?? item.messagesNetCents),
-    subscriptionsSpentCents: safeBigIntCents(item.subscriptionsSpentCents ?? item.subscriptionsNetCents),
-    tipsSpentCents: safeBigIntCents(item.tipsSpentCents ?? item.tipsNetCents),
-    postsSpentCents: safeBigIntCents(item.postsSpentCents ?? item.postsNetCents),
-    streamsSpentCents: safeBigIntCents(item.streamsSpentCents ?? item.streamsNetCents),
-  };
-  if (values.totalSpentCents === null) throw new Error("Campaign fan value total cents are invalid");
-  const lastActivityAt = item.lastActivityAt == null ? null : strictDate(item.lastActivityAt);
-  if (item.lastActivityAt != null && !lastActivityAt) throw new Error("Campaign fan value lastActivityAt is invalid");
+  const issues = [...money.fieldIssues];
+  const identity = identityFields(item, issues);
+  const values = {};
+  for (const field of FAN_MONEY_FIELDS) if (money[field] != null) values[field] = money[field];
+  const lastActivityAt = require("./fan-date").parseFanDate(item.lastActivityAt);
+  if (item.lastActivityAt != null && !lastActivityAt) issues.push({ field: "lastActivityAt", code: "INVALID_FIELD" });
   return {
-    available: true, clientObservedAt, onlyFansUserId, values, lastActivityAt,
-    observationToken: text(item.observationToken, 500),
-    username: text(item.username, 200),
-    displayName: text(item.displayName, 500),
-    avatarUrl: text(item.avatarUrl, 1200),
-    headerUrl: text(item.headerUrl, 1200),
+    available: values.totalSpentCents != null, clientObservedAt, onlyFansUserId, values, lastActivityAt,
+    observationToken: text(item.observationToken, 500), ...identity,
+    fieldIssues: sanitizeFieldIssues(issues),
+    reasonCode: issues.find(issue => issue.field === "platformReportedTotalSpendCents")?.code || "FAN_VALUE_UNAVAILABLE",
+  };
+}
+
+function campaignObservation(item, observedAt) {
+  const source = "CAMPAIGN_CLAIMER";
+  return {
+    onlyFansUserId: item.onlyFansUserId,
+    fieldIssues: item.fieldIssues,
+    identity: { username: item.username, platformDisplayName: item.displayName, avatarUrl: item.avatarUrl, headerUrl: item.headerUrl, observedAt, source },
+    ...(Object.keys(item.values).length || item.lastActivityAt ? {
+      value: {
+        ...item.values, observedAt, source,
+        ...(item.available ? { availability: "AVAILABLE" } : {}),
+        ...(item.lastActivityAt ? { lastActivityAt: item.lastActivityAt } : {}),
+      },
+    } : {}),
   };
 }
 
@@ -1594,37 +1583,28 @@ async function assertCampaignFanValueScope(tx, job, scanRunId, onlyFansUserIds) 
 }
 
 async function upsertCampaignFanValueTx({ tx, job, deviceId, scanRunId, item, authorityObservedAt }) {
-  if (item.available !== true) return { available: false, reasonCode: item.reasonCode };
+  if (!item.values) return { available: false, reasonCode: item.reasonCode };
   const observedAt = strictDate(authorityObservedAt);
   if (!observedAt) throw new Error("Campaign fan value authority time is invalid");
-  const fan = await projectFanIdentity(tx, {
-    agencyId: job.agencyId,
-    creatorId: job.creatorId,
-    onlyFansUserId: item.onlyFansUserId,
-    username: item.username,
-    platformDisplayName: item.displayName,
-    avatarUrl: item.avatarUrl,
-    headerUrl: item.headerUrl,
-    observedAt,
-    source: "CAMPAIGN_CLAIMER",
-  });
-  await projectFanObservationBatch(tx, {
+  const projection = await projectFanObservationBatch(tx, {
     agencyId: job.agencyId,
     creatorId: job.creatorId,
     sourceDeviceId: deviceId || null,
     sourceJobId: job.id,
     scanRunId,
-    items: [{
-      onlyFansUserId: item.onlyFansUserId,
-      identity: { username: item.username, platformDisplayName: item.displayName, avatarUrl: item.avatarUrl, headerUrl: item.headerUrl, observedAt, source: "CAMPAIGN_CLAIMER" },
-      value: { availability: "AVAILABLE", totalSpentCents: item.values.totalSpentCents, messagesSpentCents: item.values.messagesSpentCents, subscriptionsSpentCents: item.values.subscriptionsSpentCents, tipsSpentCents: item.values.tipsSpentCents, postsSpentCents: item.values.postsSpentCents, streamsSpentCents: item.values.streamsSpentCents, lastActivityAt: item.lastActivityAt, observedAt, source: "CAMPAIGN_CLAIMER" },
-    }],
+    items: [campaignObservation(item, observedAt)],
     allowedSources: ["CAMPAIGN_CLAIMER"],
     observedAtPolicy: "TRUSTED_INPUT",
     receivedAt: observedAt,
     campaignLockHeld: true,
   });
-  return { replay: false, available: true, fanRecordId: fan.id, fetchedAt: observedAt };
+  const fan = await tx.creatorFan.findUnique({
+    where: { creatorId_onlyFansUserId: { creatorId: job.creatorId, onlyFansUserId: item.onlyFansUserId } },
+    select: { id: true },
+  });
+  const available = item.available && projection.acceptedFieldsByFan?.[item.onlyFansUserId]?.includes(TOTAL) !== false;
+  return { replay: false, available, fanRecordId: fan.id, fieldIssues: item.fieldIssues,
+    ...(available ? { fetchedAt: observedAt } : { reasonCode: item.available ? "STALE_OBSERVATION" : item.reasonCode }) };
 }
 
 function campaignFanValueObservationTokenRequired(job) {
@@ -1632,7 +1612,7 @@ function campaignFanValueObservationTokenRequired(job) {
 }
 
 async function campaignFanValueAuthorityObservedAt({ tx, job, deviceId, item, fallbackObservedAt }) {
-  if (item.available !== true) return fallbackObservedAt;
+  if (!item.values) return fallbackObservedAt;
   const activation = await campaignCausalV1State({ db: tx, lockForCommit: true });
   if (!activation.active && !campaignFanValueObservationTokenRequired(job)) return fallbackObservedAt;
   if (!item.observationToken) throw new Error("CAMPAIGN_FAN_VALUE_OBSERVATION_TOKEN_REQUIRED");
@@ -1686,13 +1666,14 @@ async function ingestCampaignFanValueChunk({ db = prisma, job, deviceId, chunk }
       payload,
     });
     if (replay && ["COMMITTED", "PARTIAL"].includes(batch.status)) {
-      return { replay: true, batchId: batch.id, status: batch.status };
+      return { ...object(batch.fanFieldReceipt?.receipt), replay: true, batchId: batch.id, status: batch.status };
     }
     const authorityObservedAt = await campaignFanValueAuthorityObservedAt({
       tx, job, deviceId, item, fallbackObservedAt: serverReceivedAt,
     });
     const applied = await upsertCampaignFanValueTx({ tx, job, deviceId, scanRunId, item, authorityObservedAt });
     await finishBatch(tx, batch.id, {
+      fanFieldReceipt: { available: applied.available, fieldIssues: applied.fieldIssues || [] },
       received: 1,
       inserted: applied.available === true && applied.replay !== true ? 1 : 0,
       unchanged: applied.available !== true || applied.replay === true ? 1 : 0,
@@ -1716,7 +1697,7 @@ async function ingestCampaignFanValuesBatchChunk({ db = prisma, job, deviceId, c
     payload.schemaVersion !== CAMPAIGN_SCHEMA_VERSION || !CAMPAIGN_COMPAT_COLLECTOR_VERSIONS.has(payload.collectorVersion)
   ) throw new Error("Invalid campaign fan values batch contract");
   if (!batchKey.startsWith(`run:${scanRunId}:`)) throw new Error("Campaign fan values batch key does not match scan run");
-  const normalized = values.map((value) => normalizeCampaignFanValueItem(value, processObservedAt));
+  const normalized = values.map((value) => normalizeCampaignFanValueItem(value, processObservedAt, foreignCurrency(payload)));
   const normalizedIds = normalized.map((item) => item.onlyFansUserId);
   if (new Set(normalizedIds).size !== normalizedIds.length) throw new Error("CAMPAIGN_FAN_VALUE_DUPLICATE_FAN");
   const idempotencyKey = `campaigns:${job.id}:${batchKey}`;
@@ -1740,9 +1721,10 @@ async function ingestCampaignFanValuesBatchChunk({ db = prisma, job, deviceId, c
       payload,
     });
     if (replay && ["COMMITTED", "PARTIAL"].includes(batch.status)) {
-      return { replay: true, batchId: batch.id, status: batch.status, received: normalized.length };
+      return { ...object(batch.fanFieldReceipt?.receipt), replay: true, batchId: batch.id, status: batch.status, received: normalized.length };
     }
-    const availableItems = normalized.filter((item) => item.available === true);
+    // A partial row still needs its own authenticated read, independently of total availability.
+    const availableItems = normalized.filter((item) => item.values);
     const activation = await campaignCausalV1State({ db: tx, lockForCommit: true });
     const observationTokenRequired = activation.active === true || campaignFanValueObservationTokenRequired(job);
     let authorityTimes = availableItems.map(() => serverReceivedAt);
@@ -1768,34 +1750,10 @@ async function ingestCampaignFanValuesBatchChunk({ db = prisma, job, deviceId, c
       });
     }
 
+    let projection;
     if (availableItems.length) {
-      const observations = availableItems.map((item, index) => {
-        const observedAt = authorityTimes[index];
-        return {
-          onlyFansUserId: item.onlyFansUserId,
-          identity: {
-            username: item.username,
-            platformDisplayName: item.displayName,
-            avatarUrl: item.avatarUrl,
-            headerUrl: item.headerUrl,
-            observedAt,
-            source: "CAMPAIGN_CLAIMER",
-          },
-          value: {
-            availability: "AVAILABLE",
-            totalSpentCents: item.values.totalSpentCents,
-            messagesSpentCents: item.values.messagesSpentCents,
-            subscriptionsSpentCents: item.values.subscriptionsSpentCents,
-            tipsSpentCents: item.values.tipsSpentCents,
-            postsSpentCents: item.values.postsSpentCents,
-            streamsSpentCents: item.values.streamsSpentCents,
-            lastActivityAt: item.lastActivityAt,
-            observedAt,
-            source: "CAMPAIGN_CLAIMER",
-          },
-        };
-      });
-      await projectFanObservationBatch(tx, {
+      const observations = availableItems.map((item, index) => campaignObservation(item, authorityTimes[index]));
+      projection = await projectFanObservationBatch(tx, {
         agencyId: job.agencyId,
         creatorId: job.creatorId,
         sourceDeviceId: deviceId || null,
@@ -1810,17 +1768,19 @@ async function ingestCampaignFanValuesBatchChunk({ db = prisma, job, deviceId, c
     }
 
     const authorityTimeByFan = new Map(availableItems.map((item, index) => [item.onlyFansUserId, authorityTimes[index]]));
-    const applied = normalized.map((item) => item.available === true
+    const applied = normalized.map((item) => item.available && projection?.acceptedFieldsByFan?.[item.onlyFansUserId]?.includes(TOTAL) !== false
       ? { available: true, replay: false, fetchedAt: authorityTimeByFan.get(item.onlyFansUserId) || serverReceivedAt }
-      : { available: false, reasonCode: item.reasonCode });
-    const available = availableItems.length;
+      : { available: false, reasonCode: item.available ? "STALE_OBSERVATION" : item.reasonCode });
+    const available = applied.filter(item => item.available).length;
     const unavailable = normalized.length - available;
+    const fieldIssues = normalized.flatMap(item => (item.fieldIssues || []).map(issue => ({onlyFansUserId: item.onlyFansUserId, ...issue})));
     await finishBatch(tx, batch.id, {
+      fanFieldReceipt: { available, unavailable, fieldIssues },
       received: normalized.length,
       inserted: available,
       unchanged: unavailable,
     });
-    return { replay: false, batchId: batch.id, received: normalized.length, available, unavailable, applied, superseded: false };
+    return { replay: false, batchId: batch.id, received: normalized.length, available, unavailable, applied, fieldIssues, superseded: false };
   });
 }
 

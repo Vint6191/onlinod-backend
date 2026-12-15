@@ -11,6 +11,7 @@ const prisma = require("../prisma");
 const { projectFollowBackProjectionChunk, staleFollowBackProjectionFans } = require("./follow-back-service");
 const { projectFollowAutomationProjectionChunk, staleFollowAutomationProjectionFans } = require("./follow-automation-service");
 const { projectSubscriberDirectoryItems, readFanCurrent } = require("./fan-data-authority-service");
+const { normalizeFanMoney, sanitizeFieldIssues, foreignCurrency, identityFacts, relationshipFacts, COMPONENTS, TOTAL } = require("./fan-field-merge");
 const { exactFanId } = require("./fan-data-input");
 const { createPlannedJob, publishPlannedJobAvailable } = require("./job-planning-repository");
 const { consumeFanObservationToken } = require("./fan-observation-token-service");
@@ -51,7 +52,7 @@ function integerOrNull(value, min = 0, max = Number.MAX_SAFE_INTEGER) {
 function valueAvailability(raw) {
   const explicit = clean(raw.valueAvailability, 40)?.toUpperCase();
   const totalPresent = Object.prototype.hasOwnProperty.call(raw, "totalSpentCents");
-  const parsedTotal = totalPresent ? integerOrNull(raw.totalSpentCents, 0, 2_000_000_000) : null;
+  const parsedTotal = totalPresent ? integerOrNull(raw.totalSpentCents, 0, 2_147_483_647) : null;
   // AVAILABLE is a strict canonical claim: it is invalid without an explicit valid total.
   if (explicit === "AVAILABLE") return totalPresent && parsedTotal !== null ? "AVAILABLE" : "MALFORMED";
   if (["NOT_FETCHED", "UNAVAILABLE", "MALFORMED"].includes(explicit)) return explicit;
@@ -588,95 +589,85 @@ async function ensureSubscriberScanDue({ db = prisma, agencyId, creatorId, prior
 
 function normalizeChunkItem(item, {
   runId, agencyId, creatorId, observedAt, producerObservedAt = null,
-  observationTimeBasis = "SERVER_SCAN_GENERATION_LEGACY",
+  observationTimeBasis = "SERVER_SCAN_GENERATION_LEGACY", pageCurrency = null,
 }) {
   const raw = object(item);
-  require("./usd-money-contract").requireUsdCurrency(raw.currency, { allowMissing: true });
   const fanId = exactFanId(raw.fanId ?? raw.userId ?? raw.id);
   if (!fanId) return null;
-  // Missing/malformed provider fields carry no observation. Explicit null keeps
-  // its existing FanData semantics (relationship clear, no identity overwrite)
-  // and must stay distinct from a value that failed parsing. String(object) must never become
-  // a newer canonical name, avatar or subscription type.
-  const textField = (value, max) => typeof value === "string" ? clean(value, max) : null;
-  const validDateField = value => (typeof value === "string" || value instanceof Date) && dateOrNull(value) !== null;
-  const dateField = value => validDateField(value) ? dateOrNull(value) : null;
-  const validCentsField = value => typeof value === "number" && integerOrNull(value, 0, 2_000_000_000) !== null;
-  const fieldObserved = (field, valid) => Object.prototype.hasOwnProperty.call(raw, field)
-    && (raw[field] === null || valid(raw[field]));
-  const lastSeenIsNull = raw.lastSeenIsNull === true;
-  const relationshipInputToCanonical = {
-    canReceiveChatMessage: "canReceiveChatMessage",
-    subscriptionType: "fanSubscriptionType",
-    fanSubscribesToCreator: "fanSubscribesToCreator",
-    fanSubscriptionActive: "fanSubscriptionActive",
-    fanSubscriptionExpiresAt: "fanSubscriptionExpiresAt",
-    creatorFollowsFan: "creatorFollowsFan",
-    creatorFollowExpiresAt: "creatorFollowExpiresAt",
-    blocked: "blocked",
-    restricted: "restricted",
-    performer: "performer",
-    subscribePriceCents: "subscribePriceCents",
-    lastSeenAt: "lastSeenAt",
-  };
-  const relationshipFieldValid = {
-    subscriptionType: value => typeof value === "string" && value.trim().length <= 100,
-    fanSubscriptionExpiresAt: validDateField,
-    creatorFollowExpiresAt: validDateField,
-    lastSeenAt: validDateField,
-    subscribePriceCents: validCentsField,
-  };
-  const observedRelationshipFields = Object.entries(relationshipInputToCanonical)
-    // An older producer sent {lastSeenAt:null,lastSeenIsNull:false} for
-    // malformed blank input. It is not an observation of hidden presence.
-    .filter(([field]) => field !== "lastSeenAt" || raw.lastSeenAt !== null || raw.lastSeenIsNull !== false)
-    .filter(([inputField]) => fieldObserved(inputField, relationshipFieldValid[inputField] || (value => typeof value === "boolean")))
-    .map(([, canonicalField]) => canonicalField);
-  const observedIdentityFields = [
-    ["username", "username"], ["name", "platformDisplayName"], ["avatarUrl", "avatarUrl"], ["headerUrl", "headerUrl"],
-  ].filter(([inputField]) => fieldObserved(inputField, value => typeof value === "string")).map(([, canonicalField]) => canonicalField);
-  const observedValueFields = [
-    "totalSpentCents", "messagesSpentCents", "tipsSpentCents", "subscriptionsSpentCents", "postsSpentCents", "streamsSpentCents",
-  ].filter((field) => Object.prototype.hasOwnProperty.call(raw, field));
+  const inherited = { ...foreignCurrency(pageCurrency, raw.metadata),
+    fieldIssues: sanitizeFieldIssues(raw.metadata?.fieldIssues) };
+  const money = normalizeFanMoney(raw, inherited);
+  const issues = [...money.fieldIssues];
+  const identity = identityFacts({
+    username: raw.username, platformDisplayName: raw.name ?? raw.displayName,
+    avatarUrl: raw.avatarUrl ?? raw.avatar,
+  }, issues);
+  const relationship = relationshipFacts({ ...raw, fanSubscriptionType: raw.subscriptionType ?? raw.fanSubscriptionType }, issues, inherited);
+  // Legacy producers also emitted {lastSeenAt:null,lastSeenIsNull:false}
+  // on invalid input. Preserve only affirmative observations of hidden status.
+  if (relationship.lastSeenAt === null && raw.lastSeenIsNull === false) delete relationship.lastSeenAt;
+  const lastSeenIsNull = raw.lastSeenIsNull === true && raw.lastSeenAt == null;
+  const lastActivityAt = dateOrNull(raw.lastActivityAt);
+  if (raw.lastActivityAt != null && !lastActivityAt) issues.push({ field: "lastActivityAt", code: "INVALID_FIELD" });
+  // The directory snapshot has its own historical bounds. Reject an oversized
+  // field independently, before serializing a row for INSERT or SQL replay.
+  for (const [field, max] of [["username", 160], ["platformDisplayName", 240], ["avatarUrl", 1000]]) {
+    if (identity[field]?.length > max) {
+      delete identity[field];
+      issues.push({field, code: "OUT_OF_RANGE"});
+    }
+  }
+  const values = {};
+  for (const field of ["totalSpentCents", ...COMPONENTS]) {
+    const value = money[field];
+    if (value == null) continue;
+    if (value > 2_147_483_647) issues.push({ field: field === "totalSpentCents" ? TOTAL : field, code: "OUT_OF_RANGE" });
+    else values[field] = value;
+  }
+  for (const issue of issues) {
+    if (issue.code === "CONFLICT" || issue.code === "UNSUPPORTED_CURRENCY") {
+      delete relationship[issue.field];
+      delete identity[issue.field];
+    }
+  }
   const metadata = {
     ...object(raw.metadata),
-    fanDataObservedFields: { identity: observedIdentityFields, relationship: observedRelationshipFields, value: observedValueFields },
+    fieldIssues: sanitizeFieldIssues(issues),
+    lastActivityAt: lastActivityAt?.toISOString() || null,
+    fanDataObservedFields: {
+      identity: Object.keys(identity), relationship: Object.keys(relationship), value: Object.keys(values),
+    },
     fanDataObservationTimeBasis: observationTimeBasis,
     producerObservedAt: producerObservedAt?.toISOString?.() || null,
   };
   const normalized = {
-    runId,
-    agencyId,
-    creatorId,
-    fanId,
+    runId, agencyId, creatorId, fanId,
     dialogId: exactFanId(raw.dialogId ?? raw.withUserId ?? fanId),
-    username: textField(raw.username, 160),
-    name: textField(raw.name ?? raw.displayName, 240),
-    avatarUrl: textField(raw.avatarUrl ?? raw.avatar, 1000),
-    totalSpentCents: integerOrNull(raw.totalSpentCents, 0, 2_000_000_000),
-    messagesSpentCents: integerOrNull(raw.messagesSpentCents, 0, 2_000_000_000),
-    tipsSpentCents: integerOrNull(raw.tipsSpentCents, 0, 2_000_000_000),
-    subscriptionsSpentCents: integerOrNull(raw.subscriptionsSpentCents, 0, 2_000_000_000),
-    postsSpentCents: integerOrNull(raw.postsSpentCents, 0, 2_000_000_000),
-    streamsSpentCents: integerOrNull(raw.streamsSpentCents, 0, 2_000_000_000),
-    valueAvailability: valueAvailability(raw),
-    lastSeenAt: dateField(raw.lastSeenAt),
-    lastSeenIsNull,
-    canReceiveChatMessage: boolOrNull(raw.canReceiveChatMessage),
+    username: identity.username ?? null,
+    name: identity.platformDisplayName ?? null,
+    avatarUrl: identity.avatarUrl ?? null,
+    totalSpentCents: values.totalSpentCents ?? null,
+    messagesSpentCents: values.messagesSpentCents ?? null,
+    tipsSpentCents: values.tipsSpentCents ?? null,
+    subscriptionsSpentCents: values.subscriptionsSpentCents ?? null,
+    postsSpentCents: values.postsSpentCents ?? null,
+    streamsSpentCents: values.streamsSpentCents ?? null,
+    valueAvailability: valueAvailability({ valueAvailability: raw.valueAvailability, totalSpentCents: values.totalSpentCents ?? null }),
+    lastSeenAt: relationship.lastSeenAt ?? null, lastSeenIsNull,
+    canReceiveChatMessage: relationship.canReceiveChatMessage ?? null,
     isActive: boolOrNull(raw.isActive),
     subscribedOn: boolOrNull(raw.subscribedOn),
     subscribedBy: boolOrNull(raw.subscribedBy),
-    subscriptionType: relationshipFieldValid.subscriptionType(raw.subscriptionType)
-      ? textField(raw.subscriptionType, 100) : null,
-    fanSubscribesToCreator: boolOrNull(raw.fanSubscribesToCreator),
-    fanSubscriptionActive: boolOrNull(raw.fanSubscriptionActive),
-    fanSubscriptionExpiresAt: dateField(raw.fanSubscriptionExpiresAt),
-    creatorFollowsFan: boolOrNull(raw.creatorFollowsFan),
-    creatorFollowExpiresAt: dateField(raw.creatorFollowExpiresAt),
-    blocked: boolOrNull(raw.blocked),
-    restricted: boolOrNull(raw.restricted),
-    performer: boolOrNull(raw.performer),
-    subscribePriceCents: validCentsField(raw.subscribePriceCents) ? raw.subscribePriceCents : null,
+    subscriptionType: relationship.fanSubscriptionType ?? null,
+    fanSubscribesToCreator: relationship.fanSubscribesToCreator ?? null,
+    fanSubscriptionActive: relationship.fanSubscriptionActive ?? null,
+    fanSubscriptionExpiresAt: relationship.fanSubscriptionExpiresAt ?? null,
+    creatorFollowsFan: relationship.creatorFollowsFan ?? null,
+    creatorFollowExpiresAt: relationship.creatorFollowExpiresAt ?? null,
+    blocked: relationship.blocked ?? null,
+    restricted: relationship.restricted ?? null,
+    performer: relationship.performer ?? null,
+    subscribePriceCents: relationship.subscribePriceCents ?? null,
     metadata,
     observedAt,
   };
@@ -1169,7 +1160,8 @@ async function applySubscriberScanChunk({
 
   // Lost-response replay must be idempotent even though observation tokens are
   // one-time. Detect an already committed page before attempting token consume.
-  const providerPayloadHash = hashJson(itemsInput);
+  const pageCurrency = foreignCurrency(chunk);
+  const providerPayloadHash = hashJson(pageCurrency ? [pageCurrency, itemsInput] : itemsInput);
   const existingPage = await db.subscriberScanPage.findUnique({ where: { runId_offset: { runId, offset } } });
   if (existingPage) {
     const replayHash = providerPayloadHash;
@@ -1261,7 +1253,7 @@ async function applySubscriberScanChunk({
 
   const items = [...uniqueInputs.values()]
     .map((item) => normalizeChunkItem(item, {
-      runId,
+      runId, pageCurrency,
       agencyId: run.agencyId,
       creatorId: run.creatorId,
       observedAt,
@@ -1296,6 +1288,8 @@ async function applySubscriberScanChunk({
     throw error;
   }
 
+  const fieldIssues = items.flatMap(item =>
+    item.metadata.fieldIssues.map(issue => ({ onlyFansUserId: item.fanId, ...issue })));
   const progressData = {
     status: "RUNNING", startedAt: run.startedAt || authorityNow, nextOffset,
     ...(sourceWindow ? { pageLimit: 20 } : {}),
@@ -1330,6 +1324,7 @@ async function applySubscriberScanChunk({
     return {
       duplicate: false,
       published: false,
+      fieldIssues,
       nextOffset,
       hasMore,
       scannedCount: updatedRun.scannedCount,
@@ -1348,7 +1343,7 @@ async function applySubscriberScanChunk({
   // job-completion transaction crosses the durable fanProjection barrier and
   // publishes without holding Campaign authority across O(all subscribers) work.
   return {
-    duplicate: false, published: false, readyToPublish: true, nextOffset, hasMore: false,
+    duplicate: false, published: false, readyToPublish: true, nextOffset, hasMore: false, fieldIssues,
     scannedCount: updatedRun.scannedCount, pageCount: updatedRun.pageCount,
   };
 }

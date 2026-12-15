@@ -73,6 +73,7 @@ async function pendingIdentityMaps({ agencyId, rows, db = prisma }) {
           identitySource: true,
           relationshipCurrent: true,
           valueCurrent: true,
+          fieldIssueState: true,
         },
       })
       : Promise.resolve([]),
@@ -113,7 +114,7 @@ async function pendingIdentityMaps({ agencyId, rows, db = prisma }) {
         streamsSpentCents: fan.valueCurrent.streamsSpentCents == null ? null : Number(fan.valueCurrent.streamsSpentCents),
         lastActivityAt: fan.valueCurrent.lastActivityAt || null,
         availability: clean(fan.valueCurrent.availability, 40),
-        observedAt: fan.valueCurrent.valueObservedAt || null,
+        observedAt: require("./fan-value-field-authority").confirmedValueAt(fan.valueCurrent, fan.fieldIssueState),
         fieldAuthority: require("./fan-value-field-authority").valueFieldAuthority(fan.valueCurrent),
         source: clean(fan.valueCurrent.source, 80),
       } : null,

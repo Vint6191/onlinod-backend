@@ -1,5 +1,5 @@
 {
-  "version": "nod_current_v60_fan_audience",
+  "version": "nod_current_v61_fan_fields",
   "migrations": [
     {
       "migration": "20261014000000_notification_source_ledger",
@@ -272,6 +272,10 @@
     {
       "migration": "20261215020000_fan_audience_read_budget",
       "checksum": "cc729aba62cb4730c5cdd9bef77ab902b1e9d58d5c5f38533217196e21495a1c"
+    },
+    {
+      "migration": "20261215030000_fan_field_diagnostics",
+      "checksum": "08d90c3ee470e297de411291818f569032dc98227234623f30f32b178b02a2d7"
     }
   ],
   "extension": {
@@ -550,6 +554,14 @@
       },
       {
         "name": "FanRelationshipRecheck",
+        "persistence": "p"
+      },
+      {
+        "name": "FanFieldDiagnostics",
+        "persistence": "p"
+      },
+      {
+        "name": "FanFieldReceipt",
         "persistence": "p"
       }
     ],
@@ -6345,6 +6357,38 @@
         "udt_name": "timestamptz",
         "is_nullable": "YES",
         "column_default": null
+      },
+      {
+        "table": "FanFieldDiagnostics",
+        "name": "fanId",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "FanFieldDiagnostics",
+        "name": "state",
+        "data_type": "jsonb",
+        "udt_name": "jsonb",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "FanFieldReceipt",
+        "name": "batchId",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "FanFieldReceipt",
+        "name": "receipt",
+        "data_type": "jsonb",
+        "udt_name": "jsonb",
+        "is_nullable": "NO",
+        "column_default": null
       }
     ],
     "enums": [],
@@ -9025,6 +9069,38 @@
         "deferrable": false,
         "deferred": false,
         "definition": "CHECK (((reads >= 0) AND (reads <= 4)))"
+      },
+      {
+        "table": "FanFieldDiagnostics",
+        "name": "FanFieldDiagnostics_fanId_fkey",
+        "type": "f",
+        "deferrable": false,
+        "deferred": false,
+        "definition": "FOREIGN KEY (\"fanId\") REFERENCES \"CreatorFan\"(id) ON DELETE CASCADE"
+      },
+      {
+        "table": "FanFieldDiagnostics",
+        "name": "FanFieldDiagnostics_pkey",
+        "type": "p",
+        "deferrable": false,
+        "deferred": false,
+        "definition": "PRIMARY KEY (\"fanId\")"
+      },
+      {
+        "table": "FanFieldReceipt",
+        "name": "FanFieldReceipt_batchId_fkey",
+        "type": "f",
+        "deferrable": false,
+        "deferred": false,
+        "definition": "FOREIGN KEY (\"batchId\") REFERENCES \"AnalyticsIngestBatch\"(id) ON DELETE CASCADE"
+      },
+      {
+        "table": "FanFieldReceipt",
+        "name": "FanFieldReceipt_pkey",
+        "type": "p",
+        "deferrable": false,
+        "deferred": false,
+        "definition": "PRIMARY KEY (\"batchId\")"
       }
     ],
     "indexes": [
@@ -10930,6 +11006,24 @@
       {
         "table": "FanRelationshipRecheck",
         "name": "FanRelationshipRecheck_pkey",
+        "unique": true,
+        "keys": "1",
+        "options": "0",
+        "expressions": null,
+        "predicate": null
+      },
+      {
+        "table": "FanFieldDiagnostics",
+        "name": "FanFieldDiagnostics_pkey",
+        "unique": true,
+        "keys": "1",
+        "options": "0",
+        "expressions": null,
+        "predicate": null
+      },
+      {
+        "table": "FanFieldReceipt",
+        "name": "FanFieldReceipt_pkey",
         "unique": true,
         "keys": "1",
         "options": "0",

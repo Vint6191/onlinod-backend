@@ -11,7 +11,7 @@ const { utcDay, DAY_MS } = require("./analytics-range-contract");
 const { enterCampaignProjection, admitProjectionWorkClass } = require("./campaign-projection-policy");
 const { acquireCampaignTransactionLock } = require("./campaign-transaction-lock-service");
 const { requestExpiredCampaignValues } = require("./campaign-value-refresh-service");
-const { fieldAuthority } = require("./fan-value-field-authority");
+const { confirmedValueAt, fieldAuthority, TOTAL } = require("./fan-value-field-authority");
 const PAGE = 100;
 const RANGES = Object.freeze(["7d", "30d", "90d", "180d", "365d", "all"]);
 const CLASSES = Object.freeze(["CAMPAIGN_FACT", "CAMPAIGN_VALUE", "CAMPAIGN_ATTRIBUTION", "CAMPAIGN_CLOCK", "CAMPAIGN_BACKFILL"]);
@@ -33,13 +33,13 @@ function windowMembership(at, now) {
   return { ranges, due: future.length ? new Date(Math.min(...future)) : null };
 }
 function valueMetrics(value, now, freshnessMs = CAMPAIGN_FAN_VALUE_FRESHNESS_MS) {
-  const at = fieldAuthority(value?.platformReportedTotalSpendCentsAuthorityVersion)?.observedAt ?? value?.fetchedAt;
-  const parsed = at ? new Date(at) : null;
-  const observed = parsed && Number.isFinite(+parsed) ? parsed : null;
+  const observed = confirmedValueAt(value, value?.fieldIssueState);
   const trusted = observed && Number.isFinite(+observed) && +observed <= +now + COLLECTION_FUTURE_SKEW_TOLERANCE_MS;
   const expires = observed ? new Date(+observed + freshnessMs) : null;
   const fresh = Boolean(trusted && +expires > +now);
-  const available = trusted && value.availability === "AVAILABLE";
+  const reported = fieldAuthority(value?.[TOTAL + "AuthorityVersion"]);
+  const available = value?.availability === "AVAILABLE"
+    && (!reported || Date.parse(reported.observedAt) <= +now + COLLECTION_FUTURE_SKEW_TOLERANCE_MS);
   const known = available && value.totalNetCents != null;
   return {
     fresh,
@@ -111,7 +111,7 @@ async function projectSource(tx, item, kind, id, now) {
     for (const p of ["",row.id]) add(p,"current","",{campaigns:1,activeCampaigns:row.isActive?1:0});
   }
   if (row && (kind === "MEMBER" || kind === "VALUE")) {
-    const [value] = await tx.$queryRawUnsafe('SELECT "availability","totalNetCents","fetchedAt","platformReportedTotalSpendCentsAuthorityVersion" FROM "CreatorFanValueCurrent" WHERE "creatorId"=$1 AND "agencyId"=$2 AND "fanId"=$3',item.creatorId,item.agencyId,row.fanId);
+    const [value] = await tx.$queryRawUnsafe('SELECT v."availability",v."totalNetCents",v."availabilityAuthorityVersion",v."platformReportedTotalSpendCentsAuthorityVersion",issue."state" AS "fieldIssueState" FROM "CreatorFanValueCurrent" v JOIN "CreatorFan" f ON f.id=v."fanId" AND f."creatorId"=v."creatorId" LEFT JOIN "FanFieldDiagnostics" issue ON issue."fanId"=f.id WHERE v."creatorId"=$1 AND v."agencyId"=$2 AND v."fanId"=$3',item.creatorId,item.agencyId,row.fanId);
     const current = valueMetrics(value,now,policy.valueFreshnessMs); schedule(current.due);
     if (kind === "VALUE" && !current.fresh) (item.valueRefreshFans ||= new Set()).add(row.fanId);
     const membership = windowMembership(row.attributedAt,now);

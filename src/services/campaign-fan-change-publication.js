@@ -8,14 +8,14 @@ async function publishCanonicalFanChanges({ db, agencyId, creatorId, fanIds }) {
   const ids = [...new Set(fanIds || [])];
   if (!ids.length) return { staged: true, count: 0 };
   const fans = await db.creatorFan.findMany({ where: { agencyId, creatorId, onlyFansUserId: { in: ids } },
-    include: { valueCurrent: true, relationshipCurrent: true }, take: ids.length });
+    include: { valueCurrent: true, relationshipCurrent: true, fieldIssueState: true }, take: ids.length });
   const demands = await db.creatorFanRefreshDemand.findMany({ where: { creatorId, onlyFansUserId: { in: ids } }, take: ids.length,
     select: { onlyFansUserId: true, status: true, requestedRevision: true, satisfiedRevision: true, retryAttempts: true,
       lastError: true, quarantinedAt: true, nextRetryAt: true } });
   const demandById = new Map(demands.map(row => [row.onlyFansUserId, row]));
   const changes = [];
   for (const fan of fans) {
-    const dataVersion = hashCanonicalJson({ identity: versions(fan), value: versions(fan.valueCurrent), relationship: versions(fan.relationshipCurrent),
+    const dataVersion = hashCanonicalJson({ identity: versions(fan), ...(fan.fieldIssueState ? { fieldIssues: fan.fieldIssueState.state ?? fan.fieldIssueState } : {}), value: versions(fan.valueCurrent), relationship: versions(fan.relationshipCurrent),
       demand: demandById.get(fan.onlyFansUserId) || null });
     for (const entityType of ["FAN", "CRM"]) changes.push({ entityType, entityId: fan.onlyFansUserId,
       sourceIdentity: `CreatorFan:${fan.id}`, sourceVersion: dataVersion,

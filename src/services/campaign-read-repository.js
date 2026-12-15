@@ -1,6 +1,6 @@
 "use strict";
 const { readUnsupportedFinancialCurrency } = require("./usd-money-read-authority");
-const { valueFieldState } = require("./fan-value-field-authority");
+const { valueFieldState, confirmedValueAt } = require("./fan-value-field-authority");
 const { readCampaignRefreshDebt } = require("./campaign-refresh-debt-service");
 
 const { dbAuthorityNow } = require("./db-time-authority-service");
@@ -150,15 +150,17 @@ async function readCampaignPage({db,creatorId,rangeKey:key="all",cursor=null,lim
     rows:page.map(row=>({...row,...metricsDto(byId.get(row.id),projection.available,coverage.revenue.ready,coverage.revenue.unsupportedCurrency)})),
     pagination:{limit:take,returned:page.length,hasMore:rows.length>take,nextCursor:rows.length>take?encodeCursor(scope,page.at(-1).id):null,order:"IMMUTABLE_ID",semantics:"LIVE_PAGES"}};
 }
-function fanValueDto(value,now,freshnessMs=CAMPAIGN_FAN_VALUE_FRESHNESS_MS) {
+function fanValueDto(value,now,freshnessMs=CAMPAIGN_FAN_VALUE_FRESHNESS_MS,issues) {
   if(!value)return null;
-  const observed=trustedCollectionTimestamp(value.valueObservedAt,now);
-  const state=valueFieldState(value,now,freshnessMs),available=state.known;
+  const state=valueFieldState(value,now,freshnessMs,issues),available=state.known;
+  // The status TTL can belong to an explicit unavailable profile. It must
+  // never certify a retained total or borrow a later component timestamp.
+  const statusAt=trustedCollectionTimestamp(confirmedValueAt(value,issues),now);
   const money=field=>(field==="platformReportedTotalSpendCents"?available:state.fields[field].known)?safeInteger(value[field]):null;
   return {available,fresh:state.available,availability:value.availability,
     platformReportedTotalSpendCents:money("platformReportedTotalSpendCents"),messagesSpentCents:money("messagesSpentCents"),
     subscriptionsSpentCents:money("subscriptionsSpentCents"),tipsSpentCents:money("tipsSpentCents"),postsSpentCents:money("postsSpentCents"),streamsSpentCents:money("streamsSpentCents"),
-    observedAt:state.fields.platformReportedTotalSpendCents.observedAt,expiresAt:observed?new Date(+observed+freshnessMs).toISOString():null,
+    observedAt:state.fields.platformReportedTotalSpendCents.observedAt,expiresAt:statusAt?new Date(+statusAt+freshnessMs).toISOString():null,
     lastActivityAt:value.lastActivityAt?.toISOString()||null,source:value.source,fieldAuthority:state.authority,fieldFreshness:state.fields};
 }
 async function readCampaignFanPage({db,creatorId,campaignId,rangeKey:key="all",filter="ALL",cursor=null,limit=50,offset=0,now=null}) {
@@ -185,7 +187,7 @@ async function readCampaignFanPage({db,creatorId,campaignId,rangeKey:key="all",f
     `:`SELECT m."id",m."fanId" FROM "CreatorCampaignFan" m WHERE m."creatorId"=$1 AND m."campaignId"=$2
       AND $3::text IS NOT NULL AND m."fanId">$4 ORDER BY m."fanId" LIMIT $5`,creatorId,campaignId,key,after,take+1);
   const pageIds=ids.slice(0,take);
-  const rows=pageIds.length?await db.creatorCampaignFan.findMany({where:{creatorId,campaignId,id:{in:pageIds.map(x=>x.id)}},include:{fan:{include:{valueCurrent:true}}}}):[];
+  const rows=pageIds.length?await db.creatorCampaignFan.findMany({where:{creatorId,campaignId,id:{in:pageIds.map(x=>x.id)}},include:{fan:{include:{valueCurrent:true,fieldIssueState:true}}}}):[];
   const metrics=pageIds.length?await db.$queryRawUnsafe('SELECT "fanId","metrics" FROM "CampaignReadMetric" WHERE "creatorId"=$1 AND "campaignId"=$2 AND "rangeKey" IN ($3,\'current\') AND "fanId"=ANY($4::text[])',creatorId,campaignId,key,pageIds.map(x=>x.fanId)):[];
   const demands=rows.length&&db.creatorFanRefreshDemand?.findMany?await db.creatorFanRefreshDemand.findMany({
     where:{creatorId,onlyFansUserId:{in:rows.map(row=>row.fan.onlyFansUserId)}},take:take,
@@ -195,7 +197,7 @@ async function readCampaignFanPage({db,creatorId,campaignId,rangeKey:key="all",f
   return {ok:true,contractVersion:VERSION,creatorId,campaign,rangeKey:key,filter,projection,sourceCoverage:coverage,
     fans:pageIds.flatMap(({id})=>{
       const row=byId.get(id);if(!row)return [];
-      const fan=row.fan,demand=demandByFan.get(fan.onlyFansUserId),value=fanValueDto(fan.valueCurrent,now,projection.valueFreshnessMs);
+      const fan=row.fan,demand=demandByFan.get(fan.onlyFansUserId),value=fanValueDto(fan.valueCurrent,now,projection.valueFreshnessMs,fan.fieldIssueState);
       const fanDataStatus=demand?.status==="QUEUED"?(demand.activeRefreshJob?.status==="CLAIMED"?"RUNNING":"PENDING")
         :demand?.status==="FAILED"?"FAILED":value?.availability==="UNAVAILABLE"&&value.expiresAt&&+new Date(value.expiresAt)>+now?"UNAVAILABLE":value?.fresh?"AVAILABLE":"STALE";
       return [{id:row.id,externalClaimerId:row.externalClaimerId,attributedAt:row.attributedAt?.toISOString()||null,collectedAt:row.collectedAt.toISOString(),

@@ -68,8 +68,15 @@ test("Subscriber non-value outcomes cannot mutate canonical FanValue or satisfy 
   const authority = source("src/services/fan-data-authority-service.js");
   const observer = authority.slice(authority.indexOf("function subscriberDirectoryObservationFromItem"), authority.indexOf("async function projectSubscriberDirectoryItems"));
   const commit = authority.slice(authority.indexOf("async function commitFanFacts"), authority.indexOf("async function projectFanObservationBatch"));
-  assert.match(observer, /valueAvailability === VALUE_AVAILABILITY\.AVAILABLE && item\?\.totalSpentCents != null/);
-  assert.match(observer, /const value = subscriberValueAvailable \?[\s\S]*:\s*null/);
+  assert.match(observer, /valueAvailability === VALUE_AVAILABILITY\.AVAILABLE && include\("totalSpentCents"\)\)\s*\{\s*value\.totalSpentCents = item\.totalSpentCents;\s*\} else \{\s*value\.totalSpentCents = null;/);
+  assert.match(observer, /const hasValue = value\.totalSpentCents != null[\s\S]*COMPONENTS\.some[\s\S]*value: hasValue \? value : null/);
+  const { confirmedValueAt } = require("./fan-value-field-authority");
+  const version = "2026-12-15T00:00:00.000Z|0600|SUBSCRIBER_DIRECTORY|component";
+  for (const availability of ["UNAVAILABLE", "NOT_FETCHED", "MALFORMED", "AVAILABLE"]) {
+    const partial = { availability, messagesSpentCents: 800, messagesSpentCentsAuthorityVersion: version,
+      valueObservedAt: new Date(), platformReportedTotalSpendCents: 900 };
+    assert.equal(confirmedValueAt(partial), null, "a component cannot satisfy the campaign total");
+  }
   assert.match(commit, /const valueFanIds = rows\.filter\(\(row\) => row\.value\)/);
   assert.match(authority, /projectSubscriberDirectoryItems[\s\S]*dbAuthorityNow/);
 });

@@ -178,13 +178,15 @@ test("identity inverse physical commit order cannot roll T12 back to T11", async
   assert.equal(tx.fan.username, "T12");
 });
 
-test("relationship missing does not clear known value while explicit null does", async () => {
+test("relationship missing and unproven null preserve the known expiry and version", async () => {
   const tx = authorityTx({ fan: baseFan() });
   await projectRelationship(tx, "2026-08-30T10:00:00Z", { fanSubscriptionExpiresAt: "2026-09-30T00:00:00Z", canReceiveChatMessage: true });
   await projectRelationship(tx, "2026-08-30T11:00:00Z", { canReceiveChatMessage: false });
   assert.equal(tx.relationship.fanSubscriptionExpiresAt.toISOString(), "2026-09-30T00:00:00.000Z");
+  const version = tx.relationship.fanSubscriptionExpiresAtAuthorityVersion;
   await projectRelationship(tx, "2026-08-30T12:00:00Z", { fanSubscriptionExpiresAt: null });
-  assert.equal(tx.relationship.fanSubscriptionExpiresAt, null);
+  assert.equal(tx.relationship.fanSubscriptionExpiresAt.toISOString(), "2026-09-30T00:00:00.000Z");
+  assert.equal(tx.relationship.fanSubscriptionExpiresAtAuthorityVersion, version);
 });
 
 test("relationship partial fields have independent freshness", async () => {
@@ -196,14 +198,20 @@ test("relationship partial fields have independent freshness", async () => {
   assert.equal(tx.relationship.creatorFollowsFan, true);
 });
 
-test("relationship explicit null clears a boolean while omission preserves it", async () => {
+test("relationship preserves an unknown boolean but recognizes explicit hidden presence", async () => {
   const tx = authorityTx({ fan: baseFan() });
   await projectRelationship(tx, "2026-08-30T10:00:00Z", { blocked: true, restricted: true });
   await projectRelationship(tx, "2026-08-30T11:00:00Z", { restricted: false });
   assert.equal(tx.relationship.blocked, true);
   assert.equal(tx.relationship.restricted, false);
-  await projectRelationship(tx, "2026-08-30T12:00:00Z", { blocked: null });
-  assert.equal(tx.relationship.blocked, null);
+  const version = tx.relationship.blockedAuthorityVersion;
+  await projectRelationship(tx, "2026-08-30T12:00:00Z", { blocked: null, lastSeenAt: null });
+  assert.equal(tx.relationship.blocked, true);
+  assert.equal(tx.relationship.blockedAuthorityVersion, version);
+  assert.equal(tx.relationship.lastSeenAt, null);
+  assert.ok(tx.relationship.lastSeenAtAuthorityVersion);
+  await projectRelationship(tx, "2026-08-30T13:00:00Z", { blocked: false });
+  assert.equal(tx.relationship.blocked, false);
 });
 
 test("relationship inverse physical commit order cannot roll T12 back to T11", async () => {
@@ -226,11 +234,13 @@ test("AVAILABLE zero is a real business fact", async () => {
   assert.equal(tx.value.platformReportedTotalSpendCents, 0n);
 });
 
-test("MALFORMED newer observation changes availability but preserves last known numeric value", async () => {
+test("MALFORMED newer observation cannot change confirmed total, availability or clock", async () => {
   const tx = authorityTx({ fan: baseFan() });
   await projectValue(tx, "2026-08-29T12:00:00Z", 12500, "AVAILABLE", { messagesSpentCents: 5000 });
+  const prior = {...tx.value};
   await projectValue(tx, "2026-08-30T12:00:00Z", null, "MALFORMED");
-  assert.equal(tx.value.availability, "MALFORMED");
+  assert.equal(tx.value.availability, "AVAILABLE");
+  assert.deepEqual(tx.value, prior);
   assert.equal(tx.value.platformReportedTotalSpendCents, 12500n);
   assert.equal(tx.value.messagesSpentCents, 5000n);
 });
@@ -309,7 +319,10 @@ test("event and campaign writers use canonical identity projector rather than di
     "src/services/notification-facts-service.js",
     "src/services/creator-analytics-ledger-service.js",
   ].map(read).join("\n");
-  assert.match(files, /projectFanIdentity/);
+  // Both event writers and the campaign page must call the canonical projectors.
+  assert.match(read("src/services/financial-transactions-service.js"), /projectEventFanIdentities\(tx,/);
+  assert.match(read("src/services/notification-facts-service.js"), /projectEventFanIdentities\(tx,/);
+  assert.match(read("src/services/creator-analytics-ledger-service.js"), /await projectFanObservationBatch\(tx,/);
   assert.doesNotMatch(files, /creatorFan\.(?:update|upsert|create)\s*\(/);
   const financial = read("src/services/financial-transactions-service.js");
   const notifications = read("src/services/notification-facts-service.js");
@@ -388,18 +401,30 @@ test("campaign current value read model preserves unknown instead of coercing it
   assert.equal(value.available,false);assert.equal(value.platformReportedTotalSpendCents,null);assert.equal(value.messagesSpentCents,null);
   const zero=fanValueDto({availability:'AVAILABLE',valueObservedAt:now,platformReportedTotalSpendCents:0n,source:'USER_PROFILE'},now);
   assert.equal(zero.available,true);assert.equal(zero.platformReportedTotalSpendCents,0);
-  const ledger=read('src/services/creator-analytics-ledger-service.js');
-  assert.match(ledger, /avatarUrl:\s*text\(item\.avatarUrl, 1200\)/);
-  assert.match(ledger, /headerUrl:\s*text\(item\.headerUrl, 1200\)/);
+  assert.equal(zero.fresh,false);
+  const {identityFields}=require('./campaign-fan-page');
+  const issues=[];
+  const accepted=identityFields({avatarUrl:'https://img.example/a',headerUrl:'https://img.example/h'},issues);
+  assert.equal(accepted.avatarUrl,'https://img.example/a');
+  assert.equal(accepted.headerUrl,'https://img.example/h');
+  const invalid=identityFields({avatarUrl:{},headerUrl:['img']},issues);
+  assert.equal(invalid.avatarUrl,undefined);
+  assert.equal(invalid.headerUrl,undefined);
+  assert.deepEqual(issues.map(i=>i.field),['avatarUrl','headerUrl']);
 });
 
 
-test("current value aggregates exclude unavailable or malformed observations", () => {
+test("current value aggregates exclude unavailable or malformed, keep legacy amount stale", () => {
   const {valueMetrics}=require('./campaign-read-projection-service');
   const now=new Date('2026-08-08');
-  for(const row of [{availability:'UNAVAILABLE',fetchedAt:now,totalNetCents:9000n},{availability:'AVAILABLE',fetchedAt:null,totalNetCents:9000n}]) {
+  for(const row of [{availability:'UNAVAILABLE',fetchedAt:now,totalNetCents:9000n},{availability:'MALFORMED',fetchedAt:null,totalNetCents:9000n},{availability:'AVAILABLE',fetchedAt:null,totalNetCents:null}]) {
     const {metrics}=valueMetrics(row,now);assert.equal(metrics.ofValueKnownFans,'0');assert.equal(metrics.knownPlatformReportedFanSpendCents,'0');assert.equal(metrics.ofValueUnknownFans,'1');
   }
+  const {metrics,fresh}=valueMetrics({availability:'AVAILABLE',fetchedAt:null,totalNetCents:9000n},now);
+  assert.equal(fresh,false);
+  assert.equal(metrics.ofValueKnownFans,'1');
+  assert.equal(metrics.knownPlatformReportedFanSpendCents,'9000');
+  assert.equal(metrics.ofValueUnknownFans,'0');
 });
 
 
@@ -455,8 +480,13 @@ test('partial spend survives unavailable or malformed totals with independent fi
   assert.equal(dto.messagesSpentCents, 1200);
   assert.equal(dto.fieldFreshness.messagesSpentCents.fresh, false);
   assert.equal(dto.fieldAuthority.messagesSpentCents.observedAt, '2026-10-20T00:00:00.000Z');
+  const prior={...tx.value};
   await projectValue(tx, '2026-10-22T00:20:00Z', null, 'MALFORMED', { tipsSpentCents: 500 });
   assert.equal(tx.value.platformReportedTotalSpendCents, 2000n);
   assert.equal(tx.value.tipsSpentCents, 500n);
-  assert.equal(tx.value.availability, 'MALFORMED');
+  assert.equal(tx.value.availability, 'AVAILABLE');
+  assert.equal(tx.value.availabilityAuthorityVersion,prior.availabilityAuthorityVersion);
+  assert.equal(tx.value.platformReportedTotalSpendCentsAuthorityVersion,prior.platformReportedTotalSpendCentsAuthorityVersion);
+  assert.equal(tx.value.valueObservedAt,prior.valueObservedAt);
+  assert.notEqual(tx.value.tipsSpentCentsAuthorityVersion,prior.tipsSpentCentsAuthorityVersion);
 });

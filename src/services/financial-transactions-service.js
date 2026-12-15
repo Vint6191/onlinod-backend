@@ -6,6 +6,7 @@ const { runDbTransaction } = require("./db-transaction-service");
 const prisma = require("../prisma");
 const { dbAuthorityNow } = require("./db-time-authority-service");
 const { dispatchTeamMoneyReconciliationForCanonicalFact } = require("./team-money-reconciliation-service");
+const { exactFanId, validFanText } = require("./fan-data-input");
 const { projectEventFanIdentities } = require("./fan-data-authority-service");
 const { lockCreatorFacts } = require("./creator-fact-write-authority");
 const { normalizeUsdCurrency, requireUsdCurrency } = require("./usd-money-contract");
@@ -71,6 +72,11 @@ function clean(value, max = 220) {
   const text = String(value).trim();
   return text ? text.slice(0, max) : null;
 }
+function participantText(value, max) {
+  if (!validFanText(value)) return null;
+  const text = value.trim();
+  return text && text.length <= max ? text : null;
+}
 function strictDate(value) {
   return receipts.date(value);
 }
@@ -113,7 +119,7 @@ function normalizeTransaction(row, index, page) {
     mapped.projectionStatus = "STORED_ONLY";
     mapped.reasonCode = "nonpositive_transaction_not_projected";
   }
-  const fanOnlyFansUserId = clean(source.fanOnlyFansUserId ?? user.id ?? source.userId ?? source.user_id, 180);
+  const fanOnlyFansUserId = exactFanId(source.fanOnlyFansUserId ?? user.id ?? source.userId ?? source.user_id);
   return {
     rejected: false,
     page,
@@ -125,9 +131,9 @@ function normalizeTransaction(row, index, page) {
     saleType: mapped.saleType,
     reasonCode: amountCents === null ? "GROSS_UNAVAILABLE" : mapped.reasonCode,
     fanOnlyFansUserId,
-    fanUsername: clean(source.fanUsername ?? user.username, 180),
-    fanDisplayName: clean(source.fanDisplayName ?? user.name ?? user.displayName, 255),
-    fanAvatarUrl: clean(source.fanAvatarUrl ?? user.avatar ?? user.avatarUrl ?? user.avatarThumbs?.c144 ?? user.avatarThumbs?.c50, 1200),
+    fanUsername: participantText(source.fanUsername ?? user.username, 180),
+    fanDisplayName: participantText(source.fanDisplayName ?? user.name ?? user.displayName, 255),
+    fanAvatarUrl: participantText(source.fanAvatarUrl ?? user.avatar ?? user.avatarUrl ?? user.avatarThumbs?.c144 ?? user.avatarThumbs?.c50, 1200),
     amountCents,
     feeCents: sourceCents(source.feeCents, source.fee),
     netCents,
@@ -141,6 +147,9 @@ function normalizeTransaction(row, index, page) {
 }
 
 async function resolveFans(tx, job, rows, now) {
+  // Verified history has an immutable server-issued observation window.
+  // Live and legacy recovery publications cannot borrow their commit time.
+  const started = job.sourceJobId === null ? null : observationStartForJob(job);
   return projectEventFanIdentities(tx, rows.filter(row => row.fanOnlyFansUserId).map(row => ({
     agencyId: job.agencyId,
     creatorId: job.creatorId,
@@ -150,7 +159,7 @@ async function resolveFans(tx, job, rows, now) {
     avatarUrl: row.fanAvatarUrl,
     activityObservedAt: row.occurredAt,
     source: "FINANCIAL_TRANSACTION",
-  })), now);
+  })), started || now, { hintOnly: !started });
 }
 
 async function runInTransaction(db, callback) {

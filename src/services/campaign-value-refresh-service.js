@@ -1,5 +1,7 @@
 "use strict";
 
+const { confirmedValueTimeSql } = require("./fan-value-field-authority");
+
 const { COLLECTION_FUTURE_SKEW_TOLERANCE_MS } = require("./analytics-freshness-policy");
 const { signalCampaignFanRefreshPromotion } = require("./campaign-fan-refresh-queue-service");
 const MAX_FANS = 100;
@@ -22,9 +24,10 @@ async function requestExpiredCampaignValues({ tx, agencyId, creatorId, fanIds, n
       SELECT f."onlyFansUserId" FROM unnest($3::text[]) input(id)
       JOIN "CreatorFan" f ON f."id"=input.id AND f."agencyId"=$1 AND f."creatorId"=$2
       LEFT JOIN "CreatorFanValueCurrent" v ON v."agencyId"=$1 AND v."creatorId"=$2 AND v."fanId"=f."id"
+      CROSS JOIN LATERAL (SELECT ${confirmedValueTimeSql()} AS "at" OFFSET 0) proof
       WHERE EXISTS(SELECT 1 FROM "CreatorCampaignFan" m WHERE m."agencyId"=$1 AND m."creatorId"=$2 AND m."fanId"=f."id")
-        AND (v."fetchedAt" IS NULL OR v."fetchedAt"<"phase3_utc_timestamp"($4::timestamptz)
-          OR v."fetchedAt">"phase3_utc_timestamp"($6::timestamptz))
+        AND (proof."at" IS NULL OR proof."at"<"phase3_utc_timestamp"($4::timestamptz)
+          OR proof."at">"phase3_utc_timestamp"($6::timestamptz))
     )
     INSERT INTO "CreatorFanRefreshDemand" AS d
       ("id","agencyId","creatorId","onlyFansUserId","requestedFreshnessCutoffAt","requestedRevision",

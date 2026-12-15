@@ -6,10 +6,12 @@ const { runDbTransaction } = require("./db-transaction-service");
 const crypto = require("node:crypto");
 const prisma = require("../prisma");
 const { dbAuthorityNow } = require("./db-time-authority-service");
+const { validFanText } = require("./fan-data-input");
 const { parseStrictIsoDateTime } = require("./strict-date-time");
 const { projectSubscriptionFacts } = require("./creator-analytics-projection-service");
 const { lockCreatorFacts, mergeNotificationMoney, transactionIdentityConflict, retainKnownFan } = require("./creator-fact-write-authority");
 const { dispatchTeamMoneyReconciliationForCanonicalFact } = require("./team-money-reconciliation-service");
+const { observationStartForJob } = require("./analytics-observation-time");
 const { projectEventFanIdentities } = require("./fan-data-authority-service");
 const { normalizeUsdCurrency } = require("./usd-money-contract");
 
@@ -139,14 +141,14 @@ function normalizeEvent(raw, creatorId) {
   const reject = (code) => ({ rejected: code, sourceType });
   if (event.creatorId != null && event.creatorId !== creatorId) return reject("NOTIFICATION_CREATOR_SCOPE_MISMATCH");
   for (const key of ["eventType", "type"]) {
-    if (event[key] != null && (typeof event[key] !== "string" || /[\u0000-\u001f\u007f]/.test(event[key]))) return reject("INVALID_NOTIFICATION_TYPE");
+    if (event[key] != null && !validFanText(event[key])) return reject("INVALID_NOTIFICATION_TYPE");
   }
   for (const key of ["notificationId", "transactionId", "purchaseId", "tipId", "externalEventId", "fanId", "dialogId", "messageId", "postId", "commentId", "likeId"]) {
     const value = event[key];
     if (value == null) continue;
     if ((typeof value !== "string" && typeof value !== "number")
       || (typeof value === "number" && (!Number.isSafeInteger(value) || value < 0))
-      || (typeof value === "string" && (/[\u0000-\u001f\u007f]/.test(value) || /^-\d+$/.test(value.trim())))) return reject("INVALID_NOTIFICATION_IDENTIFIER");
+      || (typeof value === "string" && (!validFanText(value) || /^-\d+$/.test(value.trim())))) return reject("INVALID_NOTIFICATION_IDENTIFIER");
   }
   for (const value of [event.fanUsername, event.username, event.fanName, event.name,
     event.fanAvatarUrl, event.avatarUrl, event.avatar, object(event.user).avatar, object(event.user).avatarUrl]) {
@@ -453,7 +455,11 @@ function buildFactData({ fact, job, deviceId, fanRecordIds, now }) {
   return { ...financial, eventType: fact.eventType, observedPriceCents: fact.observedPriceCents, occurredAt: fact.occurredAt };
 }
 
-async function resolveFans(tx, { agencyId, creatorId, facts, now }) {
+async function resolveFans(tx, { job, facts, now }) {
+  const { agencyId, creatorId } = job;
+  // Live batches can sit in a Desktop outbox and reappear under another
+  // batch id. The only trusted collection boundary belongs to a scan.
+  const started = job.sourceJobId === null ? null : observationStartForJob(job);
   const observations = [];
   for (const fact of facts) {
     if (!fact.externalFanId) continue;
@@ -468,7 +474,7 @@ async function resolveFans(tx, { agencyId, creatorId, facts, now }) {
       source: "LIVE_NOTIFICATION",
     });
   }
-  const projected = await projectEventFanIdentities(tx, observations, now);
+  const projected = await projectEventFanIdentities(tx, observations, started || now, { hintOnly: !started });
   return { fanRecordIds: new Map([...projected.fans.values()].map((fan) => [fan.onlyFansUserId, fan.id])),
     identityHintConflicts: projected.ambiguousFields };
 }
@@ -897,7 +903,7 @@ async function ingestNotificationFacts({ job, deviceId, result, db = prisma, com
       if (lockedBatch?.status === "COMMITTED" || lockedBatch?.status === "PARTIAL") {
         return { replayed: true, response: terminalReplayResponse(lockedBatch, result, job) };
       }
-      const { fanRecordIds, identityHintConflicts } = await resolveFans(tx, { agencyId: job.agencyId, creatorId: job.creatorId, facts, now });
+      const { fanRecordIds, identityHintConflicts } = await resolveFans(tx, { job, facts, now });
       const groups = {
         sale: facts.filter((fact) => fact.kind === "sale"),
         tip: facts.filter((fact) => fact.kind === "tip"),

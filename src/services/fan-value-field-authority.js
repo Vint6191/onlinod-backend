@@ -1,38 +1,65 @@
 "use strict";
 
 const { trustedCollectionTimestamp, CAMPAIGN_FAN_VALUE_FRESHNESS_MS } = require("./analytics-freshness-policy");
+const { authorityTimeSql } = require("./fan-subscription-decision");
 
-const VALUE_FIELDS = Object.freeze(["platformReportedTotalSpendCents", "messagesSpentCents", "subscriptionsSpentCents", "tipsSpentCents", "postsSpentCents", "streamsSpentCents"]);
+const TOTAL = "platformReportedTotalSpendCents";
+const VALUE_FIELDS = Object.freeze([TOTAL, "messagesSpentCents", "subscriptionsSpentCents", "tipsSpentCents", "postsSpentCents", "streamsSpentCents"]);
 
 function fieldAuthority(version) {
   if (typeof version !== "string") return null;
   const [at, priority, source, digest] = version.split("|");
   const observedAt = new Date(at);
-  if (!digest || !source || !Number.isFinite(+observedAt)) return null;
-  return { authorityVersion: version, observedAt: observedAt.toISOString(), source, priority: Number(priority) };
+  if (!digest || !source || !/^\d+$/.test(priority) || !Number.isFinite(+observedAt)
+      || observedAt.toISOString() !== at || at < "1971-") return null;
+  return { authorityVersion: version, observedAt: at, source, priority: Number(priority) };
 }
 
 function valueFieldAuthority(value) {
   return Object.fromEntries([...VALUE_FIELDS, "availability", "lastActivityAt"].map(field => [field, fieldAuthority(value?.[`${field}AuthorityVersion`])]));
 }
 
-function valueFieldState(value, now, freshnessMs = CAMPAIGN_FAN_VALUE_FRESHNESS_MS) {
-  const authority = valueFieldAuthority(value);
-  const fields = Object.fromEntries(VALUE_FIELDS.map(field => {
-    // Legacy totals were always accompanied by the profile timestamp. Component
-    // timestamps cannot be inferred from a later, unrelated profile field.
-    const observed = trustedCollectionTimestamp(authority[field]?.observedAt
-      ?? (field === "platformReportedTotalSpendCents" ? value?.valueObservedAt : null), now);
-    const known = value?.[field] != null && Boolean(observed);
-    const fresh = Boolean(known && observed && +observed + freshnessMs > +now);
-    return [field, { known, fresh, observedAt: observed?.toISOString() || null,
-      expiresAt: observed ? new Date(+observed + freshnessMs).toISOString() : null }];
-  }));
-  // Expiry limits claims of freshness, not the lifetime of a saved observation.
-  // Keep `available` strict for collectors/decisions; display readers use `known`.
-  return { authority, fields,
-    known: value?.availability === "AVAILABLE" && fields.platformReportedTotalSpendCents.known,
-    available: value?.availability === "AVAILABLE" && fields.platformReportedTotalSpendCents.fresh };
+function hasConflict(issues, field) {
+  const state = issues?.state ?? issues;
+  return state?.[field]?.active === true && state[field].code === "CONFLICT";
 }
 
-module.exports = { VALUE_FIELDS, fieldAuthority, valueFieldAuthority, valueFieldState };
+// A monetary requirement is discharged by a reported total or an explicit
+// unavailability observation. Row activity and component clocks are irrelevant.
+function confirmedValueAt(value, issues) {
+  if (hasConflict(issues, TOTAL)) return null;
+  const field = value?.availability === "UNAVAILABLE" ? "availability"
+    : value?.availability === "AVAILABLE" && (value[TOTAL] ?? value.totalNetCents) != null ? TOTAL : null;
+  const version = field && fieldAuthority(value[field + "AuthorityVersion"]);
+  return version ? new Date(version.observedAt) : null;
+}
+
+// Both aliases are fixed by internal queries. authorityTimeSql checks the
+// calendar (including leap days) before casting any legacy version to SQL time.
+function confirmedValueTimeSql(v = "v", fan = "f") {
+  const valid = field => `CASE WHEN ${v}."${field}AuthorityVersion" ~ '^[^|]+[|][0-9]+[|][^|]+[|][^|]+'
+    THEN ${authorityTimeSql(v, field)} AT TIME ZONE 'UTC' END`;
+  return `(CASE WHEN EXISTS (SELECT 1 FROM "FanFieldDiagnostics" issue WHERE issue."fanId"=${fan}."id"
+      AND issue."state"->'${TOTAL}' @> '{"active":true,"code":"CONFLICT"}'::jsonb) THEN NULL
+    WHEN ${v}."availability"='AVAILABLE' AND ${v}."totalNetCents" IS NOT NULL THEN ${valid(TOTAL)}
+    WHEN ${v}."availability"='UNAVAILABLE' THEN ${valid("availability")} END)`;
+}
+
+function valueFieldState(value, now, freshnessMs = CAMPAIGN_FAN_VALUE_FRESHNESS_MS, issues) {
+  const authority = valueFieldAuthority(value);
+  const fields = Object.fromEntries(VALUE_FIELDS.map(field => {
+    const observed = trustedCollectionTimestamp(authority[field]?.observedAt, now);
+    // A stored legacy amount is displayable with unknown age. A timestamp
+    // from the future cannot establish a currently known amount.
+    const known = value?.[field] != null && (!authority[field] || Boolean(observed));
+    const eligible = known && observed && !hasConflict(issues, field) && (field !== TOTAL || value?.availability === "AVAILABLE");
+    const fresh = Boolean(eligible && +observed + freshnessMs > +now);
+    return [field, { known, fresh, observedAt: observed?.toISOString() || null,
+      expiresAt: eligible ? new Date(+observed + freshnessMs).toISOString() : null }];
+  }));
+  return { authority, fields,
+    known: value?.availability === "AVAILABLE" && fields[TOTAL].known,
+    available: value?.availability === "AVAILABLE" && fields[TOTAL].fresh };
+}
+
+module.exports = { VALUE_FIELDS, TOTAL, fieldAuthority, valueFieldAuthority, valueFieldState, confirmedValueAt, confirmedValueTimeSql, hasConflict };

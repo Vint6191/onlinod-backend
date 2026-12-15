@@ -1,4 +1,6 @@
 "use strict";
+const { exactFanId } = require("./fan-data-input");
+const { foreignCurrency, sanitizeFieldIssues } = require("./fan-field-merge");
 const { moduleQueueCounts } = require("./automation-queue-metrics");
 
 const crypto = require("node:crypto");
@@ -135,7 +137,6 @@ async function applySfsDiscoveryChunk({ db = prisma, job, deviceId = null, chunk
   const target = normalizeSfsTarget(payload.target, payload.sourcePostIds);
   if (!target) return discoveryCoverage.acceptProfile(db, job, payload, { applied: 0 });
   const producerObservedAt = dateOrNull(payload.observedAt);
-  const receivedAt = new Date();
   const params = object(job.params);
   const observationTokenVersion = int(params.observationTokenVersion, 0);
   let observedAt = null;
@@ -164,11 +165,27 @@ async function applySfsDiscoveryChunk({ db = prisma, job, deviceId = null, chunk
   const sourceJobId = clean(job.id, 180);
   if (!sourceJobId) throw new Error("SFS_DISCOVERY_SOURCE_JOB_REQUIRED");
 
-  const suppliedObservation = object(payload.fanObservation);
+  // The resolved target owns the read token. A nested observation belonging
+  // to another profile cannot supply facts, even under the target's ID.
+  const nested = object(payload.fanObservation);
+  const nestedId = exactFanId(nested.onlyFansUserId);
+  if (nested.onlyFansUserId != null && !nestedId) {
+    return discoveryCoverage.acceptProfile(db, job, { ...payload, errorCode: "FAN_DATA_ID_INVALID" }, { applied: 0 });
+  }
+  const suppliedObservation = !nestedId || nestedId === target.targetUserId ? nested : {};
+  const fieldIssues = sanitizeFieldIssues(suppliedObservation.fieldIssues);
+  const foreign = foreignCurrency(payload.target, suppliedObservation, suppliedObservation.relationship);
+  if (foreign && (payload.target?.subscribePriceCents != null || payload.target?.subscribePrice != null ||
+      payload.target?.subscriptionPrice != null || payload.target?.price != null || suppliedObservation.relationship?.subscribePriceCents != null)) {
+    fieldIssues.push({field:"subscribePriceCents",code:"UNSUPPORTED_CURRENCY",...foreign});
+  }
+  const rejectPrice = fieldIssues.some(issue => issue.field === "subscribePriceCents");
+  if (rejectPrice) target.subscribePriceCents = null;
   const identityFacts = Object.keys(object(suppliedObservation.identity)).length
     ? object(suppliedObservation.identity)
     : { username: target.username, platformDisplayName: target.displayName, avatarUrl: target.avatarUrl };
-  const suppliedRelationship = object(suppliedObservation.relationship);
+  const suppliedRelationship = { ...object(suppliedObservation.relationship) };
+  if (rejectPrice) delete suppliedRelationship.subscribePriceCents;
   const relationshipFacts = Object.keys(suppliedRelationship).length ? suppliedRelationship : {
     ...(target.creatorFollowing !== null && target.creatorFollowing !== undefined ? { creatorFollowsFan: target.creatorFollowing } : {}),
     ...(target.subscribePriceCents !== null && target.subscribePriceCents !== undefined ? { subscribePriceCents: target.subscribePriceCents } : {}),
@@ -178,6 +195,8 @@ async function applySfsDiscoveryChunk({ db = prisma, job, deviceId = null, chunk
   // payload contributes facts only.
   const canonicalItem = {
     onlyFansUserId: target.targetUserId,
+    fieldIssues: sanitizeFieldIssues(fieldIssues),
+    ...foreignCurrency(payload.target, suppliedObservation),
     ...(Object.keys(identityFacts).length ? { identity: { ...identityFacts, source: "USER_PROFILE", observedAt } } : {}),
     ...(Object.keys(relationshipFacts).length ? { relationship: { ...relationshipFacts, source: "USER_PROFILE", observedAt } } : {}),
     ...(Object.keys(valueFacts).length ? { value: { ...valueFacts, source: "USER_PROFILE", observedAt } } : {}),
@@ -224,7 +243,7 @@ async function applySfsDiscoveryChunk({ db = prisma, job, deviceId = null, chunk
 
       const usedForever = existing?.usedForever === true;
       const data = {
-        usedForever, targetUserId: target.targetUserId, username: target.username, displayName: target.displayName, avatarUrl: target.avatarUrl,
+        usedForever, targetUserId: target.targetUserId, username: target.username, displayName: target.displayName ?? existing?.displayName ?? null, avatarUrl: target.avatarUrl ?? existing?.avatarUrl ?? null,
         subscribePriceCents: target.subscribePriceCents, isWantComments: target.isWantComments,
         creatorFollowing: target.creatorFollowing, sourcePostIds: target.sourcePostIds, lastSeenAt: observedAt,
         discoveryObservedAt: observedAt, discoverySourceJobId: sourceJobId,
@@ -253,7 +272,7 @@ async function applySfsDiscoveryChunk({ db = prisma, job, deviceId = null, chunk
     items: [canonicalItem],
     allowedSources: ["USER_PROFILE"],
     observedAtPolicy: "TRUSTED_INPUT",
-    receivedAt,
+    receivedAt: observedAt,
   });
   return discoveryCoverage.acceptProfile(db, job, payload, { ...candidateResult, fanProjection });
 }

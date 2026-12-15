@@ -44,9 +44,9 @@ test('a new traversal preserves failed demand quarantine and accounts failed wor
  assert.equal([...h.work.values()][0].status,'FAILED');assert.equal(h.coverage.fanValueFailed,1);assert.equal(h.coverage.fanValueOutstanding,0);assert.equal(h.coverage.fanValueFreshnessStatus,'PARTIAL');
 });
 test('unavailable value is fresh evidence with unknown money and a real expiration clock',()=>{
- const result=valueMetrics({fetchedAt:start,availability:'UNAVAILABLE',totalNetCents:999},start);
+ const result=valueMetrics({fetchedAt:start,availabilityAuthorityVersion:start.toISOString()+'|0700|USER_PROFILE|digest',availability:'UNAVAILABLE',totalNetCents:999},start);
  assert.equal(result.fresh,true);assert.equal(result.metrics.ofValueKnownFans,'0');assert.equal(result.metrics.ofValueFreshFans,'1');assert.equal(+result.due,+start+TTL);
- const expired=valueMetrics({fetchedAt:start,availability:'UNAVAILABLE'},new Date(+start+TTL));assert.equal(expired.fresh,false);assert.equal(expired.metrics.ofValueStaleFans,'1');
+ const expired=valueMetrics({fetchedAt:start,availabilityAuthorityVersion:start.toISOString()+'|0700|USER_PROFILE|digest',availability:'UNAVAILABLE'},new Date(+start+TTL));assert.equal(expired.fresh,false);assert.equal(expired.metrics.ofValueStaleFans,'1');
 });
 test('future observation does not satisfy a present demand; invalid run fails before dereference',async()=>{
  assert.equal(campaignFanRefreshIsFresh(new Date(+start+300001),start,start),false);

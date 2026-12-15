@@ -115,7 +115,7 @@ router.post("/observations", async (req, res) => {
         causalObservedAt,
       });
       await require("../services/unfollow-relationship-recovery").rememberObservation(
-        tx, scope.delivery, items, causalObservedAt,
+        tx, scope.delivery, items, causalObservedAt, projected.acceptedFieldsByFan,
       );
       return projected;
     });

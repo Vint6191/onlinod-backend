@@ -8,6 +8,7 @@ const { boundedFanIds } = require("./fan-data-input");
 const { targetsFor, commonFields } = require("./fan-refresh-targets");
 const { compatibleFieldsSatisfied, requestsValue } = require("./fan-data-batch-authority");
 
+const { TOTAL } = require("./fan-value-field-authority");
 const budget = require("./fan-audience-budget");
 const FRESH_MS = 120_000;
 const RETRY_MS = 60_000;
@@ -213,18 +214,17 @@ function safeCode(code, fallback) {
 
 // Called after projection in the same transaction as the checked prefix.
 // The pending MALFORMED item, if any, is outside chunkResult.fanIds.
-async function recordFanPoint({ db, job, chunkResult, failureReceipt, now }) {
+async function recordFanPoint({ db, job, chunkResult, failureReceipt, now, acceptedFieldsByFan, fieldIssues = [] }) {
   const ids = chunkResult.fanIds || [];
   if (!ids.length) return;
   const key = demandsFor(job.params);
   const target = targetsFor(job.params);
   const quarantined = new Set(failureReceipt?.quarantinedFanIds || []);
   const failure = new Map((chunkResult.terminalFailures || []).map(item => [item.fanId, item.code]));
-  const items = new Map((chunkResult.items || []).map(item => [String(item.onlyFansUserId),item]));
   const cached = new Set(chunkResult.reusedFanIds || []), missing = new Set(chunkResult.reusedUnavailableFanIds || []);
-  const current = ids.some(id => target(id).refreshFields.length) ? await db.creatorFan.findMany({
-    where: { creatorId: job.creatorId, onlyFansUserId: { in: ids } }, include: { relationshipCurrent:true, valueCurrent:true },
-  }) : [];
+  const current = await db.creatorFan.findMany({
+    where: { creatorId: job.creatorId, onlyFansUserId: { in: ids } }, include: { relationshipCurrent:true, valueCurrent:true, fieldIssueState:true },
+  });
   const byId = new Map(current.map(fan => [fan.onlyFansUserId,fan]));
   const { campaignFanRefreshIsFresh } = require("./campaign-fan-refresh-queue-service");
   const reads = new Map();
@@ -234,20 +234,26 @@ async function recordFanPoint({ db, job, chunkResult, failureReceipt, now }) {
     for (const row of rows) reads.set(row.fanId,row.audienceAttempt);
   }
   const records = ids.map(fanId => {
-    const raw = items.get(fanId);
     const reuse = cached.has(fanId);
     const required = target(fanId).refreshFields;
     const monetary = requestsValue(required);
-    const unavailableValue = monetary && (missing.has(fanId) || raw?.value?.availability === "UNAVAILABLE");
-    // Reuse and a fresh response have the same burden of proof for each
-    // requested field. Spend availability is not a relationship fact.
-    const backed = required.length
-      ? compatibleFieldsSatisfied(byId.get(fanId), required, job.createdAt, now, campaignFanRefreshIsFresh, job.params)
-      : reuse || ["AVAILABLE","UNAVAILABLE"].includes(raw?.value?.availability);
+    const fan = byId.get(fanId);
+    const unavailableValue = monetary && (reuse ? missing.has(fanId) : fan?.valueCurrent?.availability === "UNAVAILABLE");
+    // The lease has already revalidated campaign reuse against its own
+    // potentially earlier cutoff. Fresh reads additionally need the accepted
+    // field mask: an older saved value cannot certify a rejected total.
+    const accepted = Array.isArray(acceptedFieldsByFan?.[fanId]) ? acceptedFieldsByFan[fanId] : [];
+    const fields = required.length ? required : ["value"];
+    const problem = fieldIssues.find(issue => issue.onlyFansUserId === fanId
+      && ((monetary && issue.field === TOTAL) || fields.includes(issue.field))
+      && !accepted.includes(issue.field));
+    const backed = !problem && (reuse && !required.length
+      || ((!monetary || reuse || accepted.includes(unavailableValue ? "availability" : TOTAL))
+        && compatibleFieldsSatisfied(fan, fields, job.createdAt, now, campaignFanRefreshIsFresh, job.params)));
     let outcome, code = null;
     if (!backed || (failure.has(fanId) && (monetary || failure.get(fanId) !== "OF_PROFILE_VALUE_MALFORMED"))) {
       outcome = "FAILED";
-      code = safeCode(failure.get(fanId), failure.has(fanId) ? "FAN_PROFILE_FAILED" : "FAN_FIELDS_MISSING");
+      code = safeCode(problem?.code ?? failure.get(fanId), failure.has(fanId) ? "FAN_PROFILE_FAILED" : "FAN_FIELDS_MISSING");
     } else if (reuse) outcome = unavailableValue ? "REUSED_UNAVAILABLE" : "REUSED";
     else outcome = unavailableValue ? "UNAVAILABLE" : "CONFIRMED";
     // Reusing a canonical fact never turns this dispatch into a new read.

@@ -5,7 +5,9 @@ const { parseFanDate: date, FIRST_VALID_FAN_TIME } = require("./fan-date");
 const { exactFanId, boundedFanIds } = require("./fan-data-input");
 const { valueFieldAuthority } = require("./fan-value-field-authority");
 const { requireUsdCurrency } = require("./usd-money-contract");
-const { fanUsdCents } = require("./currency-contract");
+const { TOTAL, COMPONENTS, identityFacts, relationshipFacts, normalizeFanMoney,
+  sanitizeFieldIssues, estimateValue, foreignCurrency } = require("./fan-field-merge");
+const { recordFanFieldIssues, readFanFieldIssues } = require("./fan-field-issues");
 const { runDbTransaction } = require("./db-transaction-service");
 
 
@@ -67,13 +69,14 @@ function identityCompleteness(input) {
   return known >= 4 ? "FULL" : known > 0 ? "PARTIAL" : "ID_ONLY";
 }
 function cleanIdentityFields(input, { rejectSynthetic = false } = {}) {
-  const username = text(input.username, 200)?.replace(/^@+/, "") || null;
-  const platformDisplayName = text(input.platformDisplayName ?? input.displayName, 500);
+  const facts = identityFacts(input);
+  const username = facts.username?.replace(/^@+/, "") || null;
+  const platformDisplayName = facts.platformDisplayName || null;
   return {
     username: rejectSynthetic && isSyntheticIdentity(username) ? null : username,
     platformDisplayName: rejectSynthetic && isSyntheticIdentity(platformDisplayName) ? null : platformDisplayName,
-    avatarUrl: text(input.avatarUrl, 1200),
-    headerUrl: text(input.headerUrl, 1200),
+    avatarUrl: facts.avatarUrl || null,
+    headerUrl: facts.headerUrl || null,
   };
 }
 
@@ -361,33 +364,7 @@ async function projectFanIdentity(tx, observation) {
 }
 
 function relationshipData(observation) {
-  const result = {};
-  const boolFields = [
-    "fanSubscribesToCreator",
-    "fanSubscriptionActive",
-    "creatorFollowsFan",
-    "canReceiveChatMessage",
-    "blocked",
-    "restricted",
-    "performer",
-  ];
-  for (const field of boolFields) {
-    if (observation[field] === null) result[field] = null;
-    else if (typeof observation[field] === "boolean") result[field] = observation[field];
-  }
-  const dateFields = ["fanSubscriptionExpiresAt", "creatorFollowExpiresAt", "lastSeenAt"];
-  for (const field of dateFields) {
-    if (observation[field] === null) result[field] = null;
-    else if (observation[field] !== undefined) {
-      const parsed = date(observation[field]);
-      if (parsed) result[field] = parsed;
-    }
-  }
-  const type = observation.fanSubscriptionType;
-  if (type === null || (typeof type === "string" && type.trim().length <= 100)) result.fanSubscriptionType = text(type, 100);
-  if (observation.subscribePriceCents === null) result.subscribePriceCents = null;
-  else if (Number.isSafeInteger(observation.subscribePriceCents) && observation.subscribePriceCents >= 0) result.subscribePriceCents = observation.subscribePriceCents;
-  return result;
+  return relationshipFacts(observation);
 }
 
 async function projectFanIdentityBatch(tx, observations) {
@@ -458,16 +435,16 @@ async function projectFanIdentityBatch(tx, observations) {
 /**
  * Event participants have an immutable OF id, but their embedded profile is a
  * mutable hint (including expiring image URLs), not a fact at the event's date.
- * Give those hints the server receipt clock, merge a page once per fan, and
- * withhold ambiguous fields. Money, activity dates and participant ids remain
+ * The caller supplies the immutable server read boundary or explicitly marks
+ * an undated hint. Money, activity dates and participant ids remain
  * exact. The strict profile/relationship/value projectors keep their conflict
  * checks; no database or monetary error is caught here.
  */
-async function projectEventFanIdentities(tx, observations, receivedAt) {
-  const observedAt = date(receivedAt);
+async function projectEventFanIdentities(tx, observations, boundary, { hintOnly = false } = {}) {
+  const observedAt = date(boundary);
   // The notification ingest contract permits a bounded legacy batch of 2,000;
   // ordinary financial/source pages are much smaller. Preserve that contract.
-  if (!receivedAt || !observedAt || !Array.isArray(observations) || observations.length > 2_000) {
+  if (!boundary || !observedAt || !Array.isArray(observations) || observations.length > 2_000) {
     throw new Error("Invalid event participant observation batch");
   }
   const grouped = new Map();
@@ -505,20 +482,24 @@ async function projectEventFanIdentities(tx, observations, receivedAt) {
     for (const row of rows) currentByKey.set(`${creatorId}\u0000${row.onlyFansUserId}`, row);
   }
   let ambiguousFields = 0;
+  const unversioned = [];
   const normalized = [...grouped.entries()].map(([key, group]) => {
     const input = { agencyId: group.agencyId, creatorId: group.creatorId, onlyFansUserId: group.onlyFansUserId,
       source: group.source, observedAt, activityObservedAt: group.firstActivity };
     const current = currentByKey.get(key);
-    for (const [field, , versionField] of IDENTITY_FIELDS) {
+    const hint = {};
+    for (const [field, column, versionField] of IDENTITY_FIELDS) {
       const values = group.fields.get(field);
       if (!values?.size) continue;
       const value = values.values().next().value;
-      if (values.size > 1 || sameGenerationContradiction(current?.[versionField], authorityVersion(observedAt, group.source, value))) {
+      if (values.size > 1 || (!hintOnly && sameGenerationContradiction(current?.[versionField], authorityVersion(observedAt, group.source, value)))) {
         ambiguousFields += 1;
         continue;
       }
-      input[field] = value;
+      if (!hintOnly) input[field] = value;
+      else if (current?.[column] == null && current?.[versionField] == null) hint[column] = value;
     }
+    if (Object.keys(hint).length) unversioned.push({ key, hint });
     return input;
   });
   // Activity endpoints are observations of the same fan, not more identity
@@ -531,19 +512,62 @@ async function projectEventFanIdentities(tx, observations, receivedAt) {
         source: group.source, observedAt, activityObservedAt: group.lastActivity,
       });
     }
-    return { fans: await projectFanIdentityBatch(tx, normalized), ambiguousFields };
   }
   const fans = await projectFanIdentityBatch(tx, normalized);
-  for (const [key, group] of grouped) {
+  if (typeof tx.$executeRawUnsafe !== "function") {
+    for (const [key, group] of grouped) {
+      const fan = fans.get(key);
+      if (fan && group.lastActivity && +group.lastActivity !== +group.firstActivity) await projectFanActivity(tx, fan, group.lastActivity);
+    }
+  }
+
+  // Unknown observation time is strictly weaker than any verified field.
+  // Apply only blank slots under the same authority lock and never manufacture
+  // a version from receipt time. A prior, still-in-flight profile can win later.
+  const fills = [];
+  for (const { key, hint } of unversioned) {
     const fan = fans.get(key);
-    if (fan && group.lastActivity && +group.lastActivity !== +group.firstActivity) await projectFanActivity(tx, fan, group.lastActivity);
+    if (!fan) continue;
+    const patch = {};
+    for (const [, column, version] of IDENTITY_FIELDS) {
+      if (hint[column] && fan[column] == null && fan[version] == null) patch[column] = hint[column];
+    }
+    if (!Object.keys(patch).length) continue;
+    patch.identityCompleteness = identityCompleteness({ ...fan, ...patch, platformDisplayName: patch.displayName || fan.displayName });
+    fills.push({ id: fan.id, ...patch });
+    Object.assign(fan, patch);
+  }
+  if (fills.length && typeof tx.$executeRawUnsafe === "function") {
+    await tx.$executeRawUnsafe(`UPDATE "CreatorFan" f SET
+      username=COALESCE(f.username, i.username),
+      "displayName"=COALESCE(f."displayName", i."displayName"),
+      "avatarUrl"=COALESCE(f."avatarUrl", i."avatarUrl"),
+      "headerUrl"=COALESCE(f."headerUrl", i."headerUrl"),
+      "identityCompleteness"=i."identityCompleteness", "updatedAt"=NOW()
+      FROM jsonb_to_recordset($1::jsonb) AS i(id text, username text, "displayName" text,
+        "avatarUrl" text, "headerUrl" text, "identityCompleteness" text)
+      WHERE f.id=i.id
+        AND (i.username IS NULL OR (f.username IS NULL AND f."usernameAuthorityVersion" IS NULL))
+        AND (i."displayName" IS NULL OR (f."displayName" IS NULL AND f."displayNameAuthorityVersion" IS NULL))
+        AND (i."avatarUrl" IS NULL OR (f."avatarUrl" IS NULL AND f."avatarAuthorityVersion" IS NULL))
+        AND (i."headerUrl" IS NULL OR (f."headerUrl" IS NULL AND f."headerAuthorityVersion" IS NULL))`, JSON.stringify(fills));
+  } else {
+    for (const { id, ...data } of fills) {
+      const where = { id };
+      for (const [, column, version] of IDENTITY_FIELDS) {
+        if (data[column] != null) Object.assign(where, { [column]: null, [version]: null });
+      }
+      await tx.creatorFan.updateMany({ where, data });
+    }
   }
   return { fans, ambiguousFields };
 }
 
 
 async function projectFanRelationship(tx, observation) {
-  requireUsdCurrency(observation.currency, { allowMissing: true });
+  const fields = relationshipData(observation);
+  const foreign = foreignCurrency(observation);
+  if (foreign && !Object.keys(fields).length) requireUsdCurrency(foreign.currency);
   const externalId = onlyFansUserId(observation.onlyFansUserId);
   const observedAt = date(observation.observedAt);
   if (!externalId || !observedAt) throw new Error("Invalid CreatorFanRelationshipObservation");
@@ -551,7 +575,6 @@ async function projectFanRelationship(tx, observation) {
   await lockFanAuthorityScope(tx, observation.creatorId, [externalId]);
   const fan = await ensureFanRecord(tx, { ...observation, username: null, platformDisplayName: null });
   const where = { creatorId_onlyFansUserId: { creatorId: observation.creatorId, onlyFansUserId: externalId } };
-  const fields = relationshipData(observation);
   if (!Object.keys(fields).length) return tx.creatorFanRelationshipCurrent.findUnique({ where });
   const observationVersion = authorityVersion(observedAt, source, fields);
   let existing = await tx.creatorFanRelationshipCurrent.findUnique({ where });
@@ -604,46 +627,38 @@ async function projectFanRelationship(tx, observation) {
 }
 
 
-function nullableBigInt(value) {
-  if (value === null || value === undefined || value === "") return null;
-  if (typeof value === "bigint") return value >= 0n ? value : null;
-  const cents = fanUsdCents(value, "cents");
-  return cents === null ? null : BigInt(cents);
-}
-function normalizeAvailability(value) {
-  const key = String(value || "NOT_FETCHED").toUpperCase();
-  return VALUE_AVAILABILITY[key] || VALUE_AVAILABILITY.UNAVAILABLE;
-}
+const UNAVAILABLE_METADATA = new Set(["source", "observedAt", "availability", "agencyId", "creatorId", "onlyFansUserId",
+  "sourceDeviceId", "sourceJobId", "sourceDeliveryId", "scanRunId", "fieldIssues"]);
 
-function normalizedFanValueFacts(observation) {
-  requireUsdCurrency(observation.currency, { allowMissing: true });
-  const availability = normalizeAvailability(observation.availability);
-  const totalRaw = Object.prototype.hasOwnProperty.call(observation, "totalSpentCents")
-    ? observation.totalSpentCents
-    : observation.platformReportedTotalSpendCents;
-  const numeric = {
-    platformReportedTotalSpendCents: nullableBigInt(totalRaw),
-    messagesSpentCents: nullableBigInt(observation.messagesSpentCents),
-    subscriptionsSpentCents: nullableBigInt(observation.subscriptionsSpentCents),
-    tipsSpentCents: nullableBigInt(observation.tipsSpentCents),
-    postsSpentCents: nullableBigInt(observation.postsSpentCents),
-    streamsSpentCents: nullableBigInt(observation.streamsSpentCents),
-  };
-  if (availability === VALUE_AVAILABILITY.AVAILABLE && numeric.platformReportedTotalSpendCents === null) {
-    throw new Error("AVAILABLE fan value observation requires a valid totalSpentCents");
+function normalizedFanValueFacts(observation, inherited = {}) {
+  const parsed = normalizeFanMoney(observation, inherited);
+  const numeric = {};
+  const observedFields = {};
+  const fieldIssues = parsed.fieldIssues;
+  for (const [field] of VALUE_FIELDS) {
+    const value = parsed[field === TOTAL ? "totalSpentCents" : field];
+    numeric[field] = value == null ? null : BigInt(value);
+    if (value != null) observedFields[field] = numeric[field];
   }
-  const lastActivityPresent = Object.prototype.hasOwnProperty.call(observation, "lastActivityAt");
-  const lastActivityAt = observation.lastActivityAt === null ? null : date(observation.lastActivityAt);
-  const observedFields = { availability };
-  // Availability describes the total; each supported component remains an
-  // independent observation even when the total is unavailable or malformed.
-  for (const [field, value] of Object.entries(numeric)) if (value !== null) observedFields[field] = value;
-  if (lastActivityPresent && (observation.lastActivityAt === null || lastActivityAt)) observedFields.lastActivityAt = lastActivityAt;
-  return { availability, numeric, lastActivityPresent, lastActivityAt, observedFields };
+  const lastActivityAt = date(observation.lastActivityAt);
+  if (lastActivityAt) observedFields.lastActivityAt = lastActivityAt;
+  else if (observation.lastActivityAt != null) fieldIssues.push({field:"lastActivityAt",code:"INVALID_FIELD"});
+  // A missing total in a partial profile is distinct from a true 404/410
+  // (UNAVAILABLE without any amount fields in the original envelope).
+  const explicitUnavailable = observation.availability === "UNAVAILABLE"
+    && observation.source === "USER_PROFILE" && !inherited.identity && !inherited.relationship
+    && Object.keys(observation).every(key => UNAVAILABLE_METADATA.has(key))
+    && !fieldIssues.length && !Object.keys(observedFields).length;
+  const hasAvailability = numeric[TOTAL] !== null || explicitUnavailable;
+  const availability = parsed.availability;
+  if (hasAvailability) observedFields.availability = availability;
+  return { availability, hasAvailability, numeric, lastActivityPresent: !!lastActivityAt, lastActivityAt,
+    observedFields, fieldIssues: sanitizeFieldIssues(fieldIssues) };
 }
 
 async function projectFanValue(tx, observation) {
-  requireUsdCurrency(observation.currency, { allowMissing: true });
+  const foreign = foreignCurrency(observation);
+  if (foreign && !date(observation.lastActivityAt)) requireUsdCurrency(foreign.currency);
   const externalId = onlyFansUserId(observation.onlyFansUserId);
   const observedAt = date(observation.observedAt);
   if (!externalId || !observedAt) throw new Error("Invalid CreatorFanValueObservation");
@@ -659,10 +674,14 @@ async function projectFanValue(tx, observation) {
     const current = await tx.creatorFanValueCurrent.findUnique({ where });
     return { record: current, replay: true, fanRecordId: fan.id };
   }
-  const { availability, numeric, lastActivityPresent, lastActivityAt, observedFields } = normalizedFanValueFacts(observation);
-
-  const valueVersion = authorityVersion(observedAt, source, observedFields);
-  const availabilityVersion = authorityVersion(observedAt, source, availability);
+  const { availability, numeric, lastActivityPresent, lastActivityAt, observedFields, hasAvailability, fieldIssues } =
+    normalizedFanValueFacts(observation);
+  let existing = await tx.creatorFanValueCurrent.findUnique({ where });
+  const maySetTotal = hasAvailability && (numeric[TOTAL] !== null
+    || !(parseAuthorityVersion(existing?.platformReportedTotalSpendCentsAuthorityVersion)?.observedAt >= observedAt));
+  if (!Object.keys(observedFields).length) return { record: existing, replay: true, fanRecordId: fan.id, fieldIssues };
+  const valueVersion = maySetTotal ? authorityVersion(observedAt, source, observedFields) : null;
+  const availabilityVersion = maySetTotal ? authorityVersion(observedAt, source, availability) : null;
   const base = {
     agencyId: observation.agencyId,
     creatorId: observation.creatorId,
@@ -685,12 +704,11 @@ async function projectFanValue(tx, observation) {
       base[versionField] = authorityVersion(observedAt, source, value);
     }
   }
-  if (lastActivityPresent && (observation.lastActivityAt === null || lastActivityAt)) {
+  if (lastActivityPresent) {
     base.lastActivityAt = lastActivityAt;
     base.lastActivityAtAuthorityVersion = authorityVersion(observedAt, source, lastActivityAt);
   }
 
-  let existing = await tx.creatorFanValueCurrent.findUnique({ where });
   if (existing) {
     assertStoredVersionCompatible("value", externalId, "availability", existing.availabilityAuthorityVersion, availabilityVersion);
     {
@@ -700,7 +718,7 @@ async function projectFanValue(tx, observation) {
         assertStoredVersionCompatible("value", externalId, field, existing[versionField], authorityVersion(observedAt, source, value));
       }
     }
-    if (lastActivityPresent && (observation.lastActivityAt === null || lastActivityAt)) {
+    if (lastActivityPresent) {
       assertStoredVersionCompatible(
         "value", externalId, "lastActivityAt", existing.lastActivityAtAuthorityVersion, authorityVersion(observedAt, source, lastActivityAt),
       );
@@ -715,9 +733,8 @@ async function projectFanValue(tx, observation) {
     }
   }
 
-  // Availability is its own fact. MALFORMED/UNAVAILABLE may become the latest
-  // observation without erasing the last known monetary values.
-  await tx.creatorFanValueCurrent.updateMany({
+  // Component-only or invalid observations cannot change the total's status or clock.
+  if (maySetTotal) await tx.creatorFanValueCurrent.updateMany({
     where: { creatorId: observation.creatorId, fanRecordId: fan.id, ...newerVersionWhere("availabilityAuthorityVersion", availabilityVersion) },
     data: { availability, availabilityAuthorityVersion: availabilityVersion },
   });
@@ -733,7 +750,7 @@ async function projectFanValue(tx, observation) {
       });
     }
   }
-  if (lastActivityPresent && (observation.lastActivityAt === null || lastActivityAt)) {
+  if (lastActivityPresent) {
     const version = authorityVersion(observedAt, source, lastActivityAt);
     await tx.creatorFanValueCurrent.updateMany({
       where: { creatorId: observation.creatorId, fanRecordId: fan.id, ...newerVersionWhere("lastActivityAtAuthorityVersion", version) },
@@ -741,7 +758,7 @@ async function projectFanValue(tx, observation) {
     });
   }
 
-  const result = await tx.creatorFanValueCurrent.updateMany({
+  const result = maySetTotal && await tx.creatorFanValueCurrent.updateMany({
     where: { creatorId: observation.creatorId, fanRecordId: fan.id, ...newerVersionWhere("valueAuthorityVersion", valueVersion) },
     data: {
       valueObservedAt: observedAt,
@@ -754,11 +771,10 @@ async function projectFanValue(tx, observation) {
     },
   });
   const current = await tx.creatorFanValueCurrent.findUnique({ where });
-  return { record: current || existing, replay: Number(result?.count || 0) === 0 && !!existing, fanRecordId: fan.id };
+  return { record: current || existing, replay: Number(result?.count || 0) === 0 && !!existing, fanRecordId: fan.id, fieldIssues };
 }
 
 function subscriberDirectoryObservationFromItem(item) {
-  requireUsdCurrency(item?.currency, { allowMissing: true });
   const metadata = item?.metadata && typeof item.metadata === "object" ? item.metadata : {};
   const observed = metadata.fanDataObservedFields && typeof metadata.fanDataObservedFields === "object"
     ? metadata.fanDataObservedFields
@@ -793,31 +809,23 @@ function subscriberDirectoryObservationFromItem(item) {
     }
   }
 
-  // Subscriber directory owns a value fact only when the provider actually
-  // returned a positive AVAILABLE total. NOT_FETCHED / UNAVAILABLE / MALFORMED
-  // mean that this producer has no canonical value observation and therefore
-  // must not overwrite availability or satisfy Campaign freshness debt.
-  const subscriberValueAvailable = item?.valueAvailability === VALUE_AVAILABILITY.AVAILABLE && item?.totalSpentCents != null;
-  const value = subscriberValueAvailable ? {
-    source: "SUBSCRIBER_DIRECTORY",
-    observedAt,
-    availability: VALUE_AVAILABILITY.AVAILABLE,
-  } : null;
-  const valueMap = {
-    totalSpentCents: "totalSpentCents",
-    messagesSpentCents: "messagesSpentCents",
-    subscriptionsSpentCents: "subscriptionsSpentCents",
-    tipsSpentCents: "tipsSpentCents",
-    postsSpentCents: "postsSpentCents",
-    streamsSpentCents: "streamsSpentCents",
-  };
-  if (value) {
-    for (const [field, itemField] of Object.entries(valueMap)) {
-      if (valueFields.has(field) || (!valueFields.size && item?.[itemField] !== null && item?.[itemField] !== undefined)) value[field] = item[itemField];
-    }
+  const value = { source: "SUBSCRIBER_DIRECTORY", observedAt, availability: item?.valueAvailability };
+  const include = (field) => valueFields.has(field) || (!valueFields.size && item?.[field] != null);
+  for (const field of COMPONENTS) {
+    if (include(field) && item[field] != null) value[field] = item[field];
   }
-
-  return { onlyFansUserId: onlyFansUserIdValue, identity, relationship, value };
+  if (item?.valueAvailability === VALUE_AVAILABILITY.AVAILABLE && include("totalSpentCents")) {
+    value.totalSpentCents = item.totalSpentCents;
+  } else {
+    value.totalSpentCents = null;
+  }
+  if (metadata.lastActivityAt != null) value.lastActivityAt = metadata.lastActivityAt;
+  const fieldIssues = sanitizeFieldIssues(metadata.fieldIssues ?? item.fieldIssues);
+  const hasValue = value.totalSpentCents != null || value.lastActivityAt != null
+    || COMPONENTS.some(field => value[field] != null)
+    || fieldIssues.some(issue => issue.field === TOTAL || COMPONENTS.includes(issue.field));
+  return { onlyFansUserId: onlyFansUserIdValue, identity, relationship, value: hasValue ? value : null,
+    fieldIssues, ...foreignCurrency(item,metadata) };
 }
 
 async function projectSubscriberDirectoryItems(db, { items = [], agencyId, creatorId, runId, sourceJobId = null, campaignLockHeld = false } = {}) {
@@ -872,16 +880,6 @@ class FanDataObservationBoundaryError extends Error {
   }
 }
 
-const BATCH_IDENTITY_FACT_KEYS = Object.freeze([
-  "username", "platformDisplayName", "displayName", "avatarUrl", "headerUrl", "activityObservedAt",
-]);
-const BATCH_RELATIONSHIP_FACT_KEYS = Object.freeze(RELATIONSHIP_FIELDS.map(([field]) => field));
-const BATCH_VALUE_FACT_KEYS = Object.freeze([
-  "availability", "totalSpentCents", "platformReportedTotalSpendCents",
-  "messagesSpentCents", "subscriptionsSpentCents", "tipsSpentCents", "postsSpentCents", "streamsSpentCents",
-  "lastActivityAt",
-]);
-
 async function lockFanAuthorityScope(tx, creatorId, fanIds) {
   const ids = [...new Set((fanIds || []).map(onlyFansUserId).filter(Boolean))];
   if (!ids.length || typeof tx?.$executeRawUnsafe !== "function") return;
@@ -898,7 +896,14 @@ function assertStoredVersionCompatible(kind, fanId, field, currentVersion, incom
   }
 }
 
-async function assertNoPersistedBulkAuthorityConflicts(tx, { creatorId, fanRows, relationshipRows, valueRows }) {
+const FIELD_GROUPS = {
+  identity: IDENTITY_FIELDS,
+  relationship: RELATIONSHIP_FIELDS.map(([field,version]) => [field,field,version]),
+  value: [...VALUE_FIELDS, ["availability","availabilityAuthorityVersion"], ["lastActivityAt","lastActivityAtAuthorityVersion"]]
+    .map(([field,version]) => [field,field,version]),
+};
+
+async function assertNoPersistedBulkAuthorityConflicts(tx, { agencyId, creatorId, fanRows, relationshipRows, valueRows, rows }) {
   const fanIds = [...new Set([
     ...fanRows.map((row) => row.onlyFansUserId),
     ...relationshipRows.map((row) => row.onlyFansUserId),
@@ -907,57 +912,107 @@ async function assertNoPersistedBulkAuthorityConflicts(tx, { creatorId, fanRows,
   if (!fanIds.length) return;
 
   const currentFans = typeof tx?.creatorFan?.findMany === "function"
-    ? await tx.creatorFan.findMany({ where: { creatorId, onlyFansUserId: { in: fanIds } } })
+    ? await tx.creatorFan.findMany({ where: { agencyId, creatorId, onlyFansUserId: { in: fanIds } }, include:{ fieldIssueState:true } })
     : [];
   const fanByExternalId = new Map((currentFans || []).map((row) => [String(row.onlyFansUserId), row]));
-
-  for (const incoming of fanRows) {
-    const current = fanByExternalId.get(String(incoming.onlyFansUserId));
-    if (!current) continue;
-    for (const [incomingField, _dbField, versionField] of IDENTITY_FIELDS) {
-      assertStoredVersionCompatible("identity", incoming.onlyFansUserId, incomingField, current[versionField], incoming[versionField]);
-    }
-  }
 
   const currentRelationships = relationshipRows.length && typeof tx?.creatorFanRelationshipCurrent?.findMany === "function"
     ? await tx.creatorFanRelationshipCurrent.findMany({ where: { creatorId, onlyFansUserId: { in: fanIds } } })
     : [];
   const relationshipByExternalId = new Map((currentRelationships || []).map((row) => [String(row.onlyFansUserId), row]));
-  for (const incoming of relationshipRows) {
-    const current = relationshipByExternalId.get(String(incoming.onlyFansUserId));
-    if (!current) continue;
-    for (const [field, versionField] of RELATIONSHIP_FIELDS) {
-      assertStoredVersionCompatible("relationship", incoming.onlyFansUserId, field, current[versionField], incoming[versionField]);
-      const conflict = subscriptionConflict(current[versionField], incoming[versionField], incoming.onlyFansUserId, field);
-      if (conflict) {
-        incoming[field] = null;
-        incoming[versionField] = conflict;
-      }
-    }
-  }
-
   const fanRecordIds = [...new Set((currentFans || []).map((row) => row.id).filter(Boolean))];
   const currentValues = valueRows.length && fanRecordIds.length && typeof tx?.creatorFanValueCurrent?.findMany === "function"
     ? await tx.creatorFanValueCurrent.findMany({ where: { creatorId, fanRecordId: { in: fanRecordIds } } })
     : [];
   const fanExternalIdByRecordId = new Map((currentFans || []).map((row) => [String(row.id), String(row.onlyFansUserId)]));
   const valueByExternalId = new Map((currentValues || []).map((row) => [fanExternalIdByRecordId.get(String(row.fanRecordId)), row]));
-  for (const incoming of valueRows) {
-    const current = valueByExternalId.get(String(incoming.onlyFansUserId));
-    if (!current) continue;
-    assertStoredVersionCompatible("value", incoming.onlyFansUserId, "availability", current.availabilityAuthorityVersion, incoming.availabilityAuthorityVersion);
-    for (const [field, versionField] of VALUE_FIELDS) {
-      assertStoredVersionCompatible("value", incoming.onlyFansUserId, field, current[versionField], incoming[versionField]);
+  const issues = await readFanFieldIssues(tx, {agencyId, creatorId, onlyFansUserIds:fanIds, fans:currentFans || []});
+  const accepted = new Map(fanIds.map(id => [id, new Map()]));
+  const clocks = new Map(fanIds.map(id => [id, new Map()]));
+  for (const [kind, incomingRows, previous] of [
+    ["identity",fanRows,fanByExternalId],
+    ["relationship",relationshipRows,relationshipByExternalId],
+    ["value",valueRows,valueByExternalId],
+  ]) {
+    for (const incoming of incomingRows) {
+      const id = incoming.onlyFansUserId;
+      const current = previous.get(id);
+      const active = issues.get(id) || [];
+      for (const [field, column, versionField] of FIELD_GROUPS[kind]) {
+        const candidate = incoming[versionField];
+        const prior = current?.[versionField];
+        if (prior) clocks.get(id).set(field,parseAuthorityVersion(prior)?.observedAt);
+        if (!candidate) continue;
+        const parsed = parseAuthorityVersion(candidate);
+        const at = parsed.observedAt;
+        const blocked = active.some(issue => (issue.field === field || (field === "availability" && issue.field === TOTAL))
+          && issue.code === "CONFLICT" && date(issue.observedAt) >= at);
+        // Profile 404/410 advances availability only. Neither a delayed
+        // absence nor a late success can reverse a newer profile result.
+        const staleAvailability = field === "availability" && (
+          (prior && candidate < prior && current.availability === "UNAVAILABLE")
+          || (incoming.availability === "UNAVAILABLE"
+            && parseAuthorityVersion(current?.platformReportedTotalSpendCentsAuthorityVersion)?.observedAt >= at)
+        );
+        // An old valid observation may be newer than the previous accepted
+        // value, yet older than its unresolved conflict. Never accept it.
+        if (blocked || staleAvailability) {
+          incoming[versionField] = null;
+          incoming[column] = null;
+          if (field === TOTAL || field === "availability") {
+            incoming.availability = VALUE_AVAILABILITY.UNAVAILABLE;
+            incoming.availabilityAuthorityVersion = null;
+            incoming.valueAuthorityVersion = null;
+          }
+          continue;
+        }
+        assertStoredVersionCompatible(kind, id, field, prior, candidate);
+        if (kind === "relationship") {
+          const conflict = subscriptionConflict(prior, candidate, id, field);
+          if (conflict) {
+            incoming[column] = null;
+            incoming[versionField] = conflict;
+            continue;
+          }
+        }
+        if ((!prior || candidate >= prior) && parsed.source !== CONFLICT_SOURCE) {
+          accepted.get(id).set(field, parsed);
+        }
+      }
     }
-    assertStoredVersionCompatible("value", incoming.onlyFansUserId, "lastActivityAt", current.lastActivityAtAuthorityVersion, incoming.lastActivityAtAuthorityVersion);
   }
-}
-
-function ownFacts(input, keys) {
-  const out = {};
-  if (!input || typeof input !== "object") return out;
-  for (const key of keys) if (Object.prototype.hasOwnProperty.call(input, key)) out[key] = input[key];
-  return out;
+  // A rejected field never consumes the coverage of a different row. Use
+  // the exact versions retained by the merge even for duplicate input IDs.
+  const events = [];
+  const pendingDiagnostics = new Set(rows.filter(row => row.fieldIssues?.length).map(row => row.onlyFansUserId));
+  for (const row of rows) {
+    const id = row.onlyFansUserId;
+    // Existing rows were already read under the per-creator lock. Normal
+    // traffic has no active issues to resolve, hence no diagnostics I/O.
+    if (!pendingDiagnostics.has(id) && !issues.has(id)) continue;
+    const first = row.identity || row.relationship || row.value;
+    for (const [kind, specs] of Object.entries(FIELD_GROUPS)) {
+      const part = row[kind];
+      if (!part) continue;
+      const matches = ([field]) => {
+        const version = accepted.get(id).get(field);
+        return version && version.source === part.source && +version.observedAt === +part.observedAt;
+      };
+      const acceptedFields = specs.filter(matches).map(([field]) => field);
+      const fieldIssues = (row.fieldIssues || []).filter(issue => {
+        const target = FIELD_GROUPS.value.some(([k]) => k === issue.field) ? row.value
+          : FIELD_GROUPS.relationship.some(([k]) => k === issue.field) ? row.relationship : row.identity;
+        return (target || first) === part && !(clocks.get(id).get(issue.field) > part.observedAt);
+      });
+      if (fieldIssues.length || acceptedFields.length) events.push({
+        onlyFansUserId:id, observedAt:part.observedAt, source:part.source, acceptedFields, fieldIssues,
+      });
+    }
+  }
+  return {
+    events,
+    acceptedFieldsByFan:Object.fromEntries([...accepted].map(([id,fields]) => [id,[...fields.keys()]])),
+  };
 }
 
 function trustedBatchSource(rawSource, allowedSources) {
@@ -1001,7 +1056,6 @@ function batchObservedAt(rawObservedAt, { observedAtPolicy, receivedAt, causalOb
 }
 
 function normalizeBatchObservation(raw, envelope) {
-  if (raw?.relationship || raw?.value) requireUsdCurrency(raw.currency, { allowMissing: true });
   const externalId = onlyFansUserId(raw?.onlyFansUserId);
   if (!externalId) return null;
   const common = {
@@ -1013,21 +1067,47 @@ function normalizeBatchObservation(raw, envelope) {
     sourceDeliveryId: envelope.sourceDeliveryId,
     scanRunId: envelope.scanRunId,
   };
+  const fieldIssues = sanitizeFieldIssues(raw.fieldIssues);
   const normalized = { onlyFansUserId: externalId };
-  for (const [kind, keys] of [
-    ["identity", BATCH_IDENTITY_FACT_KEYS],
-    ["relationship", BATCH_RELATIONSHIP_FACT_KEYS],
-    ["value", BATCH_VALUE_FACT_KEYS],
-  ]) {
-    const input = raw?.[kind];
+  for (const kind of ["identity","relationship","value"]) {
+    const input = raw[kind];
     if (!input || typeof input !== "object") continue;
-    if (kind === "relationship" || kind === "value") requireUsdCurrency(input.currency, { allowMissing: true });
     const source = trustedBatchSource(input.source, envelope.allowedSources);
     const observedAt = batchObservedAt(input.observedAt, envelope);
-    normalized[kind] = { ...ownFacts(input, keys), source, observedAt, ...common };
+    fieldIssues.push(...sanitizeFieldIssues(input.fieldIssues));
+    let facts;
+    if (kind === "identity") facts = identityFacts(input,fieldIssues);
+    if (kind === "relationship") facts = relationshipFacts(input,fieldIssues,raw);
+    if (kind === "value") {
+      const parsed = normalizedFanValueFacts(input,raw);
+      facts = parsed.observedFields;
+      fieldIssues.push(...parsed.fieldIssues);
+    }
+    // Rebuild the observation from validated fields. Producer-supplied scope,
+    // source, clocks and extra fields must never override the server envelope.
+    normalized[kind] = { ...facts, source, observedAt, ...common };
   }
   if (!normalized.identity && !normalized.relationship && !normalized.value) return null;
+  normalized.fieldIssues = sanitizeFieldIssues(fieldIssues);
+  for (const { field, code } of normalized.fieldIssues) {
+    if (code !== "CONFLICT" && code !== "UNSUPPORTED_CURRENCY") continue;
+    for (const kind of ["identity","relationship","value"]) if (normalized[kind]) delete normalized[kind][field];
+    if (field === TOTAL && normalized.value) delete normalized.value.availability;
+  }
   return normalized;
+}
+
+// Preserve the strict monetary-only API. A mixed batch instead reports
+// unsupported fields beside the valid facts, before any SQL cast.
+function assertCurrencyBoundary(items) {
+  const foreign = items.map(row => foreignCurrency(row,row?.value,row?.relationship)).find(Boolean);
+  if (!foreign) return;
+  for (const item of items) {
+    if (item?.identity && Object.keys(identityFacts(item.identity)).length) return;
+    if (item?.relationship && Object.keys(relationshipFacts(item.relationship,[],item)).length) return;
+    if (item?.value && Object.keys(normalizedFanValueFacts(item.value,item).observedFields).length) return;
+  }
+  requireUsdCurrency(foreign.currency);
 }
 
 function maxVersionEntry(current, candidate, context = null) {
@@ -1135,15 +1215,18 @@ function buildGenericFanObservationBulkRows(rows, { agencyId, creatorId, sourceD
       } else {
         const observedAt = date(value.observedAt);
         const normalized = normalizedFanValueFacts(value);
+        if (!Object.keys(normalized.observedFields).length) continue;
         let aggregate = values.get(fanId);
         if (!aggregate) {
           aggregate = { id: crypto.randomUUID(), agencyId, creatorId, onlyFansUserId: fanId, fields: {}, availability: null, aggregate: null };
           values.set(fanId, aggregate);
         }
-        const availabilityVersion = authorityVersion(observedAt, source, normalized.availability);
-        aggregate.availability = maxVersionEntry(aggregate.availability, {
-          version: availabilityVersion, value: normalized.availability,
-        }, { kind: "value", fanId, field: "availability" });
+        if (normalized.hasAvailability) {
+          const availabilityVersion = authorityVersion(observedAt, source, normalized.availability);
+          aggregate.availability = maxVersionEntry(aggregate.availability, {
+            version: availabilityVersion, value: normalized.availability,
+          }, { kind: "value", fanId, field: "availability" });
+        }
         {
           for (const [field, versionField] of VALUE_FIELDS) {
             const fieldValue = normalized.numeric[field];
@@ -1157,7 +1240,7 @@ function buildGenericFanObservationBulkRows(rows, { agencyId, creatorId, sourceD
             );
           }
         }
-        if (normalized.lastActivityPresent && (value.lastActivityAt === null || normalized.lastActivityAt)) {
+        if (normalized.lastActivityPresent) {
           const version = authorityVersion(observedAt, source, normalized.lastActivityAt);
           const previous = aggregate.fields.lastActivityAtAuthorityVersion;
           aggregate.fields.lastActivityAtAuthorityVersion = chooseAuthorityEntry(
@@ -1166,14 +1249,17 @@ function buildGenericFanObservationBulkRows(rows, { agencyId, creatorId, sourceD
             { kind: "value", fanId, field: "lastActivityAt" },
           );
         }
-        const version = authorityVersion(observedAt, source, normalized.observedFields);
-        aggregate.aggregate = maxVersionEntry(aggregate.aggregate, {
+        const version = normalized.hasAvailability ? authorityVersion(observedAt, source, normalized.observedFields) : null;
+        // fetchedAt is NOT NULL. Creation of a component-only row needs a
+        // timestamp for storage, but no version granting total freshness.
+        const metadata = {
           version, observedAt, source,
           sourceDeviceId: text(value.sourceDeviceId ?? sourceDeviceId, 180),
           sourceJobId: text(value.sourceJobId ?? sourceJobId, 180),
           sourceDeliveryId: text(value.sourceDeliveryId ?? sourceDeliveryId, 180),
           scanRunId: text(value.scanRunId, 180),
-        });
+        };
+        aggregate.aggregate = !aggregate.aggregate ? metadata : maxVersionEntry(aggregate.aggregate, metadata);
       }
     }
   }
@@ -1214,10 +1300,10 @@ function buildGenericFanObservationBulkRows(rows, { agencyId, creatorId, sourceD
   const valueRows = [...values.values()].map((aggregate) => {
     const row = {
       id: aggregate.id, agencyId, creatorId, onlyFansUserId: aggregate.onlyFansUserId,
-      availability: aggregate.availability.value,
-      availabilityAuthorityVersion: aggregate.availability.version,
+      availability: aggregate.availability?.value ?? VALUE_AVAILABILITY.UNAVAILABLE,
+      availabilityAuthorityVersion: aggregate.availability?.version ?? null,
       valueObservedAt: aggregate.aggregate.observedAt.toISOString(), source: aggregate.aggregate.source,
-      valueAuthorityVersion: aggregate.aggregate.version,
+      valueAuthorityVersion: aggregate.availability ? aggregate.aggregate.version : null,
       sourceDeviceId: aggregate.aggregate.sourceDeviceId, sourceJobId: aggregate.aggregate.sourceJobId, sourceDeliveryId: aggregate.aggregate.sourceDeliveryId, scanRunId: aggregate.aggregate.scanRunId,
     };
     for (const [versionField, entry] of Object.entries(aggregate.fields)) {
@@ -1243,7 +1329,9 @@ async function applyGenericFanObservationBulkSql(tx, rows, scope) {
   const { fanRows, relationshipRows, valueRows } = buildGenericFanObservationBulkRows(rows, scope);
   const fanIds = [...new Set(rows.map((row) => row.onlyFansUserId).filter(Boolean))];
   await lockFanAuthorityScope(tx, scope.creatorId, fanIds);
-  await assertNoPersistedBulkAuthorityConflicts(tx, { creatorId: scope.creatorId, fanRows, relationshipRows, valueRows });
+  const { events, acceptedFieldsByFan } = await assertNoPersistedBulkAuthorityConflicts(tx, {
+    agencyId: scope.agencyId, creatorId: scope.creatorId, fanRows, relationshipRows, valueRows, rows,
+  });
   if (fanRows.length) {
     const json = JSON.stringify(fanRows);
     await tx.$executeRawUnsafe(`
@@ -1424,8 +1512,8 @@ async function applyGenericFanObservationBulkSql(tx, rows, scope) {
         "sourceDeviceId","sourceJobId","sourceDeliveryId","scanRunId",NOW(),NOW()
       FROM joined
       ON CONFLICT ("creatorId","fanId") DO UPDATE SET
-        "availability" = CASE WHEN "CreatorFanValueCurrent"."availabilityAuthorityVersion" IS NULL OR EXCLUDED."availabilityAuthorityVersion" > "CreatorFanValueCurrent"."availabilityAuthorityVersion" THEN EXCLUDED."availability" ELSE "CreatorFanValueCurrent"."availability" END,
-        "availabilityAuthorityVersion" = CASE WHEN "CreatorFanValueCurrent"."availabilityAuthorityVersion" IS NULL OR EXCLUDED."availabilityAuthorityVersion" > "CreatorFanValueCurrent"."availabilityAuthorityVersion" THEN EXCLUDED."availabilityAuthorityVersion" ELSE "CreatorFanValueCurrent"."availabilityAuthorityVersion" END,
+        "availability" = CASE WHEN EXCLUDED."availabilityAuthorityVersion" IS NOT NULL AND ("CreatorFanValueCurrent"."availabilityAuthorityVersion" IS NULL OR EXCLUDED."availabilityAuthorityVersion" > "CreatorFanValueCurrent"."availabilityAuthorityVersion" OR (EXCLUDED."platformReportedTotalSpendCentsAuthorityVersion" IS NOT NULL AND ("CreatorFanValueCurrent"."platformReportedTotalSpendCentsAuthorityVersion" IS NULL OR EXCLUDED."platformReportedTotalSpendCentsAuthorityVersion" > "CreatorFanValueCurrent"."platformReportedTotalSpendCentsAuthorityVersion"))) THEN EXCLUDED."availability" ELSE "CreatorFanValueCurrent"."availability" END,
+        "availabilityAuthorityVersion" = CASE WHEN EXCLUDED."availabilityAuthorityVersion" IS NOT NULL AND ("CreatorFanValueCurrent"."availabilityAuthorityVersion" IS NULL OR EXCLUDED."availabilityAuthorityVersion" > "CreatorFanValueCurrent"."availabilityAuthorityVersion" OR (EXCLUDED."platformReportedTotalSpendCentsAuthorityVersion" IS NOT NULL AND ("CreatorFanValueCurrent"."platformReportedTotalSpendCentsAuthorityVersion" IS NULL OR EXCLUDED."platformReportedTotalSpendCentsAuthorityVersion" > "CreatorFanValueCurrent"."platformReportedTotalSpendCentsAuthorityVersion"))) THEN EXCLUDED."availabilityAuthorityVersion" ELSE "CreatorFanValueCurrent"."availabilityAuthorityVersion" END,
         "totalNetCents" = CASE WHEN EXCLUDED."platformReportedTotalSpendCentsAuthorityVersion" IS NOT NULL AND ("CreatorFanValueCurrent"."platformReportedTotalSpendCentsAuthorityVersion" IS NULL OR EXCLUDED."platformReportedTotalSpendCentsAuthorityVersion" > "CreatorFanValueCurrent"."platformReportedTotalSpendCentsAuthorityVersion") THEN EXCLUDED."totalNetCents" ELSE "CreatorFanValueCurrent"."totalNetCents" END,
         "platformReportedTotalSpendCentsAuthorityVersion" = CASE WHEN EXCLUDED."platformReportedTotalSpendCentsAuthorityVersion" IS NOT NULL AND ("CreatorFanValueCurrent"."platformReportedTotalSpendCentsAuthorityVersion" IS NULL OR EXCLUDED."platformReportedTotalSpendCentsAuthorityVersion" > "CreatorFanValueCurrent"."platformReportedTotalSpendCentsAuthorityVersion") THEN EXCLUDED."platformReportedTotalSpendCentsAuthorityVersion" ELSE "CreatorFanValueCurrent"."platformReportedTotalSpendCentsAuthorityVersion" END,
         "messagesNetCents" = CASE WHEN EXCLUDED."messagesSpentCentsAuthorityVersion" IS NOT NULL AND ("CreatorFanValueCurrent"."messagesSpentCentsAuthorityVersion" IS NULL OR EXCLUDED."messagesSpentCentsAuthorityVersion" > "CreatorFanValueCurrent"."messagesSpentCentsAuthorityVersion") THEN EXCLUDED."messagesNetCents" ELSE "CreatorFanValueCurrent"."messagesNetCents" END,
@@ -1440,18 +1528,19 @@ async function applyGenericFanObservationBulkSql(tx, rows, scope) {
         "streamsSpentCentsAuthorityVersion" = CASE WHEN EXCLUDED."streamsSpentCentsAuthorityVersion" IS NOT NULL AND ("CreatorFanValueCurrent"."streamsSpentCentsAuthorityVersion" IS NULL OR EXCLUDED."streamsSpentCentsAuthorityVersion" > "CreatorFanValueCurrent"."streamsSpentCentsAuthorityVersion") THEN EXCLUDED."streamsSpentCentsAuthorityVersion" ELSE "CreatorFanValueCurrent"."streamsSpentCentsAuthorityVersion" END,
         "lastActivityAt" = CASE WHEN EXCLUDED."lastActivityAtAuthorityVersion" IS NOT NULL AND ("CreatorFanValueCurrent"."lastActivityAtAuthorityVersion" IS NULL OR EXCLUDED."lastActivityAtAuthorityVersion" > "CreatorFanValueCurrent"."lastActivityAtAuthorityVersion") THEN EXCLUDED."lastActivityAt" ELSE "CreatorFanValueCurrent"."lastActivityAt" END,
         "lastActivityAtAuthorityVersion" = CASE WHEN EXCLUDED."lastActivityAtAuthorityVersion" IS NOT NULL AND ("CreatorFanValueCurrent"."lastActivityAtAuthorityVersion" IS NULL OR EXCLUDED."lastActivityAtAuthorityVersion" > "CreatorFanValueCurrent"."lastActivityAtAuthorityVersion") THEN EXCLUDED."lastActivityAtAuthorityVersion" ELSE "CreatorFanValueCurrent"."lastActivityAtAuthorityVersion" END,
-        "fetchedAt" = CASE WHEN "CreatorFanValueCurrent"."valueAuthorityVersion" IS NULL OR EXCLUDED."valueAuthorityVersion" > "CreatorFanValueCurrent"."valueAuthorityVersion" THEN EXCLUDED."fetchedAt" ELSE "CreatorFanValueCurrent"."fetchedAt" END,
-        "source" = CASE WHEN "CreatorFanValueCurrent"."valueAuthorityVersion" IS NULL OR EXCLUDED."valueAuthorityVersion" > "CreatorFanValueCurrent"."valueAuthorityVersion" THEN EXCLUDED."source" ELSE "CreatorFanValueCurrent"."source" END,
-        "sourceDeviceId" = CASE WHEN "CreatorFanValueCurrent"."valueAuthorityVersion" IS NULL OR EXCLUDED."valueAuthorityVersion" > "CreatorFanValueCurrent"."valueAuthorityVersion" THEN EXCLUDED."sourceDeviceId" ELSE "CreatorFanValueCurrent"."sourceDeviceId" END,
-        "sourceJobId" = CASE WHEN "CreatorFanValueCurrent"."valueAuthorityVersion" IS NULL OR EXCLUDED."valueAuthorityVersion" > "CreatorFanValueCurrent"."valueAuthorityVersion" THEN EXCLUDED."sourceJobId" ELSE "CreatorFanValueCurrent"."sourceJobId" END,
-        "sourceDeliveryId" = CASE WHEN "CreatorFanValueCurrent"."valueAuthorityVersion" IS NULL OR EXCLUDED."valueAuthorityVersion" > "CreatorFanValueCurrent"."valueAuthorityVersion" THEN EXCLUDED."sourceDeliveryId" ELSE "CreatorFanValueCurrent"."sourceDeliveryId" END,
-        "scanRunId" = CASE WHEN "CreatorFanValueCurrent"."valueAuthorityVersion" IS NULL OR EXCLUDED."valueAuthorityVersion" > "CreatorFanValueCurrent"."valueAuthorityVersion" THEN EXCLUDED."scanRunId" ELSE "CreatorFanValueCurrent"."scanRunId" END,
-        "valueAuthorityVersion" = CASE WHEN "CreatorFanValueCurrent"."valueAuthorityVersion" IS NULL OR EXCLUDED."valueAuthorityVersion" > "CreatorFanValueCurrent"."valueAuthorityVersion" THEN EXCLUDED."valueAuthorityVersion" ELSE "CreatorFanValueCurrent"."valueAuthorityVersion" END,
+        "fetchedAt" = CASE WHEN EXCLUDED."valueAuthorityVersion" IS NOT NULL AND ("CreatorFanValueCurrent"."valueAuthorityVersion" IS NULL OR EXCLUDED."valueAuthorityVersion" > "CreatorFanValueCurrent"."valueAuthorityVersion" OR (EXCLUDED."platformReportedTotalSpendCentsAuthorityVersion" IS NOT NULL AND ("CreatorFanValueCurrent"."platformReportedTotalSpendCentsAuthorityVersion" IS NULL OR EXCLUDED."platformReportedTotalSpendCentsAuthorityVersion" > "CreatorFanValueCurrent"."platformReportedTotalSpendCentsAuthorityVersion"))) THEN EXCLUDED."fetchedAt" ELSE "CreatorFanValueCurrent"."fetchedAt" END,
+        "source" = CASE WHEN EXCLUDED."valueAuthorityVersion" IS NOT NULL AND ("CreatorFanValueCurrent"."valueAuthorityVersion" IS NULL OR EXCLUDED."valueAuthorityVersion" > "CreatorFanValueCurrent"."valueAuthorityVersion" OR (EXCLUDED."platformReportedTotalSpendCentsAuthorityVersion" IS NOT NULL AND ("CreatorFanValueCurrent"."platformReportedTotalSpendCentsAuthorityVersion" IS NULL OR EXCLUDED."platformReportedTotalSpendCentsAuthorityVersion" > "CreatorFanValueCurrent"."platformReportedTotalSpendCentsAuthorityVersion"))) THEN EXCLUDED."source" ELSE "CreatorFanValueCurrent"."source" END,
+        "sourceDeviceId" = CASE WHEN EXCLUDED."valueAuthorityVersion" IS NOT NULL AND ("CreatorFanValueCurrent"."valueAuthorityVersion" IS NULL OR EXCLUDED."valueAuthorityVersion" > "CreatorFanValueCurrent"."valueAuthorityVersion" OR (EXCLUDED."platformReportedTotalSpendCentsAuthorityVersion" IS NOT NULL AND ("CreatorFanValueCurrent"."platformReportedTotalSpendCentsAuthorityVersion" IS NULL OR EXCLUDED."platformReportedTotalSpendCentsAuthorityVersion" > "CreatorFanValueCurrent"."platformReportedTotalSpendCentsAuthorityVersion"))) THEN EXCLUDED."sourceDeviceId" ELSE "CreatorFanValueCurrent"."sourceDeviceId" END,
+        "sourceJobId" = CASE WHEN EXCLUDED."valueAuthorityVersion" IS NOT NULL AND ("CreatorFanValueCurrent"."valueAuthorityVersion" IS NULL OR EXCLUDED."valueAuthorityVersion" > "CreatorFanValueCurrent"."valueAuthorityVersion" OR (EXCLUDED."platformReportedTotalSpendCentsAuthorityVersion" IS NOT NULL AND ("CreatorFanValueCurrent"."platformReportedTotalSpendCentsAuthorityVersion" IS NULL OR EXCLUDED."platformReportedTotalSpendCentsAuthorityVersion" > "CreatorFanValueCurrent"."platformReportedTotalSpendCentsAuthorityVersion"))) THEN EXCLUDED."sourceJobId" ELSE "CreatorFanValueCurrent"."sourceJobId" END,
+        "sourceDeliveryId" = CASE WHEN EXCLUDED."valueAuthorityVersion" IS NOT NULL AND ("CreatorFanValueCurrent"."valueAuthorityVersion" IS NULL OR EXCLUDED."valueAuthorityVersion" > "CreatorFanValueCurrent"."valueAuthorityVersion" OR (EXCLUDED."platformReportedTotalSpendCentsAuthorityVersion" IS NOT NULL AND ("CreatorFanValueCurrent"."platformReportedTotalSpendCentsAuthorityVersion" IS NULL OR EXCLUDED."platformReportedTotalSpendCentsAuthorityVersion" > "CreatorFanValueCurrent"."platformReportedTotalSpendCentsAuthorityVersion"))) THEN EXCLUDED."sourceDeliveryId" ELSE "CreatorFanValueCurrent"."sourceDeliveryId" END,
+        "scanRunId" = CASE WHEN EXCLUDED."valueAuthorityVersion" IS NOT NULL AND ("CreatorFanValueCurrent"."valueAuthorityVersion" IS NULL OR EXCLUDED."valueAuthorityVersion" > "CreatorFanValueCurrent"."valueAuthorityVersion" OR (EXCLUDED."platformReportedTotalSpendCentsAuthorityVersion" IS NOT NULL AND ("CreatorFanValueCurrent"."platformReportedTotalSpendCentsAuthorityVersion" IS NULL OR EXCLUDED."platformReportedTotalSpendCentsAuthorityVersion" > "CreatorFanValueCurrent"."platformReportedTotalSpendCentsAuthorityVersion"))) THEN EXCLUDED."scanRunId" ELSE "CreatorFanValueCurrent"."scanRunId" END,
+        "valueAuthorityVersion" = CASE WHEN EXCLUDED."valueAuthorityVersion" IS NOT NULL AND ("CreatorFanValueCurrent"."valueAuthorityVersion" IS NULL OR EXCLUDED."valueAuthorityVersion" > "CreatorFanValueCurrent"."valueAuthorityVersion" OR (EXCLUDED."platformReportedTotalSpendCentsAuthorityVersion" IS NOT NULL AND ("CreatorFanValueCurrent"."platformReportedTotalSpendCentsAuthorityVersion" IS NULL OR EXCLUDED."platformReportedTotalSpendCentsAuthorityVersion" > "CreatorFanValueCurrent"."platformReportedTotalSpendCentsAuthorityVersion"))) THEN EXCLUDED."valueAuthorityVersion" ELSE "CreatorFanValueCurrent"."valueAuthorityVersion" END,
         "updatedAt" = NOW()
     `, json);
   }
 
-  return { statements: (fanRows.length ? 2 : 0) + (relationshipRows.length ? 1 : 0) + (valueRows.length ? 1 : 0) };
+  if (events.length) await recordFanFieldIssues(tx, { agencyId: scope.agencyId, creatorId: scope.creatorId, rows: events });
+  return { acceptedFieldsByFan, statements: (fanRows.length ? 2 : 0) + (relationshipRows.length ? 1 : 0) + (valueRows.length ? 1 : 0) };
 }
 
 
@@ -1485,11 +1574,15 @@ async function commitFanFacts(db, {
       413,
     );
   }
+  assertCurrencyBoundary(inputItems);
+  const rejectedItems = inputItems.flatMap((row, index) => onlyFansUserId(row?.onlyFansUserId)
+    ? [] : [{ index, code: "FAN_DATA_ID_INVALID" }]);
   const rows = inputItems
     .map((raw) => normalizeBatchObservation(raw, causalObservedAtByFan instanceof Map
       ? { ...envelope, causalObservedAt: date(causalObservedAtByFan.get(onlyFansUserId(raw?.onlyFansUserId))) } : envelope))
     .filter(Boolean);
   const apply = async (tx) => {
+    const fieldIssues = rows.flatMap(row => row.fieldIssues.map(issue => ({ onlyFansUserId:row.onlyFansUserId, ...issue })));
     const identityProjected = rows.reduce((count, row) => count + (row.identity ? 1 : 0), 0);
     const relationshipProjected = rows.reduce((count, row) => count + (row.relationship ? 1 : 0), 0);
     const valueProjected = rows.reduce((count, row) => count + (row.value ? 1 : 0), 0);
@@ -1513,7 +1606,7 @@ async function commitFanFacts(db, {
     // independent of fan/field count. In-memory/unit adapters keep the semantic
     // projector fallback below so tests can exercise authority behavior without SQL.
     if (rows.length && typeof tx.$executeRawUnsafe === "function") {
-      await applyGenericFanObservationBulkSql(tx, rows, {
+      const { acceptedFieldsByFan } = await applyGenericFanObservationBulkSql(tx, rows, {
         agencyId: scopedAgencyId, creatorId: scopedCreatorId,
         sourceDeviceId: envelope.sourceDeviceId, sourceJobId: envelope.sourceJobId, sourceDeliveryId: envelope.sourceDeliveryId,
       });
@@ -1525,7 +1618,7 @@ async function commitFanFacts(db, {
       }
       await require("./campaign-fan-change-publication").publishCanonicalFanChanges({ db: tx,
         agencyId: scopedAgencyId, creatorId: scopedCreatorId, fanIds: touchedFanIds });
-      return { ok: true, projected: rows.length, identityProjected, relationshipProjected, valueProjected, touchedFanIds };
+      return { ok: true, projected: rows.length, identityProjected, relationshipProjected, valueProjected, touchedFanIds, rejectedItems, fieldIssues, acceptedFieldsByFan };
     }
 
     for (const row of rows) {
@@ -1553,7 +1646,7 @@ async function commitFanFacts(db, {
     }
     await require("./campaign-fan-change-publication").publishCanonicalFanChanges({ db: tx,
         agencyId: scopedAgencyId, creatorId: scopedCreatorId, fanIds: touchedFanIds });
-      return { ok: true, projected: rows.length, identityProjected, relationshipProjected, valueProjected, touchedFanIds };
+      return { ok: true, projected: rows.length, identityProjected, relationshipProjected, valueProjected, touchedFanIds, rejectedItems, fieldIssues };
   };
   return runDbTransaction(db, apply);
 }
@@ -1576,13 +1669,6 @@ async function applyFanDataPointRefreshChunk({ db, job, deviceId, chunkResult })
   }
   const requestedFanSet = new Set(requestedFanIds);
   const items = Array.isArray(chunkResult?.items) ? chunkResult.items : [];
-  // Validate the whole monetary page before consuming observation tokens or
-  // allowing any fan/relationship/value projection to advance.
-  requireUsdCurrency(chunkResult?.currency, { allowMissing: true });
-  for (const item of items) {
-    if (item?.relationship || item?.value) requireUsdCurrency(item.currency, { allowMissing: true });
-    for (const kind of ["relationship", "value"]) if (item?.[kind]) requireUsdCurrency(item[kind].currency, { allowMissing: true });
-  }
   if (items.length > FAN_DATA_POINT_REFRESH_CHUNK_MAX) {
     throw new FanDataObservationBoundaryError(
       "FAN_DATA_POINT_REFRESH_CHUNK_TOO_LARGE",
@@ -1590,6 +1676,9 @@ async function applyFanDataPointRefreshChunk({ db, job, deviceId, chunkResult })
       413,
     );
   }
+  const monetaryScope = foreignCurrency(chunkResult);
+  const scopedItems = monetaryScope ? items.map(item => ({...item, ...monetaryScope})) : items;
+  assertCurrencyBoundary(scopedItems);
   const returnedFanIds = items.map((item) => onlyFansUserId(item?.onlyFansUserId));
   if (returnedFanIds.some((fanId) => !fanId)) {
     throw new FanDataObservationBoundaryError(
@@ -1660,7 +1749,7 @@ async function applyFanDataPointRefreshChunk({ db, job, deviceId, chunkResult })
     sourceDeviceId: deviceId,
     sourceJobId: job.id,
     sourceDeliveryId: text(job?.params?.sourceDeliveryId, 180),
-    items,
+    items: scopedItems,
     allowedSources: ["USER_PROFILE"],
     observedAtPolicy: "SERVER_GENERATION",
     receivedAt,
@@ -1675,7 +1764,8 @@ async function applyFanDataPointRefreshChunk({ db, job, deviceId, chunkResult })
       agencyId: job.agencyId, creatorId: job.creatorId, fanIds: failureReceipt.failedFanIds });
   }
   if (Number(chunkResult?.pipelineVersion || 0) === 1) {
-    await require("./fan-point-coverage").recordFanPoint({ db, job, chunkResult, failureReceipt, now: receivedAt });
+    await require("./fan-point-coverage").recordFanPoint({ db, job, chunkResult, failureReceipt, now: receivedAt,
+      acceptedFieldsByFan: result.acceptedFieldsByFan, fieldIssues: result.fieldIssues });
   }
   // Current FanData changes publish bounded Traffic projection work in the DB.
   return { type: "fan_data_point_refresh", ...result };
@@ -1799,9 +1889,11 @@ async function readFanCurrent(db, { agencyId, creatorId, onlyFansUserIds }) {
   if (!ids.length) return [];
   const fans = await db.creatorFan.findMany({
     where: { agencyId, creatorId, onlyFansUserId: { in: ids } },
-    include: { valueCurrent: true, relationshipCurrent: true },
+    include: { valueCurrent: true, relationshipCurrent: true, fieldIssueState: true },
   });
+  const issues = await readFanFieldIssues(db, { agencyId, creatorId, onlyFansUserIds: ids, fans });
   return fans.map((fan) => ({
+    fieldIssues: issues.get(fan.onlyFansUserId) || [],
     fanRecordId: fan.id,
     creatorId: fan.creatorId,
     onlyFansUserId: fan.onlyFansUserId,
@@ -1841,7 +1933,9 @@ async function readFanCurrent(db, { agencyId, creatorId, onlyFansUserIds }) {
       streamsSpentCents: numberOrNull(fan.valueCurrent.streamsSpentCents),
       lastActivityAt: fan.valueCurrent.lastActivityAt,
       availability: fan.valueCurrent.availability,
-      observedAt: fan.valueCurrent.valueObservedAt,
+      observedAt: valueFieldAuthority(fan.valueCurrent)[TOTAL]?.observedAt ?? null,
+      fieldIssues: issues.get(fan.onlyFansUserId) || [],
+      ...estimateValue(fan.valueCurrent),
       source: fan.valueCurrent.source,
       fieldAuthority: valueFieldAuthority(fan.valueCurrent),
     } : null,

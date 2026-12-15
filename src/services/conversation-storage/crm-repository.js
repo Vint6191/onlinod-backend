@@ -1,5 +1,6 @@
 "use strict";
 const c = require("./common");
+const { validFanText } = require("../fan-data-input");
 const defaults = require("./crm-profile-default.json");
 const editLimits = require("../../contracts/crm-edit-limits.json");
 const personaLimits = require("../../contracts/creator-ai-profile-limits.json");
@@ -21,10 +22,51 @@ const FORBIDDEN = new Set([
   "revision",
   "fieldVersions",
 ]);
-function currentIdentity(profile, identity) {
+// Core and CRM are separate databases. An intervening CRM write can win
+// after a Core snapshot was read. Compare each field with the persisted
+// authority while holding the CRM scope lock, just as on read-through.
+const NAME_FIELDS = [["username", "platformUsername"], ["platformDisplayName", "platformDisplayName"]];
+function savedIdentityAuthority(revision) {
+  if (typeof revision !== "string" || revision.length > 8192) return {};
+  try {
+    const parsed = JSON.parse(revision);
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+function fieldVersion(entry) {
+  const key = entry?.authorityVersion;
+  if (typeof key !== "string" || key.length > 500) return "";
+  const [timestamp, priority, source, digest] = key.split("|");
+  if (!/^\d{4}$/.test(priority) || !source || !digest || !Number.isFinite(Date.parse(timestamp))) return "";
+  return key;
+}
+function canonicalPatch(profile, identity, { revision = profile.platformIdentityRevision, readOnly = false } = {}) {
+  const versions = savedIdentityAuthority(revision);
+  const patch = {};
+  let advanced = false;
+  for (const [key, field] of NAME_FIELDS) {
+    const value = identity?.[key];
+    if (typeof value !== "string" || !value.trim()) continue;
+    const authority = identity.fieldAuthority?.[key];
+    const incoming = fieldVersion(authority), stored = fieldVersion(versions[key]);
+    // Between two undated hints, preserve the legacy display preference
+    // for Core. Only a versioned field may overwrite stored CRM text.
+    if (!incoming && !stored && (readOnly || !profile[field])) patch[field] = value;
+    if (!incoming || incoming <= stored) continue;
+    patch[field] = value;
+    versions[key] = authority;
+    advanced = true;
+  }
+  if (advanced) patch.platformIdentityRevision = JSON.stringify(versions);
+  return patch;
+}
+function currentIdentity(profile, identity, revision) {
   if (!identity) return profile;
-  const p = { ...profile, platformUsername: identity.username || "",
-    platformDisplayName: identity.platformDisplayName || "" };
+  const patch = canonicalPatch(profile, identity, { revision, readOnly: true });
+  delete patch.platformIdentityRevision;
+  const p = { ...profile, ...patch };
   p.fanName = p.preferredName || p.inferredPersonalName || p.legacyUnclassifiedName || p.platformDisplayName || "";
   p.fanUsername = p.platformUsername;
   return p;
@@ -133,8 +175,16 @@ class CrmRepository {
       .map(row => [String(row.onlyFansUserId), row.platformIdentity]));
   }
   async identityToken(ctx, fanId) {
+    // Hash the same pair that entered the prompt, without fetching notes
+    // or holding one store's transaction open while reading the other.
+    const hints = await c.one(this.db, `SELECT
+      profile->>'platformUsername' AS "platformUsername",
+      profile->>'platformDisplayName' AS "platformDisplayName",
+      profile->>'platformIdentityRevision' AS "platformIdentityRevision"
+      FROM crm_profile WHERE scope_id=$1 AND fan_id=$2`, ctx.scopeId, c.platformId(fanId));
     const identity = (await this.identities(ctx, [fanId])).get(fanId);
-    return c.hash({ username: identity?.username || "", platformDisplayName: identity?.platformDisplayName || "" });
+    const profile = currentIdentity(hints || {}, identity);
+    return c.hash({ username: profile.platformUsername || "", platformDisplayName: profile.platformDisplayName || "" });
   }
   async identityRevision(ctx) {
     return this.canonical ? BigInt(await this.canonical.revision(ctx)) : 0n;
@@ -541,10 +591,14 @@ class CrmRepository {
       const fanId = c.platformId(input.dialogId),
         p = await this.ensure(ctx, fanId, tx),
         patch = {};
-      if (input.fanName && !p.profile.platformIdentityRevision)
-        patch.platformDisplayName = String(input.fanName).slice(0, 240);
-      if (input.fanUsername && !p.profile.platformIdentityRevision)
-        patch.platformUsername = String(input.fanUsername).replace(/^@/, "").slice(0, 240);
+      const saved = savedIdentityAuthority(p.profile.platformIdentityRevision);
+      for (const [key, field] of NAME_FIELDS) {
+        if (fieldVersion(saved[key])) continue;
+        const raw = key === "username" ? input.fanUsername : input.fanName;
+        if (!validFanText(raw)) continue;
+        const value = key === "username" ? raw.trim().replace(/^@+/, "") : raw.trim();
+        if (value && value.length <= 240) patch[field] = value;
+      }
       if (Object.keys(patch).some((key) => p.profile[key] !== patch[key])) {
         await c.exec(
           tx,
@@ -559,6 +613,7 @@ class CrmRepository {
   }
   async readPage(ctx, input) {
     const identityRevision = await this.identityRevision(ctx);
+    const savedVersions = new Map();
     const page = await c.transaction(this.db, async (tx) => {
       await this.scope(ctx, tx);
       const scope = await c.one(tx, "SELECT * FROM crm_scope WHERE scope_id=$1 FOR SHARE", ctx.scopeId);
@@ -587,6 +642,7 @@ class CrmRepository {
       const records = await c.rows(
         tx,
         `SELECT fan_id,revision,manual_fields,field_versions,updated_at,
+          profile->>'platformIdentityRevision' AS identity_revision,
           CASE WHEN octet_length(projected.value::text)<=$3 THEN projected.value END AS profile,
           octet_length(projected.value::text) AS profile_bytes
         FROM crm_profile CROSS JOIN LATERAL (SELECT jsonb_build_object(${projection}) AS value) projected
@@ -602,6 +658,7 @@ class CrmRepository {
       records.length = Math.min(CAMPAIGN_PAGE_SIZE, records.length);
       for (const row of records) {
         c.check(Number(row.profile_bytes) <= CAMPAIGN_ROW_BYTES, "CAMPAIGN_PROFILE_TOO_LARGE", 413);
+        savedVersions.set(row.fan_id, row.identity_revision);
         row.profile = Object.fromEntries(Object.entries(row.profile).filter(([, v]) => v !== null));
       }
       const result = {
@@ -624,7 +681,7 @@ class CrmRepository {
     const identities = await this.identities(ctx, page.rows.map(row => row.fanId));
     c.check(await this.identityRevision(ctx) === identityRevision, "CAMPAIGN_SOURCE_CHANGED");
     for (const row of page.rows) {
-      row.profile = currentIdentity(row.profile, identities.get(row.fanId));
+      row.profile = currentIdentity(row.profile, identities.get(row.fanId), savedVersions.get(row.fanId));
       c.check(Buffer.byteLength(JSON.stringify(row)) <= CAMPAIGN_ROW_BYTES, "CAMPAIGN_PROFILE_TOO_LARGE", 413);
     }
     c.bounded(page, 2097152);
@@ -669,4 +726,4 @@ class CrmRepository {
     });
   }
 }
-module.exports = { CrmRepository, profileValue, cleanPatch, currentIdentity };
+module.exports = { CrmRepository, profileValue, cleanPatch, currentIdentity, canonicalPatch };

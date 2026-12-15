@@ -4,7 +4,7 @@ const { getDatabases, ready } = require("./databases");
 const { DialogRepository } = require("./dialog-repository");
 const { DialogReadModels, emptyCrmStats } = require("./dialog-read-models");
 const { DialogChanges } = require("./dialog-changes");
-const { CrmRepository } = require("./crm-repository");
+const { CrmRepository, canonicalPatch } = require("./crm-repository");
 const { CrmAnalysisService } = require("./crm-analysis-service");
 const { HistoryRelay } = require("./history-relay");
 const { readFanCurrent } = require("../fan-data-authority-service");
@@ -193,15 +193,13 @@ class ConversationRuntime {
     )[0];
     if (!current) return { changed: false, receiptId: `fan-missing:${input.dialogId}` };
     const id = current.platformIdentity;
+    if (!id?.username && !id?.platformDisplayName)
+      return { changed: false, receiptId: c.hash([ctx.scopeId, input.dialogId, {}]) };
     return c.transaction(this.db.crm, async (tx) => {
       await this.crm.scope(ctx, tx);
       await c.one(tx, "SELECT scope_id FROM crm_scope WHERE scope_id=$1 FOR UPDATE", ctx.scopeId);
       const before = await this.crm.ensure(ctx, input.dialogId, tx);
-      const patch = {
-        platformUsername: id.username || "",
-        platformDisplayName: id.platformDisplayName || "",
-        platformIdentityRevision: JSON.stringify(id.fieldAuthority),
-      };
+      const patch = canonicalPatch(before.profile, id);
       const changed = Object.keys(patch).some((k) => before.profile[k] !== patch[k]);
       if (changed) {
         await c.exec(

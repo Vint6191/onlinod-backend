@@ -215,7 +215,7 @@ async function getTrafficSourceMembers(input) {
         ${input.onlyPaying === true ? 'AND ("projectionMetrics"->>\'valuePayingFans\')=\'1\'' : ""} ORDER BY "fanId" LIMIT $5 OFFSET $6`, creator.agencyId, creator.id, key, after, take + 1, offset);
     const visible = rows.slice(0, take), fanIds = visible.map(r => r.fanId);
     const fans = await db.creatorFan.findMany({ where: { agencyId: creator.agencyId, creatorId: creator.id, onlyFansUserId: { in: fanIds } },
-      select: { id: true, onlyFansUserId: true, username: true, displayName: true, avatarUrl: true } });
+      select: { id: true, onlyFansUserId: true, username: true, displayName: true, avatarUrl: true, fieldIssueState: true } });
     const identities = new Map(fans.map(f => [f.onlyFansUserId, f]));
     const vals = await db.creatorFanValueCurrent.findMany({ where: { agencyId: creator.agencyId, creatorId: creator.id, fanRecordId: { in: fans.map(f => f.id) } } });
     const valueMap = new Map(vals.map(v => [v.fanRecordId, v]));
@@ -223,7 +223,7 @@ async function getTrafficSourceMembers(input) {
     const paid = await revenue(db, creator, "receiptFan:" + key, fanIds, range, conflicts);
     const value = (await lifetime(db, creator, "source", [key])).get(key) || {};
     const members = visible.map(row => {
-      const fan = identities.get(row.fanId), val = valueMap.get(fan?.id), fieldState = valueFieldState(val, now), available = fieldState.known;
+      const fan = identities.get(row.fanId), val = valueMap.get(fan?.id), fieldState = valueFieldState(val, now, undefined, fan?.fieldIssueState), available = fieldState.known;
       const money = field => fieldState.fields[field].known && val?.[field] != null ? num(val[field]) : null;
       const username = fan?.username || row.metadata?.fanUsername || null, name = fan?.displayName || row.metadata?.fanName || null;
       return { fanId: row.fanId, fanUsername: username, fanName: name, avatarUrl: fan?.avatarUrl || row.metadata?.fanAvatar || null,

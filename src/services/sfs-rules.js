@@ -1,4 +1,6 @@
 "use strict";
+const { exactFanId } = require("./fan-data-input");
+const { foreignCurrency, identityFacts } = require("./fan-field-merge");
 const { fanUsdCents } = require("./currency-contract");
 
 function object(value) { return value && typeof value === "object" && !Array.isArray(value) ? value : {}; }
@@ -34,14 +36,18 @@ function extractSfsUsernames(text = "") {
 
 function normalizeSfsTarget(value, sourcePostIds = []) {
   const row = object(value);
-  const targetUserId = clean(row.id ?? row.userId ?? row.fanId, 160);
-  const username = cleanUsername(row.username ?? row.userName);
-  if (!targetUserId || !username) return null;
+  const ids = [row.id, row.userId, row.fanId].filter(id => id != null).map(exactFanId);
+  const targetUserId = ids[0];
+  const name = row.username ?? row.userName;
+  if (!targetUserId || targetUserId.length > 160 || new Set(ids).size !== 1 ||
+      typeof name !== "string" || !/^@?[a-zA-Z0-9_.-]{2,80}$/.test(name.trim())) return null;
+  const username = cleanUsername(name);
+  const identity = identityFacts({ platformDisplayName: row.name ?? row.displayName, avatarUrl: row.avatar ?? row.avatarUrl });
 
   const price = Object.prototype.hasOwnProperty.call(row, "subscribePriceCents")
     ? fanUsdCents(row.subscribePriceCents, "cents")
     : fanUsdCents(row.subscribePrice ?? row.subscriptionPrice ?? row.price);
-  const subscribePriceCents = price !== null && price <= 2_147_483_647 ? price : null;
+  const subscribePriceCents = !foreignCurrency(row) && price !== null && price <= 2_147_483_647 ? price : null;
 
   let creatorFollowing = null;
   if (Object.prototype.hasOwnProperty.call(row, "subscribedBy")) {
@@ -55,8 +61,8 @@ function normalizeSfsTarget(value, sourcePostIds = []) {
   return {
     targetUserId,
     username,
-    displayName: clean(row.name ?? row.displayName, 240),
-    avatarUrl: clean(row.avatar ?? row.avatarUrl, 1000),
+    displayName: identity.platformDisplayName?.length <= 240 ? identity.platformDisplayName : null,
+    avatarUrl: identity.avatarUrl?.length <= 1000 ? identity.avatarUrl : null,
     subscribePriceCents,
     isWantComments: typeof row.isWantComments === "boolean" ? row.isWantComments : null,
     creatorFollowing,

@@ -50,13 +50,15 @@ function fact(rel, validAt) {
   if (version(edge) && typeof rel.creatorFollowsFan === "boolean") return rel.creatorFollowsFan ? "active" : "absent";
   return null;
 }
-async function rememberObservation(db,d,items,observedAt) {
+async function rememberObservation(db,d,items,observedAt,acceptedFieldsByFan) {
   if (!mandatory(d)) return;
   const input = items.length === 1 && items[0]?.relationship;
   const rel = await relationship(db,d);
   const basis = fact(rel,ms=>ms===+observedAt);
-  const matched = basis === "expired" ? +parseFanDate(input?.creatorFollowExpiresAt) === +rel.creatorFollowExpiresAt
-    : basis && rel.creatorFollowsFan === input?.creatorFollowsFan;
+  const fields = acceptedFieldsByFan?.[target(d)];
+  const matched = Array.isArray(fields) && (basis === "expired"
+    ? fields.includes("creatorFollowExpiresAt") && +parseFanDate(input?.creatorFollowExpiresAt) === +rel.creatorFollowExpiresAt
+    : basis && fields.includes("creatorFollowsFan") && rel.creatorFollowsFan === input?.creatorFollowsFan);
   const proof = {leaseRevision:d.leaseRevision,generation:d.generation,fanId:target(d),
     basis:matched ? basis : "unknown",observedAt:observedAt.toISOString()};
   const change = await db.automationDelivery.updateMany({where:{...identity(d),claimedByDeviceId:d.claimedByDeviceId},

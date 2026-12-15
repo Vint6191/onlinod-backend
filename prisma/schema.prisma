@@ -1907,6 +1907,7 @@ model AgencyInvitation {
 }
 
 model CreatorFan {
+  fieldIssueState             FanFieldDiagnostics?
   id                          String    @id @default(cuid())
   agencyId                    String
   creatorId                   String
@@ -2359,6 +2360,7 @@ model CreatorNotificationScanItem {
 }
 
 model AnalyticsIngestBatch {
+  fanFieldReceipt             FanFieldReceipt?
   id               String                @id @default(cuid())
   agencyId         String
   creatorId        String
@@ -7311,4 +7313,16 @@ model MassWriteAttempt {
   settledAt DateTime? @db.Timestamp(3)
   @@id([writeId, writeCommitRevision])
   @@index([agencyId, creatorId, writeCommitAt(sort: Desc), writeId, writeCommitRevision], map: "MassWriteAttempt_scope_idx")
+}
+
+model FanFieldDiagnostics {
+  fanRecordId String @id @map("fanId")
+  state Json
+  fan CreatorFan @relation(fields: [fanRecordId], references: [id], onDelete: Cascade, onUpdate: NoAction)
+}
+
+model FanFieldReceipt {
+  batchId String @id
+  receipt Json
+  batch AnalyticsIngestBatch @relation(fields: [batchId], references: [id], onDelete: Cascade, onUpdate: NoAction)
 }
