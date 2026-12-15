@@ -369,5 +369,33 @@
     "unique": false,
     "expression": "\"agencyId\",\"creatorId\",\"id\"",
     "where": null
+  },
+  {
+    "name": "JobInstance_creator_latest_by_key_idx",
+    "table": "JobInstance",
+    "unique": false,
+    "expression": "\"creatorId\", \"jobKey\", \"createdAt\" DESC, \"id\" DESC",
+    "where": null
+  },
+  {
+    "name": "CreatorTip_traffic_revenue_idx",
+    "table": "CreatorTip",
+    "unique": false,
+    "expression": "\"creatorId\", \"fanOnlyFansUserIdAtEvent\", \"tippedAt\" DESC",
+    "where": null
+  },
+  {
+    "name": "CreatorSale_traffic_revenue_idx",
+    "table": "CreatorSale",
+    "unique": false,
+    "expression": "\"creatorId\", \"fanOnlyFansUserIdAtEvent\", \"purchasedAt\" DESC",
+    "where": null
+  },
+  {
+    "name": "JobInstance_creator_active_by_key_idx",
+    "table": "JobInstance",
+    "unique": false,
+    "expression": "\"creatorId\", \"jobKey\", priority DESC, \"createdAt\", id",
+    "where": "status IN ('CLAIMED','SCHEDULED','PUBLISHING','PAUSED')"
   }
 ]

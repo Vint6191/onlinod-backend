@@ -6,9 +6,15 @@ const { lockAgencyLifecycleBarrier } = require("./agency-lifecycle-barrier-servi
 const { authorizeTrafficExecutor, enterTrafficProjection } = require("./traffic-projection-authority");
 const { claimDomainWorkBatch, lockDomainWorkClaimForCommit, ackDomainWorkClaim,
   yieldDomainWorkClaim, failDomainWorkClaim } = require("./domain-work-authority-service");
+const { readTrafficEvidence } = require("./traffic-field-projection");
+const { repairTrafficFields } = require("./traffic-field-repair");
 const PAGE = 100;
 const FACT_PAGE = 25;
 const FAN_QUANTUM = 50;
+// A fan normally takes a metrics unit and an attribution unit. Admit at most
+// half that quantum for repairs, shrinking on a statement timeout.
+const MAX_REPAIR_PAGE = Math.floor(FAN_QUANTUM / 2);
+const repairPages = new WeakMap();
 const fault = code => Object.assign(new Error(code), { code, status: 409 });
 
 async function ensureTrafficProjection({ db, agencyId, creatorId }) {
@@ -126,14 +132,22 @@ async function fanUnit(tx, item, cursor) {
   await tx.$executeRawUnsafe('SELECT "onlinod_traffic_lock_v2"($1)', fan.creatorId);
   const rows = await tx.trafficSourceMember.findMany({ where: { creatorId: fan.creatorId, agencyId: fan.agencyId,
     fanId: fan.fanId, ...(cursor.id ? { id: { gt: cursor.id } } : {}) }, orderBy: { id: "asc" }, take: PAGE, select: { id: true } });
+  const evidence = await readTrafficEvidence(tx, fan);
   let unique = cursor.metrics || {};
+  let later = cursor.later === true;
   let pending = cursor.pending === true;
   for (const row of rows) {
-    const [result] = await tx.$queryRawUnsafe('SELECT "onlinod_traffic_member_metrics_v2"($1) AS metrics', row.id);
+    const [result] = await tx.$queryRawUnsafe(
+      'SELECT "onlinod_traffic_member_metrics_v4"($1,$2::jsonb,$3::timestamp,$4::timestamp) AS metrics',
+      row.id, evidence.verified, evidence.observedAt, evidence.revenueAt);
+    later ||= Number(result.metrics.valueLaterRevenueMembers) > 0;
     unique = result.metrics; pending ||= Number(unique.valuePendingMembers) > 0;
   }
-  if (rows.length === PAGE) return { done: false, processed: rows.length, cursor: { id: rows.at(-1).id, metrics: unique, pending } };
-  if (Object.keys(unique).length) unique.valuePendingMembers = pending ? 1 : 0;
+  if (rows.length === PAGE) return { done: false, processed: rows.length, cursor: { id: rows.at(-1).id, metrics: unique, pending, later } };
+  if (Object.keys(unique).length) {
+    unique.valuePendingMembers = pending ? 1 : 0;
+    unique.valueLaterRevenueMembers = later ? 1 : 0;
+  }
   await tx.$executeRawUnsafe('SELECT "onlinod_traffic_add_v2"($1,$2,\'total\',\'\',\'*\',"onlinod_traffic_delta_v2"($3::jsonb,$4::jsonb))',
     fan.agencyId, fan.creatorId, JSON.stringify(fan.metrics), JSON.stringify(unique));
   await tx.$executeRawUnsafe('UPDATE "TrafficFanProjection" SET "metrics"=$2::jsonb,"updatedAt"=CURRENT_TIMESTAMP WHERE "id"=$1', fan.id, JSON.stringify(unique));
@@ -189,13 +203,30 @@ async function runTrafficProjectionUnit({db,item,ownerToken}) {
 }
 
 async function runTrafficProjectionSweep({ db, limit = 4, maxRuntimeMs = 5000 }) {
+  const start = performance.now();
+  const budget = Math.max(1, Math.min(5000, Number(maxRuntimeMs) || 5000));
   const seed = await seedTrafficProjection({ db });
   seed.components = await seedTrafficComponents({ db });
   const results = [];
-  const classBudget = Math.max(1, Math.min(5000, Number(maxRuntimeMs) || 5000)) / 3;
+  const classBudget = Math.max(1, budget - (performance.now() - start)) / 3;
   // Separate queues prevent a large rebuild from starving current observations.
   for (const workClass of ["TRAFFIC_FACT", "TRAFFIC_FAN", "TRAFFIC_BACKFILL"]) {
     const started = performance.now();
+    // Last class only. A contended or slow repair rolls its page back and
+    // cannot delay admission of live work or consume the next class budget.
+    if (workClass === "TRAFFIC_BACKFILL" && started - start < budget && classBudget >= 30) {
+      const pageSize = Math.min(repairPages.get(db) || MAX_REPAIR_PAGE, Math.ceil(classBudget / 10));
+      try {
+        seed.fields = await repairTrafficFields({ db, pageSize,
+          timeoutMs: Math.min(400, classBudget / 2, budget - (started - start)) });
+        repairPages.set(db, Math.min(MAX_REPAIR_PAGE, pageSize + 1));
+      } catch (error) {
+        const reason = String(error.meta?.code || error.code || "TRAFFIC_FIELD_REPAIR_FAILED");
+        repairPages.set(db, Math.max(1, Math.floor(pageSize / 2)));
+        seed.fields = { complete: false, deferred: true, reason };
+        if (!["57014","55P03","40P01","P2024","P2028"].includes(reason)) results.push({ error: reason });
+      }
+    }
     const facts=workClass==="TRAFFIC_FACT";
     const fans=workClass==="TRAFFIC_FAN";
     const take=Math.max(1,Math.min(8,Number(limit)||4));
@@ -243,4 +274,4 @@ async function runTrafficProjectionSweep({ db, limit = 4, maxRuntimeMs = 5000 })
   return { ok: results.every(r => !r.error), seed, processed: results.length, results };
 }
 
-module.exports = { PAGE, FACT_PAGE, ensureTrafficProjection, seedTrafficProjection, runTrafficProjectionUnit, runTrafficProjectionItems, runTrafficProjectionSweep };
+module.exports = { repairTrafficFields, PAGE, FACT_PAGE, ensureTrafficProjection, seedTrafficProjection, runTrafficProjectionUnit, runTrafficProjectionItems, runTrafficProjectionSweep };

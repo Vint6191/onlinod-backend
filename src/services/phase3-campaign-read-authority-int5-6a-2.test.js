@@ -66,8 +66,23 @@ test("INT5.6A-2 manual campaign pause CAS-revokes the owner and exact read lease
       order.push("collector-lock");
       return 1;
     },
-    async $queryRawUnsafe(sql) {
+    async $queryRawUnsafe(sql, ...args) {
+      if (sql.includes('FROM "JobInstance"')) {
+        assert.match(sql, /"creatorId"=\$1 AND "jobKey"=\$2 AND status IN \('CLAIMED','SCHEDULED','PUBLISHING','PAUSED'\)/);
+        assert.match(sql, /ORDER BY priority DESC,"createdAt",id LIMIT 1/);
+        if (sql.includes('"leaseUntil" > $3')) {
+          // No deadline on this legacy claim. Recheck for a live owner at DB time.
+          assert.deepEqual(args, ["creator-1", "fetch_campaigns", authorityNow]);
+          order.push("check-live-owner");
+          return [];
+        }
+        assert.deepEqual(args, ["creator-1", "fetch_campaigns"]);
+        order.push("read-owner");
+        return [active];
+      }
       assert.match(String(sql), /clock_timestamp\(\)/);
+      assert.equal(sql, 'SELECT clock_timestamp() AS "authorityNow"');
+      order.push("db-clock");
       return [{ authorityNow }];
     },
     async $transaction(work) {
@@ -77,7 +92,7 @@ test("INT5.6A-2 manual campaign pause CAS-revokes the owner and exact read lease
       return value;
     },
     jobInstance: {
-      async findMany() { return [active]; },
+      async findMany() { assert.fail("Campaign must use the indexed active-owner lookup"); },
       async updateMany({ where }) {
         order.push("pause-cas");
         pauseWhere = where;
@@ -94,7 +109,7 @@ test("INT5.6A-2 manual campaign pause CAS-revokes the owner and exact read lease
     },
   };
 
-  const result = await stopManualCampaignScan({ db: commitDatabaseFixture(db), creatorId: "creator-1", now: authorityNow });
+  const result = await stopManualCampaignScan({ db: commitDatabaseFixture(db), creatorId: "creator-1", now: new Date("2026-09-18T17:00:00Z") });
   assert.equal(result.action, "paused");
   assert.equal(pauseWhere.leaseRevision, 7, "pause must CAS the owner revision it observed");
   assert.deepEqual(cleanupWhere, {
@@ -103,7 +118,7 @@ test("INT5.6A-2 manual campaign pause CAS-revokes the owner and exact read lease
     deviceId: "device-1",
     leaseRevision: 7,
   });
-  assert.deepEqual(order, ["tx-begin", "pause-cas", "read-lease-cleanup", "tx-end"]);
+  assert.deepEqual(order, ["tx-begin", "db-clock", "read-owner", "check-live-owner", "pause-cas", "read-lease-cleanup", "tx-end"]);
 });
 
 test("INT5.6A-2 source keeps campaign pause owner-loss cleanup inside the same transaction", () => {

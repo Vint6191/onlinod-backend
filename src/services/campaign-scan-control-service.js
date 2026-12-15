@@ -200,7 +200,7 @@ async function readManualCampaignScan({ db = prisma, creator, limit = 50, offset
   const continuation = continuationEnvelope.driverPhase === "execute" ? object(continuationEnvelope.jobContinuation) : continuationEnvelope;
   const page = await readCampaignsWithRevenue({ db, creatorId: creator.id, limit: safeLimit, offset: safeOffset, cursor });
   const onlineWorkers = await countOnlineBindings(db, creator, observedAt);
-  const collectionState = await db.creatorCampaignCollectionState?.findUnique?.({ where: { creatorId: creator.id } }) || null;
+  const collectionState = await require("./campaign-fan-coverage-proof").readEffectiveCoverage(db, creator.id);
   const capacityNow = observedAt;
   const directoryDiscovery = campaignDirectoryDiscoveryCapacityState(collectionState, capacityNow);
   const campaignRefs = Array.isArray(continuation.campaigns) ? continuation.campaigns : [];

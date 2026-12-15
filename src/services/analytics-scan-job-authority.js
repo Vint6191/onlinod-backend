@@ -10,7 +10,12 @@ const ACTIVE_STATUSES = ["SCHEDULED", "PUBLISHING", "CLAIMED", "PAUSED"];
 // a manual START adopted. Trigger provenance must not hide that run when its
 // lease ends: the operational reader also exposes the latest terminal result.
 async function activeCollectorJob(db, creatorId, jobKey, now) {
-  const rows = await db.jobInstance.findMany({
+  // The literal status set lets PostgreSQL prove the partial-index predicate
+  // even when a prepared statement switches to a generic plan.
+  const campaign = jobKey === "fetch_campaigns" && typeof db.$queryRawUnsafe === "function";
+  const rows = campaign ? await db.$queryRawUnsafe(`SELECT * FROM "JobInstance"
+    WHERE "creatorId"=$1 AND "jobKey"=$2 AND status IN ('CLAIMED','SCHEDULED','PUBLISHING','PAUSED')
+    ORDER BY priority DESC,"createdAt",id LIMIT 1`, creatorId, jobKey) : await db.jobInstance.findMany({
     where: { creatorId, jobKey, status: { in: ACTIVE_STATUSES } },
     orderBy: [{ priority: "desc" }, { createdAt: "asc" }, { id: "asc" }],
     take: 1,
@@ -19,7 +24,10 @@ async function activeCollectorJob(db, creatorId, jobKey, now) {
   if (!first || !deriveJobPhase(first, now).leaseExpired) return first;
   // A stale high-priority row cannot hide another collector's live phase.
   // If there is no live owner, keep the original row for normal recovery.
-  const live = await db.jobInstance.findMany({
+  const live = campaign ? await db.$queryRawUnsafe(`SELECT * FROM "JobInstance"
+    WHERE "creatorId"=$1 AND "jobKey"=$2 AND status IN ('CLAIMED','SCHEDULED','PUBLISHING','PAUSED')
+      AND (status='PUBLISHING' OR (status='CLAIMED' AND "leaseUntil" > $3))
+    ORDER BY priority DESC,"createdAt",id LIMIT 1`, creatorId, jobKey, now) : await db.jobInstance.findMany({
     where: { creatorId, jobKey, OR: [{ status: "PUBLISHING" }, { status: "CLAIMED", leaseUntil: { gt: now } }] },
     orderBy: [{ priority: "desc" }, { createdAt: "asc" }, { id: "asc" }],
     take: 1,

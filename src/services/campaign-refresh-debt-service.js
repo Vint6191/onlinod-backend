@@ -6,8 +6,8 @@
 async function readCampaignRefreshDebt({ db, creatorId }) {
   if (typeof db?.$queryRawUnsafe === "function") {
     const rows = await db.$queryRawUnsafe(`SELECT
-      EXISTS (SELECT 1 FROM "CreatorFanRefreshDemand" WHERE "creatorId"=$1 AND "status"='QUEUED') AS queued,
-      EXISTS (SELECT 1 FROM "CreatorFanRefreshDemand" WHERE "creatorId"=$1 AND "status"='FAILED') AS failed`, creatorId);
+      COALESCE((SELECT true FROM "CreatorFanRefreshDemand" WHERE "creatorId"=$1 AND "status"='QUEUED' ORDER BY "updatedAt" LIMIT 1),false) AS queued,
+      COALESCE((SELECT true FROM "CreatorFanRefreshDemand" WHERE "creatorId"=$1 AND "status"='FAILED' ORDER BY "updatedAt" LIMIT 1),false) AS failed`, creatorId);
     if (typeof rows?.[0]?.queued !== "boolean" || typeof rows?.[0]?.failed !== "boolean") throw new Error("CAMPAIGN_REFRESH_DEBT_INVALID");
     return rows[0];
   }

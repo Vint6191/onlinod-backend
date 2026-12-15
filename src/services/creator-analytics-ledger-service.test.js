@@ -1792,7 +1792,20 @@ test("campaign fan reader scopes the campaign to the creator and pages concrete 
     creatorCampaignCollectionState:{findUnique:async()=>null},
     $queryRawUnsafe: async (sql,...args) => {
       queries.push({sql,args});
-      if(sql.includes('FROM "CreatorFanRefreshDemand"'))return [{queued:false,failed:false}];
+      if(sql.includes('FROM unnest($3::text[]) f(id)')) {
+        assert.deepEqual(args,['agency-1','creator-1',['123']]);
+        assert.match(sql,/FROM "CreatorFanRefreshDemand"/);
+        assert.match(sql,/"activeRefreshRevision"=d\."requestedRevision"/);
+        return [];
+      }
+      if(sql.includes('FROM jsonb_to_recordset($3::jsonb) AS w')) {
+        assert.deepEqual(args.slice(0,2),['agency-1','creator-1']);
+        assert.deepEqual(JSON.parse(args[2]).map(row=>row.fanId),['123']);
+        assert.match(sql,/FROM "FanPointReceipt"/);
+        assert.match(sql,/r\."demandKey"=w\."demandKey"/);
+        return [];
+      }
+      if(sql.includes('FROM "CreatorFanRefreshDemand"') && sql.includes('AS queued'))return [{queued:false,failed:false}];
       if(sql.includes('clock_timestamp'))return [{authorityNow:new Date('2026-08-08')}];
       if(sql.includes('FROM "CampaignProjectionPolicy"'))return [{completedAt:new Date('2026-08-08'),generation:1,activeGeneration:1,empty:false,valueFreshnessMs:require('./analytics-freshness-policy').CAMPAIGN_FAN_VALUE_FRESHNESS_MS,pending:false,expired:false}];
       if(sql.includes('FROM "CreatorCampaignFan" m'))return [{id:'link-1',fanId:'fan-1'},{id:'link-2',fanId:'fan-2'}];
@@ -1801,17 +1814,19 @@ test("campaign fan reader scopes the campaign to the creator and pages concrete 
       if(sql.startsWith('SELECT EXISTS(SELECT 1 FROM "CreatorFinancialTransaction" usd_fact'))return [{unsupported:false}];
       throw Error('Unexpected Campaign SQL: '+sql);
     },
-    creatorCampaign: { findFirst: async ({ where }) => where.creatorId === "creator-1" ? { id: "campaign-1", externalCampaignId: "of-campaign", name: "Link A", isActive: true } : null },
+    creatorCampaign: { findFirst: async ({ where }) => where.creatorId === "creator-1" ? { id: "campaign-1", agencyId: "agency-1", externalCampaignId: "of-campaign", name: "Link A", isActive: true } : null },
     creatorCampaignFan: {
-      findMany: async () => [
+      findMany: async ({where}) => [
         { id: "link-1", externalClaimerId: "claim-1", attributedAt: new Date("2026-08-01T00:00:00.000Z"), collectedAt: new Date("2026-08-02T00:00:00.000Z"), fan: { id: "fan-1", onlyFansUserId: "123", username: "alice", displayName: "Alice", firstSeenAt: new Date("2026-08-01T00:00:00.000Z"), lastSeenAt: new Date("2026-08-02T00:00:00.000Z") } },
         { id: "link-2", externalClaimerId: null, attributedAt: null, collectedAt: new Date("2026-08-02T00:00:00.000Z"), fan: { id: "fan-2", onlyFansUserId: "456", username: null, displayName: null, firstSeenAt: new Date("2026-08-01T00:00:00.000Z"), lastSeenAt: new Date("2026-08-02T00:00:00.000Z") } },
-      ],
+      ].filter(row=>where.id.in.includes(row.id)),
     },
   };
   const result = await readCampaignFans({ db: commitDatabaseFixture(db), creatorId: "creator-1", campaignId: "campaign-1", limit: 1, offset: 0 });
   assert.equal(result.campaign.name, "Link A");
   assert.equal(result.fans.length, 1);
+  assert.equal(result.fans[0].fanRefresh.status, "IDLE");
+  assert.equal(queries.filter(q=>q.sql.includes('FROM "FanPointReceipt"')).length,2);
   assert.equal(result.fans[0].fan.onlyFansUserId, "123");
   assert.equal(result.pagination.hasMore, true);
   assert(result.pagination.nextCursor);
@@ -1830,6 +1845,7 @@ test("campaign fan reader scopes the campaign to the creator and pages concrete 
   const selection=queries.find(q=>q.sql.includes('FROM "CreatorCampaignFan" m'));
   assert.deepEqual(selection.args.slice(0,2),['creator-1','campaign-1']);
   assert.equal(await readCampaignFans({ db: commitDatabaseFixture(db), creatorId: "other", campaignId: "campaign-1" }), null);
+  assert.equal(queries.filter(q=>q.sql.includes('FROM "FanPointReceipt"')).length,2, "foreign campaign cannot trigger fan lookups");
 });
 
 test("chunk ingesters run inside the fenced Prisma transaction client without nesting transactions", async () => {

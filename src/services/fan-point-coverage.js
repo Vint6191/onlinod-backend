@@ -282,6 +282,21 @@ async function saveReceipts(db, job, records, now) {
       outcome=EXCLUDED.outcome, "confirmedAt"=EXCLUDED."confirmedAt", "freshUntil"=EXCLUDED."freshUntil",
       "retryAt"=EXCLUDED."retryAt", code=EXCLUDED.code`,
     job.id, job.agencyId, job.creatorId, now, JSON.stringify(records));
+
+  // Failed reads need a FAN revision even when there is no profile, changed
+  // amount or campaign demand. The owner transaction coalesces these hints
+  // with field writes. Pure SQL importers have no live commit journal.
+  if (require("./db-commit-kernel").isCommitTransaction(db)) {
+    const plain = demandsFor({});
+    const changes = records.filter(row => row.demandKey === plain(row.fanId)).map(row => {
+      const dataVersion = digest([job.id, row.outcome, row.code, row.retryAt, row.freshUntil]);
+      return { entityType: "FAN", entityId: row.fanId, sourceIdentity: "FanPointReceipt",
+        sourceVersion: dataVersion, payload: { fanOnlyFansUserId: row.fanId, reason: "FAN_READ_SETTLED", dataVersion } };
+    });
+    if (changes.length) await require("./creator-entity-change-service").publishEntityChanges({
+      db, agencyId: job.agencyId, creatorId: job.creatorId, changes,
+    });
+  }
 }
 
 async function finishFanPoint({ db, job, demandCoverage }) {
@@ -371,4 +386,4 @@ async function audienceProgress(db, scope, consumer, refreshTargets, now) {
   }));
 }
 
-module.exports = { audienceProgress, scheduleFanPoint, recordFanPoint, finishFanPoint, legacyCovered };
+module.exports = { demandsFor, disposition, audienceProgress, scheduleFanPoint, recordFanPoint, finishFanPoint, legacyCovered };

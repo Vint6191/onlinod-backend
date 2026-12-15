@@ -23,15 +23,27 @@ function clean(value, max = 180) {
 }
 function object(value) { return value && typeof value === "object" && !Array.isArray(value) ? value : {}; }
 
+const { readFanValueReceipts, currentOutcomes } = require("../services/fan-value-receipt-read");
+
 router.post("/current", async (req, res) => {
   try {
     const creatorId = clean(req.body?.creatorId);
     const creator = await requireProductCreator(req, creatorId);
     const ids = boundedFanIds(req.body?.onlyFansUserIds ?? [], "FAN_DATA_CURRENT_REQUEST_TOO_LARGE");
-    const items = await readFanCurrent(prisma, { agencyId: creator.agencyId, creatorId: creator.id, onlyFansUserIds: ids });
-    // Stamp this exact page after the read. Client wall time cannot date an observation.
-    const serverNow = await dbAuthorityNow({ db: prisma });
-    return res.json({ ok: true, creatorId: creator.id, serverNow: serverNow.toISOString(), items });
+    // One MVCC snapshot for this page, including nested Prisma reads. Reading
+    // the journal head outside it can give pre-commit values a later revision.
+    const page = await runDbTransaction(prisma, async tx => {
+      const scope = { agencyId: creator.agencyId, creatorId: creator.id };
+      const [head] = await tx.$queryRawUnsafe(`
+        SELECT COALESCE((SELECT "lastRevision" FROM "CreatorEntityChangeHead"
+          WHERE "creatorId"=$1 AND "agencyId"=$2),0)::text AS revision`, creator.id, creator.agencyId);
+      const items = await readFanCurrent(tx, { ...scope, onlyFansUserIds: ids });
+      const now = await dbAuthorityNow({ db: tx });
+      const receipts = await readFanValueReceipts(tx, { ...scope, ids, now });
+      return { snapshotRevision: head.revision, serverNow: now.toISOString(), items,
+        refreshOutcomes: currentOutcomes(receipts, items, now) };
+    }, { isolationLevel: "RepeatableRead", maxWait: 5000, timeout: 15000 });
+    return res.json({ ok: true, creatorId: creator.id, ...page });
   } catch (error) {
     console.error("[fan-data/current] failed:", error);
     return res.status(Number(error?.status) || 500).json({ ok: false, code: error?.code || "FAN_DATA_CURRENT_FAILED", error: error?.message || "Fan data read failed" });

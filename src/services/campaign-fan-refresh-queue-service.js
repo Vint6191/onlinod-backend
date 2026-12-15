@@ -1,5 +1,6 @@
 "use strict";
 
+const { newerDemandProof, newerWorkProof } = require("./campaign-fan-coverage-proof");
 const { confirmedValueAt, confirmedValueTimeSql } = require("./fan-value-field-authority");
 const { runDbTransaction } = require("./db-transaction-service");
 
@@ -542,27 +543,20 @@ async function transitionRecoveredWorkForDemand(db, { demand, outcome, observedA
 async function reconcileCampaignFanRefreshDemandsFromCanonicalObservationsSetBased({ db, creatorId, fanIds, now }) {
   const effectiveNow = asDate(now) || await dbAuthorityNow({ db, fallbackNow: new Date() });
   const rows = await db.$queryRawUnsafe(`
-    WITH candidate AS (
-      SELECT d."id" AS "demandId",
-             d."requestedRevision",
-             d."creatorId",
-             d."onlyFansUserId",
-             proof."at" AS "observedAt",
-             CASE WHEN UPPER(COALESCE(v."availability", '')) = 'AVAILABLE' THEN 'SUCCEEDED' ELSE 'UNAVAILABLE' END AS "outcome"
-      FROM "CreatorFanRefreshDemand" d
-      JOIN "CreatorFan" f
-        ON f."creatorId" = d."creatorId" AND f."onlyFansUserId" = d."onlyFansUserId"
-      JOIN "CreatorFanValueCurrent" v
-        ON v."creatorId" = f."creatorId" AND v."fanId" = f."id"
+    WITH candidate AS MATERIALIZED (
+      SELECT f."creatorId", f."onlyFansUserId", proof."at" AS "observedAt",
+             CASE WHEN v."availability"='AVAILABLE' THEN 'SUCCEEDED' ELSE 'UNAVAILABLE' END AS "outcome"
+      FROM "CreatorFan" f
+      JOIN "CreatorFanValueCurrent" v ON v."creatorId"=f."creatorId" AND v."fanId"=f."id"
       CROSS JOIN LATERAL (SELECT ${confirmedValueTimeSql()} AS "at" OFFSET 0) proof
-      WHERE d."creatorId" = $1
-        AND d."onlyFansUserId" = ANY($2::text[])
-        AND d."status" IN ('QUEUED', 'FAILED')
-        AND d."satisfiedRevision" < d."requestedRevision"
-        AND v."availability" IN ('AVAILABLE', 'UNAVAILABLE')
-        AND (v."availability" = 'UNAVAILABLE' OR v."totalNetCents" IS NOT NULL)
-        AND proof."at" >= d."requestedFreshnessCutoffAt"
-        AND proof."at" <= $4
+      WHERE f."creatorId"=$1 AND f."onlyFansUserId"=ANY($2::text[]) AND proof."at" <= $4
+    ), demand_before AS (
+      SELECT d."id" AS "demandId", d."requestedRevision", c."observedAt", c."outcome"
+      FROM candidate c
+      JOIN "CreatorFanRefreshDemand" d ON d."creatorId"=c."creatorId" AND d."onlyFansUserId"=c."onlyFansUserId"
+      WHERE (d."status" IN ('QUEUED', 'FAILED') AND d."satisfiedRevision" < d."requestedRevision"
+              AND c."observedAt" >= d."requestedFreshnessCutoffAt")
+         OR (d."status"='UNAVAILABLE' AND c."outcome"='SUCCEEDED' AND ${newerDemandProof('c."observedAt"')})
       ORDER BY d."id"
       FOR UPDATE OF d
     ), demand_update AS (
@@ -581,28 +575,34 @@ async function reconcileCampaignFanRefreshDemandsFromCanonicalObservationsSetBas
           "quarantinedAt" = NULL,
           "lastError" = NULL,
           "updatedAt" = $3
-      FROM candidate c
-      WHERE d."id" = c."demandId"
-      RETURNING d."id", d."creatorId", d."onlyFansUserId", c."outcome", c."observedAt"
+      FROM demand_before c
+      WHERE d."id" = c."demandId" AND d."requestedRevision" = c."requestedRevision"
+      RETURNING d."id", d."creatorId", d."onlyFansUserId", d."requestedRevision"
     ), work_before AS (
-      SELECT w."id", w."scanRunId", w."status" AS "oldStatus", du."outcome", du."observedAt"
-      FROM demand_update du
-      JOIN "CreatorCampaignCollectionState" current_run ON current_run."creatorId" = du."creatorId"
+      SELECT w."id", w."scanRunId", w."status" AS "oldStatus", c."observedAt",
+             CASE WHEN w."requestedRevision"=0 THEN 'ALREADY_FRESH' ELSE c."outcome" END AS "outcome"
+      FROM candidate c
+      LEFT JOIN demand_update du ON du."creatorId"=c."creatorId" AND du."onlyFansUserId"=c."onlyFansUserId"
+      JOIN "CreatorCampaignCollectionState" current_run ON current_run."creatorId" = c."creatorId"
       CROSS JOIN LATERAL (
         SELECT w.* FROM "CreatorCampaignFanRefreshWork" w
-        WHERE w."creatorId"=du."creatorId" AND w."scanRunId"=current_run."fanValueCoverageScanRunId"
-          AND w."onlyFansUserId"=du."onlyFansUserId"
+        WHERE w."creatorId"=c."creatorId" AND w."scanRunId"=current_run."fanValueCoverageScanRunId"
+          AND w."onlyFansUserId"=c."onlyFansUserId"
+          AND (du."id" IS NOT NULL OR current_run."fanValueUnavailable">0)
         LIMIT 1 FOR UPDATE OF w
       ) w
-      WHERE w."demandId"=du."id" AND w."status" IN ('QUEUED', 'FAILED')
-        AND du."observedAt" >= w."freshnessCutoffAt"
+      WHERE (w."demandId"=du."id" AND w."status" IN ('QUEUED', 'FAILED')
+              AND c."observedAt" >= w."freshnessCutoffAt")
+         OR (current_run."activeGeneration"=w."scanRunId" AND c."outcome"='SUCCEEDED'
+              AND ${newerWorkProof('c."observedAt"', "du")})
       ORDER BY w."id"
     ), work_update AS (
       UPDATE "CreatorCampaignFanRefreshWork" w
       SET "status" = wb."outcome",
-          "outcome" = wb."outcome",
-          "observedAt" = wb."observedAt",
-          "completedAt" = $3,
+          -- A recovered 404 changes current coverage only. Preserve its read receipt.
+          "outcome" = CASE WHEN wb."oldStatus"='UNAVAILABLE' THEN w."outcome" ELSE wb."outcome" END,
+          "observedAt" = CASE WHEN wb."oldStatus"='UNAVAILABLE' THEN w."observedAt" ELSE wb."observedAt" END,
+          "completedAt" = CASE WHEN wb."oldStatus"='UNAVAILABLE' THEN w."completedAt" ELSE $3 END,
           "lastError" = NULL,
           "updatedAt" = $3
       FROM work_before wb
@@ -613,13 +613,17 @@ async function reconcileCampaignFanRefreshDemandsFromCanonicalObservationsSetBas
              COUNT(*) FILTER (WHERE "oldStatus" = 'QUEUED')::int AS "queuedDone",
              COUNT(*) FILTER (WHERE "oldStatus" = 'FAILED')::int AS "failedDone",
              COUNT(*) FILTER (WHERE "outcome" = 'SUCCEEDED')::int AS "succeededDone",
-             COUNT(*) FILTER (WHERE "outcome" = 'UNAVAILABLE')::int AS "unavailableDone"
+             COUNT(*) FILTER (WHERE "outcome" = 'ALREADY_FRESH')::int AS "reusedDone",
+             COUNT(*) FILTER (WHERE "oldStatus" = 'UNAVAILABLE')::int AS "recovered",
+             (COUNT(*) FILTER (WHERE "outcome" = 'UNAVAILABLE')
+              - COUNT(*) FILTER (WHERE "oldStatus" = 'UNAVAILABLE'))::int AS "unavailableDone"
       FROM work_update
       GROUP BY "scanRunId"
     ), coverage_guard AS (
       SELECT d."scanRunId",
              s."fanValueOutstanding" >= d."queuedDone" AS "outstandingSafe",
-             s."fanValueFailed" >= d."failedDone" AS "failedSafe"
+             s."fanValueFailed" >= d."failedDone" AS "failedSafe",
+             s."fanValueUnavailable" >= d."recovered" AS "unavailableSafe"
       FROM delta d
       JOIN "CreatorCampaignCollectionState" s
         ON s."creatorId" = $1 AND s."fanValueCoverageScanRunId" = d."scanRunId"
@@ -627,6 +631,7 @@ async function reconcileCampaignFanRefreshDemandsFromCanonicalObservationsSetBas
       UPDATE "CreatorCampaignCollectionState" s
       SET "fanValueOutstanding" = GREATEST(0, s."fanValueOutstanding" - d."queuedDone"),
           "fanValueFailed" = GREATEST(0, s."fanValueFailed" - d."failedDone"),
+          "fanValueAlreadyFresh" = s."fanValueAlreadyFresh" + d."reusedDone",
           "fanValueSucceeded" = s."fanValueSucceeded" + d."succeededDone",
           "fanValueUnavailable" = s."fanValueUnavailable" + d."unavailableDone",
           "fanValueCoverageUpdatedAt" = $3,
@@ -724,13 +729,14 @@ async function reconcileCampaignFanRefreshDemandsFromCanonicalObservationsSetBas
         AND s."fanValueCoverageScanRunId" = d."scanRunId"
         AND s."fanValueOutstanding" >= d."queuedDone"
         AND s."fanValueFailed" >= d."failedDone"
+        AND s."fanValueUnavailable" >= d."recovered"
       RETURNING d."scanRunId"
     )
     SELECT
       (SELECT COUNT(*)::int FROM demand_update) AS "healed",
       (SELECT COUNT(*)::int FROM work_update) AS "workTransitioned",
       (SELECT COUNT(*)::int FROM coverage_update) AS "coverageRunsUpdated",
-      (SELECT COUNT(*)::int FROM coverage_guard WHERE NOT "outstandingSafe" OR NOT "failedSafe") AS "coverageTransitionLost"
+      (SELECT COUNT(*)::int FROM coverage_guard WHERE NOT "outstandingSafe" OR NOT "failedSafe" OR NOT "unavailableSafe") AS "coverageTransitionLost"
   `, creatorId, fanIds, effectiveNow, new Date(+effectiveNow + COLLECTION_FUTURE_SKEW_TOLERANCE_MS));
   const result = Array.isArray(rows) && rows[0] ? rows[0] : {};
   const lost = Math.max(0, Number(result.coverageTransitionLost || 0));
@@ -774,21 +780,30 @@ async function reconcileCampaignFanRefreshDemandsFromCanonicalObservations({ db,
     where: {
       creatorId: scopedCreatorId,
       onlyFansUserId: { in: ids },
-      status: { in: [DEMAND_STATUS.QUEUED, DEMAND_STATUS.FAILED] },
+      status: { in: [DEMAND_STATUS.QUEUED, DEMAND_STATUS.FAILED, DEMAND_STATUS.UNAVAILABLE] },
     },
   });
-  if (!demands.length) return { healed: 0, reason: "no_open_demands" };
+  const state = await db.creatorCampaignCollectionState?.findUnique?.({ where: { creatorId: scopedCreatorId } });
+  const run = state?.fanValueCoverageScanRunId;
+  const unavailable = run && run === state.activeGeneration && state.fanValueUnavailable > 0
+    ? await db.creatorCampaignFanRefreshWork.findMany({
+      where: { creatorId: scopedCreatorId, scanRunId: run, onlyFansUserId: { in: ids }, status: WORK_STATUS.UNAVAILABLE },
+      take: ids.length,
+    }) : [];
+  if (!demands.length && !unavailable.length) return { healed: 0, reason: "no_open_demands" };
   const fans = await db.creatorFan.findMany({
-    where: { creatorId: scopedCreatorId, onlyFansUserId: { in: demands.map((row) => row.onlyFansUserId) } },
+    where: { creatorId: scopedCreatorId, onlyFansUserId: { in: ids } },
     include: { valueCurrent: true, fieldIssueState: true },
   });
   const currentByFan = new Map((fans || []).map((fan) => [String(fan.onlyFansUserId), fan]));
   const effectiveNow = asDate(now) || await dbAuthorityNow({ db, fallbackNow: new Date() });
   let healed = 0;
+  const resolved = new Map();
   for (const demand of demands) {
     const requestedRevision = Math.max(1, Number(demand.requestedRevision || 1));
     const satisfiedRevision = Math.max(0, Number(demand.satisfiedRevision || 0));
-    if (satisfiedRevision >= requestedRevision) continue;
+    const prior404 = demand.status === DEMAND_STATUS.UNAVAILABLE;
+    if (prior404 ? satisfiedRevision !== requestedRevision : satisfiedRevision >= requestedRevision) continue;
     const fan = currentByFan.get(String(demand.onlyFansUserId));
     const value = fan?.valueCurrent;
     const observedAt = confirmedValueAt(value, fan?.fieldIssueState);
@@ -796,6 +811,7 @@ async function reconcileCampaignFanRefreshDemandsFromCanonicalObservations({ db,
     if (!["AVAILABLE", "UNAVAILABLE"].includes(String(value?.availability || "").toUpperCase())) continue;
     if (String(value?.availability || "").toUpperCase() === "AVAILABLE" && value?.platformReportedTotalSpendCents == null && value?.totalNetCents == null) continue;
     const outcome = String(value?.availability || "").toUpperCase() === "AVAILABLE" ? WORK_STATUS.SUCCEEDED : WORK_STATUS.UNAVAILABLE;
+    if (prior404 && (outcome !== WORK_STATUS.SUCCEEDED || !demand.lastObservedAt || +observedAt <= +demand.lastObservedAt)) continue;
     await db.creatorFanRefreshDemand.update({
       where: { id: demand.id },
       data: {
@@ -814,8 +830,30 @@ async function reconcileCampaignFanRefreshDemandsFromCanonicalObservations({ db,
         lastError: null,
       },
     });
-    await transitionRecoveredWorkForDemand(db, { demand, outcome, observedAt, now: effectiveNow });
+    if (!prior404) await transitionRecoveredWorkForDemand(db, { demand, outcome, observedAt, now: effectiveNow });
+    resolved.set(demand.id, requestedRevision);
     healed += 1;
+  }
+  for (const row of unavailable) {
+    const reused = row.demandId == null && row.requestedRevision === 0;
+    if (!reused && resolved.get(row.demandId) !== row.requestedRevision) continue;
+    const fan = currentByFan.get(String(row.onlyFansUserId));
+    const at = confirmedValueAt(fan?.valueCurrent, fan?.fieldIssueState);
+    if (fan?.valueCurrent?.availability !== "AVAILABLE" || !row.observedAt || +at <= +row.observedAt
+      || !campaignFanRefreshIsFresh(at, row.freshnessCutoffAt, effectiveNow)) continue;
+    const changed = await db.creatorCampaignFanRefreshWork.updateMany({
+      where: { id: row.id, scanRunId: run, status: WORK_STATUS.UNAVAILABLE, requestedRevision: row.requestedRevision },
+      data: { status: reused ? WORK_STATUS.ALREADY_FRESH : WORK_STATUS.SUCCEEDED },
+    });
+    if (!changed.count) continue;
+    const result = await db.creatorCampaignCollectionState.updateMany({
+      where: { creatorId: scopedCreatorId, activeGeneration: run, fanValueCoverageScanRunId: run, fanValueUnavailable: { gte: 1 } },
+      data: { fanValueCoverageUpdatedAt: effectiveNow, fanValueUnavailable: { decrement: 1 },
+        [reused ? "fanValueAlreadyFresh" : "fanValueSucceeded"]: { increment: 1 } },
+    });
+    await assertCoverageMutationNotLost(db, { creatorId: scopedCreatorId, scanRunId: run, result,
+      code: "CAMPAIGN_FAN_REFRESH_RECOVERY_COVERAGE_TRANSITION_LOST" });
+    await reconcileCampaignFanValueCoverage({ db, creatorId: scopedCreatorId, scanRunId: run, now: effectiveNow });
   }
   return { healed, reason: healed ? "canonical_observation_healed" : "no_fresh_observation", topology: "adapter_fallback" };
 }

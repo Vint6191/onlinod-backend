@@ -1,5 +1,5 @@
 {
-  "version": "nod_current_v61_fan_fields",
+  "version": "nod_current_v62_traffic_fields",
   "migrations": [
     {
       "migration": "20261014000000_notification_source_ledger",
@@ -276,6 +276,10 @@
     {
       "migration": "20261215030000_fan_field_diagnostics",
       "checksum": "08d90c3ee470e297de411291818f569032dc98227234623f30f32b178b02a2d7"
+    },
+    {
+      "migration": "20261215040000_traffic_field_coverage",
+      "checksum": "44e90d61925aabb5d7ac227efccd5c024b3d0a812fc9a57977ed98982df1eb74"
     }
   ],
   "extension": {
@@ -6633,6 +6637,26 @@
         "name": "fan_repair_row_version",
         "args": "",
         "hash": "b2d310426981460ed5130594a253e53d5e973de92f0597d8a659bde998e88e38"
+      },
+      {
+        "name": "onlinod_traffic_field_capture_v4",
+        "args": "",
+        "hash": "99c00bcd17c3037d0016aa767b0ce045f6e7646d75485e1a39172b79556ae04c"
+      },
+      {
+        "name": "onlinod_traffic_member_metrics_v4",
+        "args": "member_id text, verified jsonb, observed_at timestamp without time zone, revenue_at timestamp without time zone",
+        "hash": "5be2e16a057b7a1ab4bddaf1d3df2cbd15d7373b7ff3642e7a77b72c3d898d51"
+      },
+      {
+        "name": "onlinod_traffic_revenue_at_v4",
+        "args": "a text, c text, f text",
+        "hash": "3434101a2df75ec55dbec1578453a6da5a1b9926772ef5ceffa97dc73dd2f662"
+      },
+      {
+        "name": "onlinod_traffic_revenue_capture_v4",
+        "args": "",
+        "hash": "11f0f3e39309b9fb8f755098d8036f57619649851f43f3c101936ceeb20f69f2"
       }
     ],
     "triggers": [
@@ -7299,6 +7323,38 @@
         "definition": "CREATE TRIGGER fan_repair_update AFTER UPDATE ON public.\"CreatorFanRefreshDemand\" REFERENCING OLD TABLE AS prior_rows NEW TABLE AS new_rows FOR EACH STATEMENT EXECUTE FUNCTION fan_repair_composition()",
         "args": "",
         "function": "fan_repair_composition"
+      },
+      {
+        "table": "CreatorSale",
+        "name": "traffic_sale_capture_v4",
+        "type": 29,
+        "definition": "CREATE TRIGGER traffic_sale_capture_v4 AFTER INSERT OR DELETE OR UPDATE OF \"agencyId\", \"creatorId\", \"fanId\", \"fanOnlyFansUserIdAtEvent\", \"purchasedAt\" ON public.\"CreatorSale\" FOR EACH ROW EXECUTE FUNCTION onlinod_traffic_revenue_capture_v4('purchasedAt')",
+        "args": "707572636861736564417400",
+        "function": "onlinod_traffic_revenue_capture_v4"
+      },
+      {
+        "table": "CreatorSubscriptionLedger",
+        "name": "traffic_ledger_fan_capture_v4",
+        "type": 29,
+        "definition": "CREATE TRIGGER traffic_ledger_fan_capture_v4 AFTER INSERT OR DELETE OR UPDATE OF \"agencyId\", \"creatorId\", \"fanId\", \"sourceId\", \"amountCents\", currency, \"occurredAt\" ON public.\"CreatorSubscriptionLedger\" FOR EACH ROW EXECUTE FUNCTION onlinod_traffic_revenue_capture_v4()",
+        "args": "",
+        "function": "onlinod_traffic_revenue_capture_v4"
+      },
+      {
+        "table": "CreatorTip",
+        "name": "traffic_tip_capture_v4",
+        "type": 29,
+        "definition": "CREATE TRIGGER traffic_tip_capture_v4 AFTER INSERT OR DELETE OR UPDATE OF \"agencyId\", \"creatorId\", \"fanId\", \"fanOnlyFansUserIdAtEvent\", \"tippedAt\" ON public.\"CreatorTip\" FOR EACH ROW EXECUTE FUNCTION onlinod_traffic_revenue_capture_v4('tippedAt')",
+        "args": "746970706564417400",
+        "function": "onlinod_traffic_revenue_capture_v4"
+      },
+      {
+        "table": "FanFieldDiagnostics",
+        "name": "traffic_field_capture_v4",
+        "type": 29,
+        "definition": "CREATE TRIGGER traffic_field_capture_v4 AFTER INSERT OR DELETE OR UPDATE ON public.\"FanFieldDiagnostics\" FOR EACH ROW EXECUTE FUNCTION onlinod_traffic_field_capture_v4()",
+        "args": "",
+        "function": "onlinod_traffic_field_capture_v4"
       }
     ],
     "constraints": [
@@ -11027,6 +11083,42 @@
         "unique": true,
         "keys": "1",
         "options": "0",
+        "expressions": null,
+        "predicate": null
+      },
+      {
+        "table": "CreatorSale",
+        "name": "CreatorSale_traffic_revenue_idx",
+        "unique": false,
+        "keys": "3 5 23",
+        "options": "0 0 3",
+        "expressions": null,
+        "predicate": null
+      },
+      {
+        "table": "CreatorTip",
+        "name": "CreatorTip_traffic_revenue_idx",
+        "unique": false,
+        "keys": "3 5 21",
+        "options": "0 0 3",
+        "expressions": null,
+        "predicate": null
+      },
+      {
+        "table": "JobInstance",
+        "name": "JobInstance_creator_active_by_key_idx",
+        "unique": false,
+        "keys": "4 2 9 28 1",
+        "options": "0 0 3 0 0",
+        "expressions": null,
+        "predicate": "(status = ANY (ARRAY['CLAIMED'::text, 'SCHEDULED'::text, 'PUBLISHING'::text, 'PAUSED'::text]))"
+      },
+      {
+        "table": "JobInstance",
+        "name": "JobInstance_creator_latest_by_key_idx",
+        "unique": false,
+        "keys": "4 2 28 1",
+        "options": "0 0 3 3",
         "expressions": null,
         "predicate": null
       }

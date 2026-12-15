@@ -54,7 +54,7 @@ function valueFieldState(value, now, freshnessMs = CAMPAIGN_FAN_VALUE_FRESHNESS_
     const known = value?.[field] != null && (!authority[field] || Boolean(observed));
     const eligible = known && observed && !hasConflict(issues, field) && (field !== TOTAL || value?.availability === "AVAILABLE");
     const fresh = Boolean(eligible && +observed + freshnessMs > +now);
-    return [field, { known, fresh, observedAt: observed?.toISOString() || null,
+    return [field, { known, confirmed: Boolean(eligible), fresh, observedAt: observed?.toISOString() || null,
       expiresAt: eligible ? new Date(+observed + freshnessMs).toISOString() : null }];
   }));
   return { authority, fields,

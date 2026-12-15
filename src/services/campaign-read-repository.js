@@ -1,4 +1,5 @@
 "use strict";
+const { readFanRefreshPhases } = require("./fan-refresh-phase");
 const { readUnsupportedFinancialCurrency } = require("./usd-money-read-authority");
 const { valueFieldState, confirmedValueAt } = require("./fan-value-field-authority");
 const { readCampaignRefreshDebt } = require("./campaign-refresh-debt-service");
@@ -169,7 +170,7 @@ async function readCampaignFanPage({db,creatorId,campaignId,rangeKey:key="all",f
   if(!["ALL","PAYING"].includes(filter))throw fault("CAMPAIGN_FAN_FILTER_INVALID");
   const scope=[VERSION,"fans",creatorId,campaignId,key,filter],after=decodeCursor(cursor,scope),take=pageSize(limit);
   const [campaign,projection,coverage]=await Promise.all([
-    db.creatorCampaign.findFirst({where:{id:campaignId,creatorId},select:{id:true,name:true,externalCampaignId:true,isActive:true}}),readiness(db,creatorId,now),sourceCoverage(db,creatorId,now,key)]);
+    db.creatorCampaign.findFirst({where:{id:campaignId,creatorId},select:{id:true,agencyId:true,name:true,externalCampaignId:true,isActive:true}}),readiness(db,creatorId,now),sourceCoverage(db,creatorId,now,key)]);
   if(!campaign)return null;
   // PAYING means ledger transactions in this range, never current FanData spend.
   // Materialize the bounded payer page BEFORE looking up memberships. A plain
@@ -189,20 +190,19 @@ async function readCampaignFanPage({db,creatorId,campaignId,rangeKey:key="all",f
   const pageIds=ids.slice(0,take);
   const rows=pageIds.length?await db.creatorCampaignFan.findMany({where:{creatorId,campaignId,id:{in:pageIds.map(x=>x.id)}},include:{fan:{include:{valueCurrent:true,fieldIssueState:true}}}}):[];
   const metrics=pageIds.length?await db.$queryRawUnsafe('SELECT "fanId","metrics" FROM "CampaignReadMetric" WHERE "creatorId"=$1 AND "campaignId"=$2 AND "rangeKey" IN ($3,\'current\') AND "fanId"=ANY($4::text[])',creatorId,campaignId,key,pageIds.map(x=>x.fanId)):[];
-  const demands=rows.length&&db.creatorFanRefreshDemand?.findMany?await db.creatorFanRefreshDemand.findMany({
-    where:{creatorId,onlyFansUserId:{in:rows.map(row=>row.fan.onlyFansUserId)}},take:take,
-    select:{onlyFansUserId:true,status:true,lastError:true,retryAttempts:true,nextRetryAt:true,activeRefreshJob:{select:{status:true}}}}):[];
-  const demandByFan=new Map(demands.map(row=>[row.onlyFansUserId,row]));
+  const refresh=await readFanRefreshPhases(db,{agencyId:campaign.agencyId,creatorId,ids:rows.map(row=>row.fan.onlyFansUserId),now});
   const byId=new Map(rows.map(r=>[r.id,r])),byFan=combineMetrics(metrics,"fanId");
-  return {ok:true,contractVersion:VERSION,creatorId,campaign,rangeKey:key,filter,projection,sourceCoverage:coverage,
+  return {ok:true,contractVersion:VERSION,creatorId,campaign:{id:campaign.id,name:campaign.name,externalCampaignId:campaign.externalCampaignId,isActive:campaign.isActive},rangeKey:key,filter,projection,sourceCoverage:coverage,
     fans:pageIds.flatMap(({id})=>{
       const row=byId.get(id);if(!row)return [];
-      const fan=row.fan,demand=demandByFan.get(fan.onlyFansUserId),value=fanValueDto(fan.valueCurrent,now,projection.valueFreshnessMs,fan.fieldIssueState);
-      const fanDataStatus=demand?.status==="QUEUED"?(demand.activeRefreshJob?.status==="CLAIMED"?"RUNNING":"PENDING")
-        :demand?.status==="FAILED"?"FAILED":value?.availability==="UNAVAILABLE"&&value.expiresAt&&+new Date(value.expiresAt)>+now?"UNAVAILABLE":value?.fresh?"AVAILABLE":"STALE";
+      const fan=row.fan,value=fanValueDto(fan.valueCurrent,now,projection.valueFreshnessMs,fan.fieldIssueState);
+      const view=refresh(fan.onlyFansUserId,fan.valueCurrent,fan.fieldIssueState,false,projection.valueFreshnessMs);
+      const phase=view.fanRefresh.status;
+      const fanDataStatus=phase==="RUNNING"?"RUNNING":phase==="FAILED"?"FAILED":phase!=="IDLE"?"PENDING"
+        :view.valueReason==="unavailable"?"UNAVAILABLE":value?.fresh?"AVAILABLE":"STALE";
       return [{id:row.id,externalClaimerId:row.externalClaimerId,attributedAt:row.attributedAt?.toISOString()||null,collectedAt:row.collectedAt.toISOString(),
         fan:{id:fan.id,onlyFansUserId:fan.onlyFansUserId,username:fan.username,displayName:fan.displayName,firstSeenAt:fan.firstSeenAt.toISOString(),lastSeenAt:fan.lastSeenAt.toISOString()},
-        fanDataStatus,fanDataError:fanDataStatus==="FAILED"?demand.lastError:null,fanDataRetryAttempts:demand?.retryAttempts||0,
+        fanDataStatus,...view,
         fanValue:value,revenue:metricsDto(byFan.get(row.fanRecordId),projection.available,coverage.revenue.ready && row.attributedAt!=null,coverage.revenue.unsupportedCurrency)}];
     }),pagination:{limit:take,returned:pageIds.length,hasMore:ids.length>take,nextCursor:ids.length>take?encodeCursor(scope,pageIds.at(-1).fanId):null,order:"IMMUTABLE_FAN_ID",semantics:"LIVE_PAGES"}};
 }

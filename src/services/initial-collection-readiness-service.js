@@ -2,6 +2,7 @@
 
 const { trustedCollectionTimestamp, COLLECTION_FUTURE_SKEW_TOLERANCE_MS } = require("./analytics-freshness-policy");
 const { membershipProofState } = require("./campaign-membership-proof-service");
+const { unavailableDebtSql, coveredWorkSql, effectiveCoverage } = require("./campaign-fan-coverage-proof");
 const INITIAL_KEYS = new Set(["financial_transactions_scan", "fetch_campaigns", "catchup_notifications_scan", "subscriber_directory_scan"]);
 const map = rows => new Map(rows.map(row => [row.creatorId, row]));
 const finite = state => state?.status === "FAILED" || state?.status === "PARTIAL" && !state.retryAfterAt;
@@ -88,7 +89,8 @@ async function readInitialCollectionReadiness({ db, creatorId, now = new Date() 
         to_jsonb(n) AS notifications,to_jsonb(s) AS subscribers,to_jsonb(p) AS ledger,
         jsonb_build_object('queued',EXISTS(SELECT 1 FROM "CreatorFanRefreshDemand" d WHERE d."creatorId"=$1 AND d.status='QUEUED'),
           'failed',EXISTS(SELECT 1 FROM "CreatorFanRefreshDemand" d WHERE d."creatorId"=$1 AND d.status='FAILED'),
-          'unavailable',EXISTS(SELECT 1 FROM "CreatorFanRefreshDemand" d WHERE d."creatorId"=$1 AND d.status='UNAVAILABLE')) AS debt,
+          'unavailable',${unavailableDebtSql}) AS debt,
+        ${coveredWorkSql} AS recovered,
         COALESCE(fj.result->'completionSideEffect','{}') AS "financialEffect",
         COALESCE(nj.result->'completionSideEffect','{}') AS "notificationEffect"
       FROM (SELECT $1::text AS id) scope
@@ -103,7 +105,7 @@ async function readInitialCollectionReadiness({ db, creatorId, now = new Date() 
     // Node process timezone. Convert only the selected top-level state dates.
     const hydrate = value => value && Object.fromEntries(Object.entries(value).map(([key, value]) => [key,
       key.endsWith("At") && typeof value === "string" && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?$/.test(value) ? new Date(value + "Z") : value]));
-    financial=hydrate(row.financial); campaigns=hydrate(row.campaigns); notifications=hydrate(row.notifications);
+    financial=hydrate(row.financial); campaigns=effectiveCoverage(hydrate(row.campaigns), row.recovered); notifications=hydrate(row.notifications);
     subscribers=hydrate(row.subscribers); ledger=hydrate(row.ledger); debt=row.debt;
     financialEffect=row.financialEffect; notificationEffect=row.notificationEffect;
   } else {
