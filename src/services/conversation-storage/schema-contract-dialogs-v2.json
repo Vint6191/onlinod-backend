@@ -1,0 +1,1679 @@
+{
+  "version": 2,
+  "sourceChecksum": "b548051771e797492a7e9a7ea667a640b64171ddb15f4d4bbdc40c87fe7735c6",
+  "catalog": {
+    "rules": [],
+    "tables": [
+      {
+        "kind": "r",
+        "name": "conversation_schema_version",
+        "persistence": "p",
+        "rowSecurity": false,
+        "forceRowSecurity": false
+      },
+      {
+        "kind": "r",
+        "name": "dialog_archive_day",
+        "persistence": "p",
+        "rowSecurity": false,
+        "forceRowSecurity": false
+      },
+      {
+        "kind": "r",
+        "name": "dialog_archive_debt",
+        "persistence": "p",
+        "rowSecurity": false,
+        "forceRowSecurity": false
+      },
+      {
+        "kind": "r",
+        "name": "dialog_archive_message",
+        "persistence": "p",
+        "rowSecurity": false,
+        "forceRowSecurity": false
+      },
+      {
+        "kind": "r",
+        "name": "dialog_archive_outbox",
+        "persistence": "p",
+        "rowSecurity": false,
+        "forceRowSecurity": false
+      },
+      {
+        "kind": "r",
+        "name": "dialog_archive_page",
+        "persistence": "p",
+        "rowSecurity": false,
+        "forceRowSecurity": false
+      },
+      {
+        "kind": "r",
+        "name": "dialog_archive_receipt",
+        "persistence": "p",
+        "rowSecurity": false,
+        "forceRowSecurity": false
+      },
+      {
+        "kind": "r",
+        "name": "dialog_archive_scope",
+        "persistence": "p",
+        "rowSecurity": false,
+        "forceRowSecurity": false
+      },
+      {
+        "kind": "r",
+        "name": "dialog_archive_thread",
+        "persistence": "p",
+        "rowSecurity": false,
+        "forceRowSecurity": false
+      }
+    ],
+    "columns": [
+      {
+        "name": "checksum",
+        "type": "text",
+        "table": "conversation_schema_version",
+        "default": null,
+        "notNull": true,
+        "identity": "",
+        "generated": ""
+      },
+      {
+        "name": "domain",
+        "type": "text",
+        "table": "conversation_schema_version",
+        "default": null,
+        "notNull": true,
+        "identity": "",
+        "generated": ""
+      },
+      {
+        "name": "version",
+        "type": "integer",
+        "table": "conversation_schema_version",
+        "default": null,
+        "notNull": true,
+        "identity": "",
+        "generated": ""
+      },
+      {
+        "name": "day",
+        "type": "date",
+        "table": "dialog_archive_day",
+        "default": null,
+        "notNull": true,
+        "identity": "",
+        "generated": ""
+      },
+      {
+        "name": "dialog_id",
+        "type": "text",
+        "table": "dialog_archive_day",
+        "default": null,
+        "notNull": true,
+        "identity": "",
+        "generated": ""
+      },
+      {
+        "name": "incoming",
+        "type": "bigint",
+        "table": "dialog_archive_day",
+        "default": "0",
+        "notNull": true,
+        "identity": "",
+        "generated": ""
+      },
+      {
+        "name": "media",
+        "type": "bigint",
+        "table": "dialog_archive_day",
+        "default": "0",
+        "notNull": true,
+        "identity": "",
+        "generated": ""
+      },
+      {
+        "name": "offered_cents",
+        "type": "bigint",
+        "table": "dialog_archive_day",
+        "default": "0",
+        "notNull": true,
+        "identity": "",
+        "generated": ""
+      },
+      {
+        "name": "outgoing",
+        "type": "bigint",
+        "table": "dialog_archive_day",
+        "default": "0",
+        "notNull": true,
+        "identity": "",
+        "generated": ""
+      },
+      {
+        "name": "ppv_opened",
+        "type": "bigint",
+        "table": "dialog_archive_day",
+        "default": "0",
+        "notNull": true,
+        "identity": "",
+        "generated": ""
+      },
+      {
+        "name": "ppv_sent",
+        "type": "bigint",
+        "table": "dialog_archive_day",
+        "default": "0",
+        "notNull": true,
+        "identity": "",
+        "generated": ""
+      },
+      {
+        "name": "purchased_cents",
+        "type": "bigint",
+        "table": "dialog_archive_day",
+        "default": "0",
+        "notNull": true,
+        "identity": "",
+        "generated": ""
+      },
+      {
+        "name": "scope_id",
+        "type": "text",
+        "table": "dialog_archive_day",
+        "default": null,
+        "notNull": true,
+        "identity": "",
+        "generated": ""
+      },
+      {
+        "name": "unknown_count",
+        "type": "bigint",
+        "table": "dialog_archive_day",
+        "default": "0",
+        "notNull": true,
+        "identity": "",
+        "generated": ""
+      },
+      {
+        "name": "attempts",
+        "type": "integer",
+        "table": "dialog_archive_debt",
+        "default": "0",
+        "notNull": true,
+        "identity": "",
+        "generated": ""
+      },
+      {
+        "name": "completed",
+        "type": "bigint",
+        "table": "dialog_archive_debt",
+        "default": "0",
+        "notNull": true,
+        "identity": "",
+        "generated": ""
+      },
+      {
+        "name": "desired",
+        "type": "bigint",
+        "table": "dialog_archive_debt",
+        "default": null,
+        "notNull": true,
+        "identity": "",
+        "generated": ""
+      },
+      {
+        "name": "dialog_id",
+        "type": "text",
+        "table": "dialog_archive_debt",
+        "default": null,
+        "notNull": true,
+        "identity": "",
+        "generated": ""
+      },
+      {
+        "name": "lease_device",
+        "type": "text",
+        "table": "dialog_archive_debt",
+        "default": null,
+        "notNull": false,
+        "identity": "",
+        "generated": ""
+      },
+      {
+        "name": "next_at",
+        "type": "timestamp with time zone",
+        "table": "dialog_archive_debt",
+        "default": "now()",
+        "notNull": true,
+        "identity": "",
+        "generated": ""
+      },
+      {
+        "name": "owner",
+        "type": "text",
+        "table": "dialog_archive_debt",
+        "default": null,
+        "notNull": true,
+        "identity": "",
+        "generated": ""
+      },
+      {
+        "name": "reason",
+        "type": "text",
+        "table": "dialog_archive_debt",
+        "default": null,
+        "notNull": false,
+        "identity": "",
+        "generated": ""
+      },
+      {
+        "name": "receipt_id",
+        "type": "text",
+        "table": "dialog_archive_debt",
+        "default": null,
+        "notNull": false,
+        "identity": "",
+        "generated": ""
+      },
+      {
+        "name": "scope_id",
+        "type": "text",
+        "table": "dialog_archive_debt",
+        "default": null,
+        "notNull": true,
+        "identity": "",
+        "generated": ""
+      },
+      {
+        "name": "status",
+        "type": "text",
+        "table": "dialog_archive_debt",
+        "default": "'WAITING'::text",
+        "notNull": true,
+        "identity": "",
+        "generated": ""
+      },
+      {
+        "name": "canonical_opened",
+        "type": "boolean",
+        "table": "dialog_archive_message",
+        "default": "false",
+        "notNull": true,
+        "identity": "",
+        "generated": ""
+      },
+      {
+        "name": "canonical_revision",
+        "type": "bigint",
+        "table": "dialog_archive_message",
+        "default": "0",
+        "notNull": true,
+        "identity": "",
+        "generated": ""
+      },
+      {
+        "name": "changed_at",
+        "type": "timestamp with time zone",
+        "table": "dialog_archive_message",
+        "default": null,
+        "notNull": false,
+        "identity": "",
+        "generated": ""
+      },
+      {
+        "name": "content_hash",
+        "type": "text",
+        "table": "dialog_archive_message",
+        "default": null,
+        "notNull": true,
+        "identity": "",
+        "generated": ""
+      },
+      {
+        "name": "created_at",
+        "type": "timestamp with time zone",
+        "table": "dialog_archive_message",
+        "default": null,
+        "notNull": true,
+        "identity": "",
+        "generated": ""
+      },
+      {
+        "name": "data",
+        "type": "jsonb",
+        "table": "dialog_archive_message",
+        "default": null,
+        "notNull": true,
+        "identity": "",
+        "generated": ""
+      },
+      {
+        "name": "dialog_id",
+        "type": "text",
+        "table": "dialog_archive_message",
+        "default": null,
+        "notNull": true,
+        "identity": "",
+        "generated": ""
+      },
+      {
+        "name": "first_seen_at",
+        "type": "timestamp with time zone",
+        "table": "dialog_archive_message",
+        "default": "now()",
+        "notNull": true,
+        "identity": "",
+        "generated": ""
+      },
+      {
+        "name": "message_id",
+        "type": "text",
+        "table": "dialog_archive_message",
+        "default": null,
+        "notNull": true,
+        "identity": "",
+        "generated": ""
+      },
+      {
+        "name": "platform_author_id",
+        "type": "text",
+        "table": "dialog_archive_message",
+        "default": null,
+        "notNull": true,
+        "identity": "",
+        "generated": ""
+      },
+      {
+        "name": "platform_creator_id",
+        "type": "text",
+        "table": "dialog_archive_message",
+        "default": null,
+        "notNull": true,
+        "identity": "",
+        "generated": ""
+      },
+      {
+        "name": "platform_fan_id",
+        "type": "text",
+        "table": "dialog_archive_message",
+        "default": null,
+        "notNull": true,
+        "identity": "",
+        "generated": ""
+      },
+      {
+        "name": "price_cents",
+        "type": "bigint",
+        "table": "dialog_archive_message",
+        "default": null,
+        "notNull": false,
+        "identity": "",
+        "generated": ""
+      },
+      {
+        "name": "provider_observed_at",
+        "type": "timestamp with time zone",
+        "table": "dialog_archive_message",
+        "default": null,
+        "notNull": false,
+        "identity": "",
+        "generated": ""
+      },
+      {
+        "name": "provider_opened",
+        "type": "boolean",
+        "table": "dialog_archive_message",
+        "default": "false",
+        "notNull": true,
+        "identity": "",
+        "generated": ""
+      },
+      {
+        "name": "revision",
+        "type": "bigint",
+        "table": "dialog_archive_message",
+        "default": null,
+        "notNull": true,
+        "identity": "",
+        "generated": ""
+      },
+      {
+        "name": "scope_id",
+        "type": "text",
+        "table": "dialog_archive_message",
+        "default": null,
+        "notNull": true,
+        "identity": "",
+        "generated": ""
+      },
+      {
+        "name": "sender",
+        "type": "text",
+        "table": "dialog_archive_message",
+        "default": null,
+        "notNull": true,
+        "identity": "",
+        "generated": ""
+      },
+      {
+        "name": "storage_bytes",
+        "type": "integer",
+        "table": "dialog_archive_message",
+        "default": null,
+        "notNull": true,
+        "identity": "",
+        "generated": ""
+      },
+      {
+        "name": "acknowledged_revision",
+        "type": "bigint",
+        "table": "dialog_archive_outbox",
+        "default": "0",
+        "notNull": true,
+        "identity": "",
+        "generated": ""
+      },
+      {
+        "name": "attempts",
+        "type": "integer",
+        "table": "dialog_archive_outbox",
+        "default": "0",
+        "notNull": true,
+        "identity": "",
+        "generated": ""
+      },
+      {
+        "name": "dialog_id",
+        "type": "text",
+        "table": "dialog_archive_outbox",
+        "default": null,
+        "notNull": true,
+        "identity": "",
+        "generated": ""
+      },
+      {
+        "name": "retry_at",
+        "type": "timestamp with time zone",
+        "table": "dialog_archive_outbox",
+        "default": "now()",
+        "notNull": true,
+        "identity": "",
+        "generated": ""
+      },
+      {
+        "name": "revision",
+        "type": "bigint",
+        "table": "dialog_archive_outbox",
+        "default": null,
+        "notNull": true,
+        "identity": "",
+        "generated": ""
+      },
+      {
+        "name": "rewrite_revision",
+        "type": "bigint",
+        "table": "dialog_archive_outbox",
+        "default": null,
+        "notNull": true,
+        "identity": "",
+        "generated": ""
+      },
+      {
+        "name": "scope_id",
+        "type": "text",
+        "table": "dialog_archive_outbox",
+        "default": null,
+        "notNull": true,
+        "identity": "",
+        "generated": ""
+      },
+      {
+        "name": "created_at",
+        "type": "timestamp with time zone",
+        "table": "dialog_archive_page",
+        "default": "now()",
+        "notNull": true,
+        "identity": "",
+        "generated": ""
+      },
+      {
+        "name": "cursor",
+        "type": "text",
+        "table": "dialog_archive_page",
+        "default": null,
+        "notNull": true,
+        "identity": "",
+        "generated": ""
+      },
+      {
+        "name": "dialog_id",
+        "type": "text",
+        "table": "dialog_archive_page",
+        "default": null,
+        "notNull": true,
+        "identity": "",
+        "generated": ""
+      },
+      {
+        "name": "episode",
+        "type": "text",
+        "table": "dialog_archive_page",
+        "default": null,
+        "notNull": true,
+        "identity": "",
+        "generated": ""
+      },
+      {
+        "name": "known_page",
+        "type": "integer",
+        "table": "dialog_archive_page",
+        "default": null,
+        "notNull": false,
+        "identity": "",
+        "generated": ""
+      },
+      {
+        "name": "next_cursor",
+        "type": "text",
+        "table": "dialog_archive_page",
+        "default": null,
+        "notNull": true,
+        "identity": "",
+        "generated": ""
+      },
+      {
+        "name": "request_hash",
+        "type": "text",
+        "table": "dialog_archive_page",
+        "default": null,
+        "notNull": true,
+        "identity": "",
+        "generated": ""
+      },
+      {
+        "name": "result",
+        "type": "jsonb",
+        "table": "dialog_archive_page",
+        "default": null,
+        "notNull": true,
+        "identity": "",
+        "generated": ""
+      },
+      {
+        "name": "scope_id",
+        "type": "text",
+        "table": "dialog_archive_page",
+        "default": null,
+        "notNull": true,
+        "identity": "",
+        "generated": ""
+      },
+      {
+        "name": "command_id",
+        "type": "text",
+        "table": "dialog_archive_receipt",
+        "default": null,
+        "notNull": true,
+        "identity": "",
+        "generated": ""
+      },
+      {
+        "name": "expires_at",
+        "type": "timestamp with time zone",
+        "table": "dialog_archive_receipt",
+        "default": null,
+        "notNull": true,
+        "identity": "",
+        "generated": ""
+      },
+      {
+        "name": "request_hash",
+        "type": "text",
+        "table": "dialog_archive_receipt",
+        "default": null,
+        "notNull": true,
+        "identity": "",
+        "generated": ""
+      },
+      {
+        "name": "result",
+        "type": "jsonb",
+        "table": "dialog_archive_receipt",
+        "default": null,
+        "notNull": true,
+        "identity": "",
+        "generated": ""
+      },
+      {
+        "name": "scope_id",
+        "type": "text",
+        "table": "dialog_archive_receipt",
+        "default": null,
+        "notNull": true,
+        "identity": "",
+        "generated": ""
+      },
+      {
+        "name": "agency_id",
+        "type": "text",
+        "table": "dialog_archive_scope",
+        "default": null,
+        "notNull": true,
+        "identity": "",
+        "generated": ""
+      },
+      {
+        "name": "collection_from",
+        "type": "timestamp with time zone",
+        "table": "dialog_archive_scope",
+        "default": "now()",
+        "notNull": true,
+        "identity": "",
+        "generated": ""
+      },
+      {
+        "name": "created_at",
+        "type": "timestamp with time zone",
+        "table": "dialog_archive_scope",
+        "default": "now()",
+        "notNull": true,
+        "identity": "",
+        "generated": ""
+      },
+      {
+        "name": "epoch",
+        "type": "text",
+        "table": "dialog_archive_scope",
+        "default": null,
+        "notNull": true,
+        "identity": "",
+        "generated": ""
+      },
+      {
+        "name": "inventory_complete",
+        "type": "boolean",
+        "table": "dialog_archive_scope",
+        "default": "false",
+        "notNull": true,
+        "identity": "",
+        "generated": ""
+      },
+      {
+        "name": "observation_key",
+        "type": "uuid",
+        "table": "dialog_archive_scope",
+        "default": null,
+        "notNull": false,
+        "identity": "",
+        "generated": ""
+      },
+      {
+        "name": "platform",
+        "type": "text",
+        "table": "dialog_archive_scope",
+        "default": null,
+        "notNull": true,
+        "identity": "",
+        "generated": ""
+      },
+      {
+        "name": "platform_creator_id",
+        "type": "text",
+        "table": "dialog_archive_scope",
+        "default": null,
+        "notNull": true,
+        "identity": "",
+        "generated": ""
+      },
+      {
+        "name": "quota_bytes",
+        "type": "bigint",
+        "table": "dialog_archive_scope",
+        "default": "200000000",
+        "notNull": true,
+        "identity": "",
+        "generated": ""
+      },
+      {
+        "name": "relay_lease_until",
+        "type": "timestamp with time zone",
+        "table": "dialog_archive_scope",
+        "default": null,
+        "notNull": false,
+        "identity": "",
+        "generated": ""
+      },
+      {
+        "name": "relay_next_at",
+        "type": "timestamp with time zone",
+        "table": "dialog_archive_scope",
+        "default": "now()",
+        "notNull": true,
+        "identity": "",
+        "generated": ""
+      },
+      {
+        "name": "relay_pending",
+        "type": "boolean",
+        "table": "dialog_archive_scope",
+        "default": "false",
+        "notNull": true,
+        "identity": "",
+        "generated": ""
+      },
+      {
+        "name": "relay_token",
+        "type": "text",
+        "table": "dialog_archive_scope",
+        "default": null,
+        "notNull": false,
+        "identity": "",
+        "generated": ""
+      },
+      {
+        "name": "revision",
+        "type": "bigint",
+        "table": "dialog_archive_scope",
+        "default": "0",
+        "notNull": true,
+        "identity": "",
+        "generated": ""
+      },
+      {
+        "name": "scope_id",
+        "type": "text",
+        "table": "dialog_archive_scope",
+        "default": null,
+        "notNull": true,
+        "identity": "",
+        "generated": ""
+      },
+      {
+        "name": "status",
+        "type": "text",
+        "table": "dialog_archive_scope",
+        "default": "'ACTIVE'::text",
+        "notNull": true,
+        "identity": "",
+        "generated": ""
+      },
+      {
+        "name": "used_bytes",
+        "type": "bigint",
+        "table": "dialog_archive_scope",
+        "default": "0",
+        "notNull": true,
+        "identity": "",
+        "generated": ""
+      },
+      {
+        "name": "collector_device",
+        "type": "text",
+        "table": "dialog_archive_thread",
+        "default": null,
+        "notNull": false,
+        "identity": "",
+        "generated": ""
+      },
+      {
+        "name": "collector_token",
+        "type": "text",
+        "table": "dialog_archive_thread",
+        "default": null,
+        "notNull": false,
+        "identity": "",
+        "generated": ""
+      },
+      {
+        "name": "collector_until",
+        "type": "timestamp with time zone",
+        "table": "dialog_archive_thread",
+        "default": null,
+        "notNull": false,
+        "identity": "",
+        "generated": ""
+      },
+      {
+        "name": "dialog_id",
+        "type": "text",
+        "table": "dialog_archive_thread",
+        "default": null,
+        "notNull": true,
+        "identity": "",
+        "generated": ""
+      },
+      {
+        "name": "platform_fan_id",
+        "type": "text",
+        "table": "dialog_archive_thread",
+        "default": null,
+        "notNull": true,
+        "identity": "",
+        "generated": ""
+      },
+      {
+        "name": "revision",
+        "type": "bigint",
+        "table": "dialog_archive_thread",
+        "default": "0",
+        "notNull": true,
+        "identity": "",
+        "generated": ""
+      },
+      {
+        "name": "rewrite_revision",
+        "type": "bigint",
+        "table": "dialog_archive_thread",
+        "default": "0",
+        "notNull": true,
+        "identity": "",
+        "generated": ""
+      },
+      {
+        "name": "scope_id",
+        "type": "text",
+        "table": "dialog_archive_thread",
+        "default": null,
+        "notNull": true,
+        "identity": "",
+        "generated": ""
+      },
+      {
+        "name": "state",
+        "type": "jsonb",
+        "table": "dialog_archive_thread",
+        "default": "'{}'::jsonb",
+        "notNull": true,
+        "identity": "",
+        "generated": ""
+      },
+      {
+        "name": "stats",
+        "type": "jsonb",
+        "table": "dialog_archive_thread",
+        "default": "'{}'::jsonb",
+        "notNull": true,
+        "identity": "",
+        "generated": ""
+      },
+      {
+        "name": "updated_at",
+        "type": "timestamp with time zone",
+        "table": "dialog_archive_thread",
+        "default": "now()",
+        "notNull": true,
+        "identity": "",
+        "generated": ""
+      },
+      {
+        "name": "upper_at",
+        "type": "timestamp with time zone",
+        "table": "dialog_archive_thread",
+        "default": null,
+        "notNull": false,
+        "identity": "",
+        "generated": ""
+      },
+      {
+        "name": "upper_id",
+        "type": "text",
+        "table": "dialog_archive_thread",
+        "default": null,
+        "notNull": false,
+        "identity": "",
+        "generated": ""
+      }
+    ],
+    "indexes": [
+      {
+        "keys": [
+          "domain"
+        ],
+        "name": "conversation_schema_version_pkey",
+        "ready": true,
+        "table": "conversation_schema_version",
+        "valid": true,
+        "method": "btree",
+        "unique": true,
+        "options": "0",
+        "keyCount": 1,
+        "predicate": null,
+        "expressions": null
+      },
+      {
+        "keys": [
+          "scope_id",
+          "day",
+          "dialog_id"
+        ],
+        "name": "dialog_archive_day_pkey",
+        "ready": true,
+        "table": "dialog_archive_day",
+        "valid": true,
+        "method": "btree",
+        "unique": true,
+        "options": "0 0 0",
+        "keyCount": 3,
+        "predicate": null,
+        "expressions": null
+      },
+      {
+        "keys": [
+          "scope_id",
+          "next_at",
+          "dialog_id",
+          "owner"
+        ],
+        "name": "dialog_archive_debt_due",
+        "ready": true,
+        "table": "dialog_archive_debt",
+        "valid": true,
+        "method": "btree",
+        "unique": false,
+        "options": "0 0 0 0",
+        "keyCount": 4,
+        "predicate": "((desired > completed) AND (status <> 'STOPPED'::text))",
+        "expressions": null
+      },
+      {
+        "keys": [
+          "scope_id",
+          "dialog_id",
+          "owner"
+        ],
+        "name": "dialog_archive_debt_pkey",
+        "ready": true,
+        "table": "dialog_archive_debt",
+        "valid": true,
+        "method": "btree",
+        "unique": true,
+        "options": "0 0 0",
+        "keyCount": 3,
+        "predicate": null,
+        "expressions": null
+      },
+      {
+        "keys": [
+          "scope_id",
+          "dialog_id",
+          "created_at",
+          "length(message_id)",
+          "message_id"
+        ],
+        "name": "dialog_archive_creator_reply",
+        "ready": true,
+        "table": "dialog_archive_message",
+        "valid": true,
+        "method": "btree",
+        "unique": false,
+        "options": "0 0 3 3 3",
+        "keyCount": 5,
+        "predicate": "(sender = 'creator'::text)",
+        "expressions": "length(message_id)"
+      },
+      {
+        "keys": [
+          "((data -> 'mediaIds'::text))"
+        ],
+        "name": "dialog_archive_media_asset",
+        "ready": true,
+        "table": "dialog_archive_message",
+        "valid": true,
+        "method": "gin",
+        "unique": false,
+        "options": "0",
+        "keyCount": 1,
+        "predicate": "(sender = 'creator'::text)",
+        "expressions": "(data -> 'mediaIds'::text)"
+      },
+      {
+        "keys": [
+          "scope_id",
+          "dialog_id",
+          "message_id"
+        ],
+        "name": "dialog_archive_media_page",
+        "ready": true,
+        "table": "dialog_archive_message",
+        "valid": true,
+        "method": "btree",
+        "unique": false,
+        "options": "0 0 0",
+        "keyCount": 3,
+        "predicate": "((sender = 'creator'::text) AND ((data -> 'mediaIds'::text) <> '[]'::jsonb))",
+        "expressions": null
+      },
+      {
+        "keys": [
+          "scope_id",
+          "created_at",
+          "message_id",
+          "dialog_id"
+        ],
+        "name": "dialog_archive_message_creator_time",
+        "ready": true,
+        "table": "dialog_archive_message",
+        "valid": true,
+        "method": "btree",
+        "unique": false,
+        "options": "0 0 0 0",
+        "keyCount": 4,
+        "predicate": null,
+        "expressions": null
+      },
+      {
+        "keys": [
+          "scope_id",
+          "first_seen_at",
+          "dialog_id",
+          "message_id"
+        ],
+        "name": "dialog_archive_message_first_seen",
+        "ready": true,
+        "table": "dialog_archive_message",
+        "valid": true,
+        "method": "btree",
+        "unique": false,
+        "options": "0 0 0 0",
+        "keyCount": 4,
+        "predicate": "(sender = 'user'::text)",
+        "expressions": null
+      },
+      {
+        "keys": [
+          "scope_id",
+          "dialog_id",
+          "created_at",
+          "length(message_id)",
+          "message_id"
+        ],
+        "name": "dialog_archive_message_page",
+        "ready": true,
+        "table": "dialog_archive_message",
+        "valid": true,
+        "method": "btree",
+        "unique": false,
+        "options": "0 0 0 0 0",
+        "keyCount": 5,
+        "predicate": null,
+        "expressions": "length(message_id)"
+      },
+      {
+        "keys": [
+          "scope_id",
+          "dialog_id",
+          "message_id"
+        ],
+        "name": "dialog_archive_message_pkey",
+        "ready": true,
+        "table": "dialog_archive_message",
+        "valid": true,
+        "method": "btree",
+        "unique": true,
+        "options": "0 0 0",
+        "keyCount": 3,
+        "predicate": null,
+        "expressions": null
+      },
+      {
+        "keys": [
+          "retry_at",
+          "scope_id",
+          "dialog_id"
+        ],
+        "name": "dialog_archive_outbox_due",
+        "ready": true,
+        "table": "dialog_archive_outbox",
+        "valid": true,
+        "method": "btree",
+        "unique": false,
+        "options": "0 0 0",
+        "keyCount": 3,
+        "predicate": "(revision > acknowledged_revision)",
+        "expressions": null
+      },
+      {
+        "keys": [
+          "scope_id",
+          "dialog_id"
+        ],
+        "name": "dialog_archive_outbox_pkey",
+        "ready": true,
+        "table": "dialog_archive_outbox",
+        "valid": true,
+        "method": "btree",
+        "unique": true,
+        "options": "0 0",
+        "keyCount": 2,
+        "predicate": null,
+        "expressions": null
+      },
+      {
+        "keys": [
+          "scope_id",
+          "retry_at",
+          "dialog_id"
+        ],
+        "name": "dialog_archive_outbox_scope_due",
+        "ready": true,
+        "table": "dialog_archive_outbox",
+        "valid": true,
+        "method": "btree",
+        "unique": false,
+        "options": "0 0 0",
+        "keyCount": 3,
+        "predicate": "(revision > acknowledged_revision)",
+        "expressions": null
+      },
+      {
+        "keys": [
+          "created_at",
+          "scope_id",
+          "dialog_id"
+        ],
+        "name": "dialog_archive_page_expiry",
+        "ready": true,
+        "table": "dialog_archive_page",
+        "valid": true,
+        "method": "btree",
+        "unique": false,
+        "options": "0 0 0",
+        "keyCount": 3,
+        "predicate": null,
+        "expressions": null
+      },
+      {
+        "keys": [
+          "scope_id",
+          "dialog_id",
+          "episode",
+          "cursor"
+        ],
+        "name": "dialog_archive_page_pkey",
+        "ready": true,
+        "table": "dialog_archive_page",
+        "valid": true,
+        "method": "btree",
+        "unique": true,
+        "options": "0 0 0 0",
+        "keyCount": 4,
+        "predicate": null,
+        "expressions": null
+      },
+      {
+        "keys": [
+          "scope_id",
+          "created_at",
+          "dialog_id"
+        ],
+        "name": "dialog_archive_page_scope_expiry",
+        "ready": true,
+        "table": "dialog_archive_page",
+        "valid": true,
+        "method": "btree",
+        "unique": false,
+        "options": "0 0 0",
+        "keyCount": 3,
+        "predicate": null,
+        "expressions": null
+      },
+      {
+        "keys": [
+          "expires_at",
+          "scope_id",
+          "command_id"
+        ],
+        "name": "dialog_archive_receipt_expiry",
+        "ready": true,
+        "table": "dialog_archive_receipt",
+        "valid": true,
+        "method": "btree",
+        "unique": false,
+        "options": "0 0 0",
+        "keyCount": 3,
+        "predicate": null,
+        "expressions": null
+      },
+      {
+        "keys": [
+          "scope_id",
+          "command_id"
+        ],
+        "name": "dialog_archive_receipt_pkey",
+        "ready": true,
+        "table": "dialog_archive_receipt",
+        "valid": true,
+        "method": "btree",
+        "unique": true,
+        "options": "0 0",
+        "keyCount": 2,
+        "predicate": null,
+        "expressions": null
+      },
+      {
+        "keys": [
+          "scope_id",
+          "expires_at",
+          "command_id"
+        ],
+        "name": "dialog_archive_receipt_scope_expiry",
+        "ready": true,
+        "table": "dialog_archive_receipt",
+        "valid": true,
+        "method": "btree",
+        "unique": false,
+        "options": "0 0 0",
+        "keyCount": 3,
+        "predicate": null,
+        "expressions": null
+      },
+      {
+        "keys": [
+          "agency_id",
+          "platform",
+          "platform_creator_id"
+        ],
+        "name": "dialog_archive_scope_agency_id_platform_platform_creator_id_key",
+        "ready": true,
+        "table": "dialog_archive_scope",
+        "valid": true,
+        "method": "btree",
+        "unique": true,
+        "options": "0 0 0",
+        "keyCount": 3,
+        "predicate": null,
+        "expressions": null
+      },
+      {
+        "keys": [
+          "scope_id"
+        ],
+        "name": "dialog_archive_scope_pkey",
+        "ready": true,
+        "table": "dialog_archive_scope",
+        "valid": true,
+        "method": "btree",
+        "unique": true,
+        "options": "0",
+        "keyCount": 1,
+        "predicate": null,
+        "expressions": null
+      },
+      {
+        "keys": [
+          "relay_next_at",
+          "scope_id"
+        ],
+        "name": "dialog_archive_scope_relay",
+        "ready": true,
+        "table": "dialog_archive_scope",
+        "valid": true,
+        "method": "btree",
+        "unique": false,
+        "options": "0 0",
+        "keyCount": 2,
+        "predicate": "relay_pending",
+        "expressions": null
+      },
+      {
+        "keys": [
+          "scope_id",
+          "updated_at",
+          "dialog_id"
+        ],
+        "name": "dialog_archive_thread_due",
+        "ready": true,
+        "table": "dialog_archive_thread",
+        "valid": true,
+        "method": "btree",
+        "unique": false,
+        "options": "0 0 0",
+        "keyCount": 3,
+        "predicate": null,
+        "expressions": null
+      },
+      {
+        "keys": [
+          "scope_id",
+          "dialog_id"
+        ],
+        "name": "dialog_archive_thread_pkey",
+        "ready": true,
+        "table": "dialog_archive_thread",
+        "valid": true,
+        "method": "btree",
+        "unique": true,
+        "options": "0 0",
+        "keyCount": 2,
+        "predicate": null,
+        "expressions": null
+      }
+    ],
+    "triggers": [],
+    "constraints": [
+      {
+        "name": "conversation_schema_version_pkey",
+        "type": "p",
+        "table": "conversation_schema_version",
+        "deferred": false,
+        "validated": true,
+        "deferrable": false,
+        "definition": "PRIMARY KEY (domain)",
+        "foreignKey": null
+      },
+      {
+        "name": "dialog_archive_day_pkey",
+        "type": "p",
+        "table": "dialog_archive_day",
+        "deferred": false,
+        "validated": true,
+        "deferrable": false,
+        "definition": "PRIMARY KEY (scope_id, day, dialog_id)",
+        "foreignKey": null
+      },
+      {
+        "name": "dialog_archive_day_scope_id_fkey",
+        "type": "f",
+        "table": "dialog_archive_day",
+        "deferred": false,
+        "validated": true,
+        "deferrable": false,
+        "definition": null,
+        "foreignKey": {
+          "match": "s",
+          "table": "dialog_archive_scope",
+          "schema": "public",
+          "columns": [
+            "scope_id"
+          ],
+          "onDelete": "c",
+          "onUpdate": "a",
+          "references": [
+            "scope_id"
+          ]
+        }
+      },
+      {
+        "name": "dialog_archive_debt_pkey",
+        "type": "p",
+        "table": "dialog_archive_debt",
+        "deferred": false,
+        "validated": true,
+        "deferrable": false,
+        "definition": "PRIMARY KEY (scope_id, dialog_id, owner)",
+        "foreignKey": null
+      },
+      {
+        "name": "dialog_archive_debt_scope_id_dialog_id_fkey",
+        "type": "f",
+        "table": "dialog_archive_debt",
+        "deferred": false,
+        "validated": true,
+        "deferrable": false,
+        "definition": null,
+        "foreignKey": {
+          "match": "s",
+          "table": "dialog_archive_thread",
+          "schema": "public",
+          "columns": [
+            "scope_id",
+            "dialog_id"
+          ],
+          "onDelete": "c",
+          "onUpdate": "a",
+          "references": [
+            "scope_id",
+            "dialog_id"
+          ]
+        }
+      },
+      {
+        "name": "dialog_archive_message_pkey",
+        "type": "p",
+        "table": "dialog_archive_message",
+        "deferred": false,
+        "validated": true,
+        "deferrable": false,
+        "definition": "PRIMARY KEY (scope_id, dialog_id, message_id)",
+        "foreignKey": null
+      },
+      {
+        "name": "dialog_archive_message_price_cents_check",
+        "type": "c",
+        "table": "dialog_archive_message",
+        "deferred": false,
+        "validated": true,
+        "deferrable": false,
+        "definition": "CHECK ((price_cents >= 0))",
+        "foreignKey": null
+      },
+      {
+        "name": "dialog_archive_message_scope_id_dialog_id_fkey",
+        "type": "f",
+        "table": "dialog_archive_message",
+        "deferred": false,
+        "validated": true,
+        "deferrable": false,
+        "definition": null,
+        "foreignKey": {
+          "match": "s",
+          "table": "dialog_archive_thread",
+          "schema": "public",
+          "columns": [
+            "scope_id",
+            "dialog_id"
+          ],
+          "onDelete": "c",
+          "onUpdate": "a",
+          "references": [
+            "scope_id",
+            "dialog_id"
+          ]
+        }
+      },
+      {
+        "name": "dialog_archive_message_sender_check",
+        "type": "c",
+        "table": "dialog_archive_message",
+        "deferred": false,
+        "validated": true,
+        "deferrable": false,
+        "definition": "CHECK ((sender = ANY (ARRAY['creator'::text, 'user'::text])))",
+        "foreignKey": null
+      },
+      {
+        "name": "dialog_archive_message_storage_bytes_check",
+        "type": "c",
+        "table": "dialog_archive_message",
+        "deferred": false,
+        "validated": true,
+        "deferrable": false,
+        "definition": "CHECK ((storage_bytes >= 0))",
+        "foreignKey": null
+      },
+      {
+        "name": "dialog_archive_outbox_pkey",
+        "type": "p",
+        "table": "dialog_archive_outbox",
+        "deferred": false,
+        "validated": true,
+        "deferrable": false,
+        "definition": "PRIMARY KEY (scope_id, dialog_id)",
+        "foreignKey": null
+      },
+      {
+        "name": "dialog_archive_outbox_scope_id_dialog_id_fkey",
+        "type": "f",
+        "table": "dialog_archive_outbox",
+        "deferred": false,
+        "validated": true,
+        "deferrable": false,
+        "definition": null,
+        "foreignKey": {
+          "match": "s",
+          "table": "dialog_archive_thread",
+          "schema": "public",
+          "columns": [
+            "scope_id",
+            "dialog_id"
+          ],
+          "onDelete": "c",
+          "onUpdate": "a",
+          "references": [
+            "scope_id",
+            "dialog_id"
+          ]
+        }
+      },
+      {
+        "name": "dialog_archive_page_pkey",
+        "type": "p",
+        "table": "dialog_archive_page",
+        "deferred": false,
+        "validated": true,
+        "deferrable": false,
+        "definition": "PRIMARY KEY (scope_id, dialog_id, episode, cursor)",
+        "foreignKey": null
+      },
+      {
+        "name": "dialog_archive_page_scope_id_dialog_id_fkey",
+        "type": "f",
+        "table": "dialog_archive_page",
+        "deferred": false,
+        "validated": true,
+        "deferrable": false,
+        "definition": null,
+        "foreignKey": {
+          "match": "s",
+          "table": "dialog_archive_thread",
+          "schema": "public",
+          "columns": [
+            "scope_id",
+            "dialog_id"
+          ],
+          "onDelete": "c",
+          "onUpdate": "a",
+          "references": [
+            "scope_id",
+            "dialog_id"
+          ]
+        }
+      },
+      {
+        "name": "dialog_archive_receipt_pkey",
+        "type": "p",
+        "table": "dialog_archive_receipt",
+        "deferred": false,
+        "validated": true,
+        "deferrable": false,
+        "definition": "PRIMARY KEY (scope_id, command_id)",
+        "foreignKey": null
+      },
+      {
+        "name": "dialog_archive_receipt_scope_id_fkey",
+        "type": "f",
+        "table": "dialog_archive_receipt",
+        "deferred": false,
+        "validated": true,
+        "deferrable": false,
+        "definition": null,
+        "foreignKey": {
+          "match": "s",
+          "table": "dialog_archive_scope",
+          "schema": "public",
+          "columns": [
+            "scope_id"
+          ],
+          "onDelete": "c",
+          "onUpdate": "a",
+          "references": [
+            "scope_id"
+          ]
+        }
+      },
+      {
+        "name": "dialog_archive_scope_agency_id_platform_platform_creator_id_key",
+        "type": "u",
+        "table": "dialog_archive_scope",
+        "deferred": false,
+        "validated": true,
+        "deferrable": false,
+        "definition": "UNIQUE (agency_id, platform, platform_creator_id)",
+        "foreignKey": null
+      },
+      {
+        "name": "dialog_archive_scope_pkey",
+        "type": "p",
+        "table": "dialog_archive_scope",
+        "deferred": false,
+        "validated": true,
+        "deferrable": false,
+        "definition": "PRIMARY KEY (scope_id)",
+        "foreignKey": null
+      },
+      {
+        "name": "dialog_archive_scope_platform_check",
+        "type": "c",
+        "table": "dialog_archive_scope",
+        "deferred": false,
+        "validated": true,
+        "deferrable": false,
+        "definition": "CHECK ((platform = 'onlyfans'::text))",
+        "foreignKey": null
+      },
+      {
+        "name": "dialog_archive_scope_quota_bytes_check",
+        "type": "c",
+        "table": "dialog_archive_scope",
+        "deferred": false,
+        "validated": true,
+        "deferrable": false,
+        "definition": "CHECK ((quota_bytes > 0))",
+        "foreignKey": null
+      },
+      {
+        "name": "dialog_archive_scope_used_bytes_check",
+        "type": "c",
+        "table": "dialog_archive_scope",
+        "deferred": false,
+        "validated": true,
+        "deferrable": false,
+        "definition": "CHECK ((used_bytes >= 0))",
+        "foreignKey": null
+      },
+      {
+        "name": "dialog_archive_thread_pkey",
+        "type": "p",
+        "table": "dialog_archive_thread",
+        "deferred": false,
+        "validated": true,
+        "deferrable": false,
+        "definition": "PRIMARY KEY (scope_id, dialog_id)",
+        "foreignKey": null
+      },
+      {
+        "name": "dialog_archive_thread_scope_id_fkey",
+        "type": "f",
+        "table": "dialog_archive_thread",
+        "deferred": false,
+        "validated": true,
+        "deferrable": false,
+        "definition": null,
+        "foreignKey": {
+          "match": "s",
+          "table": "dialog_archive_scope",
+          "schema": "public",
+          "columns": [
+            "scope_id"
+          ],
+          "onDelete": "c",
+          "onUpdate": "a",
+          "references": [
+            "scope_id"
+          ]
+        }
+      }
+    ]
+  }
+}

@@ -12,6 +12,7 @@ const { lockCreatorFacts } = require("./creator-fact-write-authority");
 const { lockAgencyLifecycleBarrier } = require("./agency-lifecycle-barrier-service");
 const { pauseDeletedAgencyProjection } = require("./analytics-projection-lifecycle-service");
 const mediaEvidence = require("./media-message-evidence-service");
+const observation = require("./media-usage-observation");
 const WORK_CLASS = "MEDIA_FINANCIAL_PROJECTION", ADOPTION_KEY = "media_financial_adoption_v2", PAGE = 500, SEMANTICS_VERSION = 2;
 const COUNTS = ["sentCount", "soldCount", "notOpenedCount", "freeCount", "revenueCents", "revenueUnknownCount"];
 const paid = new Set(["", "done", "loading", "completed", "complete", "success", "paid"]);
@@ -141,16 +142,27 @@ function effectiveFact(observed, state, evidence) {
     // fan-owned attachment into creator inventory.
     return { ...result, ...Object.fromEntries(COUNTS.map(field => [field, 0])), uniqueBuyers: 0, lastSoldAt: null };
   }
-  if (state?.proofActive) {
+  if (observation.extended(observed)) {
+    observation.projectObservation(result, observed, state);
+  } else if (state?.proofActive) {
     result.soldCount = 1; result.freeCount = 0; result.notOpenedCount = 0; result.uniqueBuyers = 1;
     result.lastSoldAt = state.purchasedAt ? new Date(state.purchasedAt).toISOString() : observed.lastSoldAt;
   } else if (state && observed.purchaseEvidence !== "PROVIDER") {
     // A withdrawn server association cannot be resurrected by an old PC's
     // snapshot that carries no independent provider proof.
     result.soldCount = 0; result.uniqueBuyers = 0; result.lastSoldAt = null;
-    result.notOpenedCount = result.freeCount ? 0 : 1;
+    result.notOpenedCount = 0;
   }
-  if (!result.soldCount) return result;
+  if (!result.soldCount) {
+    // Desktop 268 conflates missing observations with FREE / NOT_OPENED.
+    // Preserve the original evidence for a later exact rescan.
+    if (!observation.extended(observed)) {
+      result.freeCount = 0;
+      result.notOpenedCount = 0;
+      result.revenueUnknownCount = 1;
+    }
+    return result;
+  }
   const net = state?.proofActive ? money(state.netCents) : null;
   const count = evidence ? evidence.creatorMediaIds.length : observed.allocationCount;
   const index = evidence ? evidence.creatorIndex.get(observed.mediaId) : observed.allocationIndex;
@@ -331,9 +343,10 @@ async function processPage({ db, item, ownerToken }) {
 }
 
 async function financialProjectionState(db, creatorId) {
+  const { coverageCtes, coverageColumns, coverageJoins } = require("./media-coverage-service");
   const [row] = await db.$queryRawUnsafe(`WITH usd_scope AS (
-      SELECT (SELECT "activeGeneration" FROM "CreatorEarningsLedgerProof" WHERE "creatorId"=$1) AS generation)
-    SELECT
+      SELECT (SELECT "activeGeneration" FROM "CreatorEarningsLedgerProof" WHERE "creatorId"=$1) AS generation), ${coverageCtes}
+    SELECT ${coverageColumns},
     (${require("./usd-money-read-authority").unsupportedLedgerCurrencySql('$1', 'usd_scope.generation')}
       OR EXISTS(SELECT 1 FROM "CreatorSale" WHERE "creatorId"=$1 AND currency IS DISTINCT FROM 'USD')) AS "unsupportedCurrency",
     EXISTS(SELECT 1 FROM "CreatorMediaMessageEvidence" WHERE "creatorId"=$1 AND (dirty OR "pendingFacts")) AS "evidencePending",
@@ -344,14 +357,23 @@ async function financialProjectionState(db, creatorId) {
     OR EXISTS(SELECT 1 FROM "CreatorMediaUsageSourceState" WHERE "creatorId"=$1 AND "factProtocol"=0)
     OR EXISTS(SELECT 1 FROM "MaintenanceLaneState" m WHERE m.key=$2 AND m."completedAt" IS NULL
       AND $1<=m.cursor->>'upperId' AND NOT EXISTS(SELECT 1 FROM "CreatorMediaFinancialAdoptionState" WHERE "creatorId"=$1))
-    ) AS available FROM usd_scope`, creatorId, ADOPTION_KEY);
+    ) AS available FROM usd_scope ${coverageJoins}`, creatorId, ADOPTION_KEY, [...paid]);
   // Evidence correction can redistribute or retract existing attachment
   // amounts across several bounded commits. A partially repaired sum is never
   // an available canonical amount, even while the previous counters remain.
   const unsupportedCurrency = row?.unsupportedCurrency === true;
-  const available = row?.available === true && row?.evidencePending !== true && !unsupportedCurrency;
-  return { available, ready: available && row?.pending === false, pending: row?.pending === true,
-    ...(unsupportedCurrency ? { unsupportedCurrency: true, unavailableReason: "UNSUPPORTED_CURRENCY" } : {}) };
+  const unavailableReason = unsupportedCurrency ? "UNSUPPORTED_CURRENCY"
+    : row?.available !== true ? "LEGACY_MEDIA_UNVERIFIED"
+    : row?.evidencePending === true ? "MEDIA_ATTACHMENTS_PENDING"
+    : row?.pending !== false ? "MEDIA_FINANCIAL_PENDING"
+    : row.coverageReason || null;
+  const ready = !unavailableReason;
+  const knownAvailable = row?.available === true && row.pending === false
+    && row.evidencePending !== true && !unsupportedCurrency;
+  return { available: ready, ready, knownAvailable, pending: row?.pending === true,
+    unknownMessageCount: require("./media-read-page").exactMediaCount(row?.unknownMessageCount),
+    ...(unsupportedCurrency ? { unsupportedCurrency: true } : {}),
+    ...(unavailableReason ? { unavailableReason } : {}) };
 }
 async function financialProjectionReady(db, creatorId) {
   return (await financialProjectionState(db, creatorId)).ready;

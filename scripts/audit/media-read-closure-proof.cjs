@@ -34,7 +34,14 @@ const load = file => require(path.join(root, file));
       if(!baseline){assert.equal(r.storylines[0].mainCount,50001);assert.equal(r.storylines[0].additionalCount,50002);assert.equal(r.storylines[0].minOrder,1);assert.equal(r.storylines[0].maxOrder,100003);}
     });
     await check(baseline?'BASELINE reproduces distinct buyer cap':'exact distinct opaque sources beyond 100000',async()=>{
-      const r=await service.getMediaSalesSummary(scope);assert.equal(r.summary.uniqueBuyers,baseline?100000:100003);assert.equal(r.summary.revenueCents,12345);
+      const r=await service.getMediaSalesSummary(scope);assert.equal(r.summary.uniqueBuyers,baseline?100000:100003);
+      // This fixture has offered no discovery or delivery manifest yet.
+      if (baseline) assert.equal(r.summary.revenueCents,12345);
+      else {
+        assert.equal(r.summary.knownNetCents,12345);assert.equal(r.summary.revenueCents,null);
+        assert.equal(r.summary.revenueComplete,false);assert.equal(r.summary.revenueAvailable,false);
+        assert.equal(r.summary.revenueUnavailableReason,'DIALOG_DISCOVERY_MISSING');
+      }
     });
     await check(baseline?'BASELINE reproduces silent deep offset clamp':'source offset 10000001 is preserved',async()=>{
       const r=await service.searchMediaLibrary({...scope,offset:10000001,limit:40});assert.equal(r.offset,baseline?10000000:10000001);assert.equal(r.count,100003);assert.equal(r.items.length,0);assert.equal(r.hasMore,false);
@@ -113,7 +120,9 @@ const load = file => require(path.join(root, file));
     });
     await check('directory and sales totals agree for the same active catalog',async()=>{
       const d=await directory.getVaultDirectoryIntelligence({...scope,includePipeline:false,mediaIds:['media-000001']});const sales=await service.getMediaSalesSummary(scope);
-      assert.equal(d.summary.protectedMediaCount,100002);assert.equal(d.summary.revenueCents,sales.summary.revenueCents);assert.equal(d.summary.soldAssets,1);assert.equal(d.analytics.length,1);
+      assert.equal(d.summary.protectedMediaCount,100002);assert.equal(d.summary.revenueCents,sales.summary.revenueCents);
+      assert.equal(d.summary.knownNetCents,12345);assert.equal(sales.summary.knownNetCents,12345);
+      assert.equal(d.summary.revenueComplete,false);assert.equal(sales.summary.revenueComplete,false);assert.equal(d.summary.soldAssets,1);assert.equal(d.analytics.length,1);
     });
     await check('distinct buyer sources are deduplicated and inactive assets excluded',async()=>{
       await db.creatorMediaUsageContribution.create({data:{agencyId:agency.id,creatorId:creator.id,assetId:'asset-2',mediaId:'media-000002',sourceKey:'opaque-1',sourceRevision:'1',soldCount:1}});

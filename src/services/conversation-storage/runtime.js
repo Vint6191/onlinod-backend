@@ -22,6 +22,7 @@ const READS = new Set([
   "getMessages",
   "getMessagePage",
   "inspectScanFrontier",
+  "beginObservation",
   "findExistingMessageIds",
   "listResumableStates",
   "count",
@@ -204,7 +205,7 @@ class ConversationRuntime {
       if (changed) {
         await c.exec(
           tx,
-          "UPDATE crm_profile SET profile=profile || $3::jsonb,revision=revision+1,updated_at=now() WHERE scope_id=$1 AND fan_id=$2",
+          "UPDATE crm_profile SET profile=profile || $3::jsonb,revision=revision+1,updated_at=now() WHERE scope_id=$1::text AND fan_id=$2::text",
           ctx.scopeId,
           input.dialogId,
           JSON.stringify(patch)
@@ -218,7 +219,10 @@ class ConversationRuntime {
     c.check(Array.isArray(args) && args.length <= 6, "CONVERSATION_ARGUMENTS_INVALID", 400);
     const a = args[0] || {};
     if (target === "receipts" && method === "lookupReceipt") return require("./receipt-lookup").lookupReceipt(this, ctx, a);
-    if (target === "scope" && method === "getIdentity") return { platformCreatorId: ctx.platformCreatorId };
+    if (target === "scope" && method === "getIdentity") {
+      const { ms } = await c.one(this.core, 'SELECT floor(extract(epoch FROM clock_timestamp())*1000)::bigint AS ms');
+      return { platformCreatorId: ctx.platformCreatorId, dbNowMs: Number(ms) };
+    }
     const domain = ["crmProfiles", "campaignProfiles", "persona", "analysis"].includes(target) ? "crm" : "dialogs";
     await this.check(domain);
     if (
@@ -236,6 +240,7 @@ class ConversationRuntime {
           "getMessages",
           "getMessagePage",
           "inspectScanFrontier",
+          "beginObservation",
           "findExistingMessageIds",
           "listResumableStates",
         ].includes(method)
@@ -390,7 +395,7 @@ class ConversationRuntime {
         if (due.length)
           await c.exec(
             tx,
-            "UPDATE dialog_archive_scope SET relay_token=$2,relay_lease_until=now()+interval '30 seconds',relay_next_at=now()+interval '30 seconds' WHERE scope_id=ANY($1::text[])",
+            "UPDATE dialog_archive_scope SET relay_token=$2::text,relay_lease_until=now()+interval '30 seconds',relay_next_at=now()+interval '30 seconds' WHERE scope_id=ANY($1::text[])",
             due.map((s) => s.scope_id),
             token
           );
@@ -425,7 +430,7 @@ class ConversationRuntime {
             );
             await c.exec(
               tx,
-              "UPDATE dialog_archive_scope SET relay_pending=$2,relay_lease_until=NULL,relay_next_at=now()+interval '5 seconds' WHERE scope_id=$1",
+              "UPDATE dialog_archive_scope SET relay_pending=$2::boolean,relay_lease_until=NULL,relay_next_at=now()+interval '5 seconds' WHERE scope_id=$1::text",
               s.scope_id,
               Boolean(pending)
             );

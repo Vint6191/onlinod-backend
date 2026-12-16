@@ -202,7 +202,7 @@ class CrmRepository {
   async scope(ctx, db = this.db) {
     await c.exec(
       db,
-      "INSERT INTO crm_scope(scope_id,agency_id,platform_creator_id) VALUES($1,$2,$3) ON CONFLICT DO NOTHING",
+      "INSERT INTO crm_scope(scope_id,agency_id,platform_creator_id) VALUES($1::text,$2::text,$3::text) ON CONFLICT DO NOTHING",
       ctx.scopeId,
       ctx.agencyId,
       ctx.platformCreatorId
@@ -221,7 +221,7 @@ class CrmRepository {
     c.platformId(fanId);
     await c.exec(
       db,
-      "INSERT INTO crm_profile(scope_id,fan_id) VALUES($1,$2) ON CONFLICT DO NOTHING",
+      "INSERT INTO crm_profile(scope_id,fan_id) VALUES($1::text,$2::text) ON CONFLICT DO NOTHING",
       ctx.scopeId,
       fanId
     );
@@ -276,7 +276,7 @@ class CrmRepository {
       );
       await c.exec(
         tx,
-        "INSERT INTO crm_command_receipt(scope_id,command_id,request_hash,result,expires_at) VALUES($1,$2,$3,$4::jsonb,now()+interval '2 days')",
+        "INSERT INTO crm_command_receipt(scope_id,command_id,request_hash,result,expires_at) VALUES($1::text,$2::text,$3::text,$4::jsonb,now()+interval '2 days')",
         ctx.scopeId,
         id,
         digest,
@@ -293,12 +293,12 @@ class CrmRepository {
     );
     const scope = await c.one(
       tx,
-      "UPDATE crm_scope SET revision=revision+1,updated_at=now() WHERE scope_id=$1 RETURNING revision",
+      "UPDATE crm_scope SET revision=revision+1,updated_at=now() WHERE scope_id=$1::text RETURNING revision",
       ctx.scopeId
     );
     await c.exec(
       tx,
-      "INSERT INTO crm_audit(id,scope_id,fan_id,actor_id,kind,revision,fields) VALUES($1,$2,$3,$4,$5,$6,$7::jsonb)",
+      "INSERT INTO crm_audit(id,scope_id,fan_id,actor_id,kind,revision,fields) VALUES($1::text,$2::text,$3::text,$4::text,$5::text,$6::bigint,$7::jsonb)",
       c.randomUUID(),
       ctx.scopeId,
       fanId,
@@ -471,7 +471,7 @@ class CrmRepository {
           );
           await c.exec(
             tx,
-            "INSERT INTO crm_note(scope_id,fan_id,note_id,text,author_id) VALUES($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING",
+            "INSERT INTO crm_note(scope_id,fan_id,note_id,text,author_id) VALUES($1::text,$2::text,$3::text,$4::text,$5::text) ON CONFLICT DO NOTHING",
             ctx.scopeId,
             fanId,
             c.hash([id, index]),
@@ -481,7 +481,7 @@ class CrmRepository {
         }
         await c.exec(
           tx,
-          "UPDATE crm_profile SET revision=$3,profile=$4::jsonb,manual_fields=$5::jsonb,field_versions=$6::jsonb,updated_at=now() WHERE scope_id=$1 AND fan_id=$2",
+          "UPDATE crm_profile SET revision=$3::bigint,profile=$4::jsonb,manual_fields=$5::jsonb,field_versions=$6::jsonb,updated_at=now() WHERE scope_id=$1::text AND fan_id=$2::text",
           ctx.scopeId,
           fanId,
           revision,
@@ -526,7 +526,7 @@ class CrmRepository {
     const revision = Number(before.revision) + 1;
     await c.exec(
       tx,
-      "UPDATE crm_profile SET profile=$3::jsonb,revision=$4,updated_at=now() WHERE scope_id=$1 AND fan_id=$2",
+      "UPDATE crm_profile SET profile=$3::jsonb,revision=$4::bigint,updated_at=now() WHERE scope_id=$1::text AND fan_id=$2::text",
       ctx.scopeId,
       fanId,
       JSON.stringify(next),
@@ -576,7 +576,7 @@ class CrmRepository {
       };
       await c.exec(
         tx,
-        "UPDATE crm_scope SET persona=$2::jsonb,persona_revision=persona_revision+1,revision=revision+1,updated_at=now() WHERE scope_id=$1",
+        "UPDATE crm_scope SET persona=$2::jsonb,persona_revision=persona_revision+1,revision=revision+1,updated_at=now() WHERE scope_id=$1::text",
         ctx.scopeId,
         JSON.stringify(profile)
       );
@@ -602,7 +602,7 @@ class CrmRepository {
       if (Object.keys(patch).some((key) => p.profile[key] !== patch[key])) {
         await c.exec(
           tx,
-          "UPDATE crm_profile SET profile=profile || $3::jsonb,revision=revision+1,updated_at=now() WHERE scope_id=$1 AND fan_id=$2",
+          "UPDATE crm_profile SET profile=profile || $3::jsonb,revision=revision+1,updated_at=now() WHERE scope_id=$1::text AND fan_id=$2::text",
           ctx.scopeId,
           fanId,
           JSON.stringify(patch)
@@ -701,7 +701,7 @@ class CrmRepository {
       if (p.history_epoch === event.epoch && Number(p.history_revision) >= event.revision) return { duplicate: true };
       await c.exec(
         tx,
-        "UPDATE crm_profile SET history_epoch=$3,history_revision=$4,rewrite_revision=$5 WHERE scope_id=$1 AND fan_id=$2",
+        "UPDATE crm_profile SET history_epoch=$3::text,history_revision=$4::bigint,rewrite_revision=$5::bigint WHERE scope_id=$1::text AND fan_id=$2::text",
         ctx.scopeId,
         event.dialogId,
         event.epoch,
@@ -715,8 +715,8 @@ class CrmRepository {
         return { duplicate: false };
       await c.exec(
         tx,
-        `UPDATE crm_analysis_work w SET generation=generation+CASE WHEN state='RUNNING' AND EXISTS(SELECT 1 FROM crm_analysis_run r WHERE r.run_id=w.active_run_id AND r.input->>'epoch'=$3 AND (r.input->>'revision')::bigint>=$4) THEN 0 ELSE 1 END,
-        state=CASE WHEN state='RUNNING' THEN state ELSE 'READY' END,next_run_at=now(),last_error='' WHERE scope_id=$1 AND fan_id=$2 AND state IN ('DONE','READY','RUNNING')`,
+        `UPDATE crm_analysis_work w SET generation=generation+CASE WHEN state='RUNNING' AND EXISTS(SELECT 1 FROM crm_analysis_run r WHERE r.run_id=w.active_run_id AND r.input->>'epoch'=$3::text AND (r.input->>'revision')::bigint>=$4::bigint) THEN 0 ELSE 1 END,
+        state=CASE WHEN state='RUNNING' THEN state ELSE 'READY' END,next_run_at=now(),last_error='' WHERE scope_id=$1::text AND fan_id=$2::text AND state IN ('DONE','READY','RUNNING')`,
         ctx.scopeId,
         event.dialogId,
         event.epoch,

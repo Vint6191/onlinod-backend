@@ -6,6 +6,7 @@
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
+const process = require("node:process");
 const { createRequire } = require("node:module");
 
 async function runVaultReads214({ backendRoot, dialogsUrl, coreDb, output }) {
@@ -115,7 +116,16 @@ async function runVaultReads214({ backendRoot, dialogsUrl, coreDb, output }) {
           assert.equal(new Set(payload.runs.map(row => row.id)).size, payload.runs.length);
         });
         await check("asset aggregates do not fabricate absent resolution and deleted-buyer counts", async () => {
-          const summary = (await load("./src/services/media-library-service").getMediaSalesSummary({ ...scope, db: coreDb })).summary;
+          const read = async () => (await load("./src/services/media-library-service").getMediaSalesSummary({ ...scope, db: coreDb })).summary;
+          const missing = await read();
+          assert.equal(missing.revenueCents, null); assert.equal(missing.revenueComplete, false);
+          const identity = {agencyId:scope.agencyId,creatorId:scope.creatorId};
+          await coreDb.dialogScanRun.create({ data: { ...identity, dialogId:"__dialog_discovery__", mode:"discovery",
+            status:"COMPLETED", generation:1, pagesProcessed:1, progress:{ hasMore:false, dialogsFound:0 }, completedAt:new Date() } });
+          await coreDb.vaultUnsortedSnapshot.create({ data: { ...identity, itemsCount:1, payload:{ lastFullScanAt:new Date().toISOString(),
+            scan:{ mode:"full", status:"COMPLETED", catalogVerified:true, publicationMode:"exact" } } } });
+          const summary = await read();
+          assert.equal(summary.revenueComplete, true);
           assert.equal(summary.soldAssets, 0); assert.equal(summary.totalSales, 0); assert.equal(summary.revenueCents, 0);
           assert.equal(summary.unresolved, null); assert.equal(summary.deletedBuyers, null);
         });
@@ -135,7 +145,7 @@ async function runVaultReads214({ backendRoot, dialogsUrl, coreDb, output }) {
             ("agencyId","creatorId","sourceKey","messageId","dialogId","creatorMediaIds","excludedMediaIds","manifestHash",dirty,"pendingFacts")
             VALUES($1,$2,'vault214-read-witness','300040','200040','["940001"]'::jsonb,'[]'::jsonb,'read-fixture',true,false)
             ON CONFLICT("creatorId","sourceKey","messageId") DO UPDATE SET dirty=true,"pendingFacts"=false`, scope.agencyId, scope.creatorId);
-          let repaired = false, payloadRead;
+          let repaired = false, payloadRead, savedAmount;
           const payloadReady = new Promise(resolve => { payloadRead = resolve; });
           function intercept(target) {
             return new Proxy(target, { get(object, name) {
@@ -153,13 +163,18 @@ async function runVaultReads214({ backendRoot, dialogsUrl, coreDb, output }) {
                   });
                 }
                 const rows = await object.$queryRawUnsafe(sql, ...params);
-                if (sql.includes('AS "soldAssets"')) payloadRead();
+                if (sql.includes('AS "soldAssets"')) { savedAmount = Number(rows[0].revenueCents); payloadRead(); }
                 return rows;
               };
               if (name === "$transaction" && typeof object.$transaction === "function") return (fn, options) => object.$transaction(tx => fn(intercept(tx)), options);
               if (name === "creatorMediaAsset") return new Proxy(object[name], { get(model, operation) {
                 const fn = model[operation];
-                if (["findMany", "aggregate"].includes(operation)) return async args => { const rows = await fn.call(model, args); payloadRead(); return rows; };
+                if (["findMany", "aggregate"].includes(operation)) return async args => {
+                  const rows = await fn.call(model, args);
+                  if (operation === "aggregate") savedAmount = rows._sum.revenueCents;
+                  else if (kind === "assets") savedAmount = rows[0].revenueCents;
+                  payloadRead(); return rows;
+                };
                 return typeof fn === "function" ? fn.bind(model) : fn;
               } });
               const value = object[name]; return typeof value === "function" ? value.bind(object) : value;
@@ -170,8 +185,10 @@ async function runVaultReads214({ backendRoot, dialogsUrl, coreDb, output }) {
             : kind === "assets" ? (await media.listMediaSalesAssets({ ...scope, limit: 1, db: readDb })).items[0]
               : (await load("./src/services/vault-directory-service").getVaultDirectoryIntelligence({ ...scope, mediaIds: ["940001"], includePipeline: false, db: readDb })).summary;
           const amount = kind === "assets" ? value.totalRevenueCents : value.revenueCents;
-          witnessObservations.push({ kind, amount, revenueAvailable: value.revenueAvailable, revenueComplete: value.revenueComplete, repaired, evidenceTable });
-          assert.equal(repaired, true); assert.equal(amount, 100);
+          witnessObservations.push({ kind, amount, savedAmount, revenueAvailable: value.revenueAvailable, revenueComplete: value.revenueComplete, repaired, evidenceTable });
+          assert.equal(repaired, true); assert.equal(savedAmount, 100);
+          assert.equal(amount, null); assert.equal(value.knownNetCents, null);
+          assert.equal(value.revenueComplete, false);
           assert.equal(value.revenueAvailable, false, "old partial payload must retain its unavailable witness");
           const after = (await media.getMediaSalesSummary({ ...scope, db: coreDb })).summary;
           assert.equal(after.revenueCents, 803); assert.equal(after.revenueAvailable, true);
@@ -248,7 +265,7 @@ async function runVaultReads214({ backendRoot, dialogsUrl, coreDb, output }) {
           await commit(message(dialogId, String(310000 + index), ids, proof(ids)));
         }
         let after = null, revision, facts = [], pages = 0;
-        do {
+        for (;;) {
           const page = await remote.listMediaUsageFactPage(evidenceCtx, { dialogId, after, revision });
           revision ||= page.revision; pages++;
           assert.equal(page.revision, revision); assert.ok(page.facts.length <= 1000);
@@ -257,7 +274,7 @@ async function runVaultReads214({ backendRoot, dialogsUrl, coreDb, output }) {
           facts.push(...page.facts); after = page.next;
           if (page.done) break;
           assert.ok(pages < 5);
-        } while (true);
+        }
         assert.equal(facts.length, 1200); assert.equal(new Set(facts.map(row => row.messageId + ":" + row.mediaId)).size, 1200);
         assert.equal(pages, 2);
         const reopened = new DialogReadModels(new DialogRepository(writer));

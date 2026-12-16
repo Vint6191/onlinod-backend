@@ -70,7 +70,10 @@ function fakeDb(moneyState = { available: true, pending: false }) {
         return [];
       }
       if (sql.includes('FROM "CreatorMediaMessageFinancialState"')) {
-        assert.deepEqual(params,["creator-1","media_financial_adoption_v2"]);
+        assert.deepEqual(params, ["creator-1", "media_financial_adoption_v2",
+          ["", "done", "loading", "completed", "complete", "success", "paid"]]);
+        assert.ok(sql.includes('FROM "CreatorMediaSaleLink"'));
+        assert.ok(sql.includes("=ANY($3::text[])"));
         return [moneyState];
       }
       if (sql.includes('FROM "DialogScanState"')) {

@@ -4,16 +4,29 @@ const { emptyStats } = require("./dialog-repository");
 const LIMIT = 100,
   BYTES = 262144;
 const iso = (value) => (value ? c.iso(value) : null);
+const { moneyOf } = require("./dialog-observations");
+const { integerUsdCents } = require("../currency-contract");
+// A v1 zero may be a normalizer default. Read these rows conservatively until
+// a real observation upgrades them. No migration rewrites archived messages.
+const legacyUnknown = `sender='creator' AND data->>'moneyVersion' IS DISTINCT FROM '2'
+  AND (price_cents IS NULL OR price_cents=0 OR (provider_observed_at IS NULL AND NOT provider_opened AND NOT canonical_opened))`;
+const moneyProjection = `m.dialog_id,m.message_id,m.price_cents,m.provider_opened,m.provider_observed_at,
+  m.canonical_opened,m.revision,m.created_at,m.first_seen_at,
+  jsonb_build_object('mediaIds',m.data->'mediaIds','mediaEvidence',m.data->'mediaEvidence',
+    'updatedAt',m.data->'updatedAt','moneyVersion',m.data->'moneyVersion',
+    'providerOpened',m.data->'providerOpened','purchaseConflict',m.data->'purchaseConflict') data`;
 function mediaRow(r) {
+  const { priceCents, price, providerOpened, opened } = moneyOf(r);
   return {
     dialog_id: r.dialog_id,
     message_id: r.message_id,
     media_ids_json: JSON.stringify(r.data.mediaIds),
-    price: Number(r.price_cents) / 100,
-    opened: r.provider_opened || r.canonical_opened ? 1 : 0,
+    price, price_cents: priceCents, opened,
+    provider_opened: providerOpened, canonical_opened: r.canonical_opened,
+    revision: String(r.revision), purchase_conflict: r.data.purchaseConflict === true,
     created_at: c.iso(r.created_at),
     updated_at: r.data.updatedAt || c.iso(r.first_seen_at),
-    purchase_evidence: r.provider_opened ? "PROVIDER" : r.canonical_opened ? "CANONICAL" : "NONE",
+    purchase_evidence: r.canonical_opened ? "CANONICAL" : providerOpened ? "PROVIDER" : "NONE",
     ...(r.data.mediaEvidence ? { media_evidence: r.data.mediaEvidence } : {}),
   };
 }
@@ -43,7 +56,12 @@ class DialogReadModels {
       this.db,
       `SELECT s.epoch,s.collection_from,s.quota_bytes,s.used_bytes,s.status,t.state,t.stats,t.revision,t.rewrite_revision,t.upper_at,t.upper_id,
       coalesce((SELECT jsonb_agg(m.data ORDER BY m.created_at DESC,length(m.message_id) DESC,m.message_id DESC) FROM
-        (SELECT (data - 'text') || jsonb_build_object('text',left(data->>'text',1024)) ||
+        (SELECT (data - 'text') ||
+          CASE WHEN data->>'moneyVersion' IS DISTINCT FROM '2' THEN jsonb_build_object(
+            'price',CASE WHEN price_cents>0 THEN price_cents::numeric/100 END,
+            'priceCents',NULLIF(price_cents,0),
+            'opened',CASE WHEN canonical_opened OR provider_opened THEN 1 WHEN provider_observed_at IS NOT NULL THEN 0 END
+          ) ELSE '{}'::jsonb END || jsonb_build_object('text',left(data->>'text',1024)) ||
           CASE WHEN char_length(data->>'text')>1024 THEN jsonb_build_object('textView',jsonb_build_object(
             'policy','crm-panel-preview-v1','truncated',true,'originalTextCodePoints',char_length(data->>'text'))) ELSE '{}'::jsonb END AS data,
           created_at,message_id FROM dialog_archive_message WHERE scope_id=s.scope_id AND dialog_id=$2 ORDER BY created_at DESC,length(message_id) DESC,message_id DESC LIMIT $3) m),'[]'::jsonb) recent
@@ -152,13 +170,18 @@ class DialogReadModels {
     const scope = await this.dialogs.scope(ctx);
     const stateRows = await c.rows(
       this.db,
-      `SELECT ids.dialog_id,t.revision,t.updated_at,0 full_scan_done,CASE WHEN t.state->>'scanHasMore'='true' THEN 1 ELSE 0 END scan_has_more,t.state->>'scanError' scan_error,
+      `SELECT ids.dialog_id,t.revision,t.updated_at,0 full_scan_done,
+      t.state->'coverageProof' coverage_proof,t.state->>'collectionComplete' collection_complete,
+      t.state->>'fullScanGeneration' requested_generation,
+      coalesce((t.stats->>'unknownCount')::bigint,0) unknown_count,
+      CASE WHEN t.state->>'scanHasMore'='true' THEN 1 ELSE 0 END scan_has_more,t.state->>'scanError' scan_error,
       (t.stats->>'messagesCount')::bigint messages_count,t.stats->>'oldestMessageAt' oldest_message_at,t.upper_at newest_message_at,t.updated_at thread_updated_at FROM unnest($2::text[]) ids(dialog_id)
       LEFT JOIN dialog_archive_thread t ON t.scope_id=$1 AND t.dialog_id=ids.dialog_id ORDER BY ids.dialog_id`,
       ctx.scopeId,
       input.dialogIds
     );
-    return { revision: c.hash([scope.epoch, stateRows]), stateRows: c.jsonResult(stateRows) };
+    return { epoch: scope.epoch, fromAt: iso(scope.collection_from),
+      revision: c.hash(["dialog-money-v2",scope.epoch, stateRows]), stateRows: c.jsonResult(stateRows) };
   }
   async assertMediaUsageRevision(ctx, input) {
     c.check((await this.version(ctx, input)).revision === input.revision, "MEDIA_USAGE_INPUT_CONFLICT");
@@ -190,7 +213,7 @@ class DialogReadModels {
     const rows = keys.length
       ? await c.rows(
           this.db,
-          `SELECT m.dialog_id,m.message_id,m.price_cents,m.provider_opened,m.canonical_opened,m.created_at,m.first_seen_at,jsonb_build_object('mediaIds',m.data->'mediaIds','mediaEvidence',m.data->'mediaEvidence','updatedAt',m.data->'updatedAt') data FROM dialog_archive_message m JOIN jsonb_to_recordset($2::jsonb) x(dialog_id text,message_id text) USING(dialog_id,message_id) WHERE m.scope_id=$1 ORDER BY m.dialog_id,m.message_id`,
+          `SELECT ${moneyProjection} FROM dialog_archive_message m JOIN jsonb_to_recordset($2::jsonb) x(dialog_id text,message_id text) USING(dialog_id,message_id) WHERE m.scope_id=$1 ORDER BY m.dialog_id,m.message_id`,
           ctx.scopeId,
           JSON.stringify(keys.map(([dialog_id, message_id]) => ({ dialog_id, message_id })))
         )
@@ -208,7 +231,7 @@ class DialogReadModels {
     return (
       await c.rows(
         this.db,
-        "SELECT dialog_id FROM dialog_archive_thread WHERE scope_id=$1 AND dialog_id>$2 AND ((stats->>'mediaCount')::bigint>0 OR state->>'hasCreatorMediaEvidence'='true') ORDER BY dialog_id LIMIT 100",
+        "SELECT dialog_id FROM dialog_archive_thread WHERE scope_id=$1 AND dialog_id>$2 AND ((stats->>'mediaCount')::bigint>0 OR state->>'hasCreatorMediaEvidence'='true' OR jsonb_typeof(state->'coverageProof')='object') ORDER BY dialog_id LIMIT 100",
         ctx.scopeId,
         input.afterDialogId || ""
       )
@@ -230,11 +253,23 @@ class DialogReadModels {
       );
       if (prior) page.messageRows.unshift(mediaRow(prior));
     }
-    const state = page.stateRows[0],
-      capturedAt = state?.updated_at ? c.iso(state.updated_at) : new Date(0).toISOString();
+    const state = page.stateRows[0], proof = state?.coverage_proof;
+    // Even a verified empty dialog has a real collection timestamp. Missing
+    // threads cannot manufacture an all-history manifest or a 1970 capture.
+    const capturedAt = iso(state?.updated_at) || page.fromAt;
+    const complete = Boolean(proof && proof.epoch === page.epoch && proof.fromAt === page.fromAt
+      && (proof.boundary === 'end' || proof.boundary === 'window') && proof.completedAt
+      && !state.scan_error && state.scan_has_more === 0 && state.collection_complete === 'true'
+      && (!state.requested_generation || proof.generation === state.requested_generation));
+    // A verified traversal already reobserved the rows in its window. For a
+    // partial legacy run avoid rescanning the whole archive on every page.
     const coverage = {
-      version: 1,
-      complete: false,
+      version: 1, evidenceVersion: 2, complete,
+      epoch: page.epoch, revision: String(state?.revision ?? 0),
+      generation: complete ? proof.generation ?? null : null,
+      boundary: complete ? proof.boundary : null, fromAt: page.fromAt,
+      completedAt: complete ? iso(proof.completedAt) : null,
+      unknownCount: Number(state?.unknown_count ?? 0),
       localRevision: page.revision,
       messageCount: Number(state?.messages_count || 0),
       oldestMessageAt: state?.oldest_message_at || null,
@@ -244,8 +279,8 @@ class DialogReadModels {
     let next = input.after || null;
     for (const row of page.messageRows) {
       const ids = JSON.parse(row.media_ids_json).sort(),
-        price = Math.round(row.price * 100),
-        purchased = row.opened === 1 && price > 0;
+        price = row.price_cents,
+        purchased = row.canonical_opened || (row.opened === 1 && price > 0);
       if (row.media_evidence) messageMediaEvidence.push({ dialogId: row.dialog_id, messageId: row.message_id, ...row.media_evidence });
       if (!ids.length) next = { messageId: row.message_id, mediaId: "" };
       for (let index = 0; index < ids.length; index++) {
@@ -260,12 +295,15 @@ class DialogReadModels {
           mediaId,
           allocationCount: ids.length,
           allocationIndex: index,
+          priceCents: price,
+          observationEpoch: page.epoch, observationRevision: row.revision,
+          providerOpened: row.provider_opened, purchaseConflict: row.purchase_conflict,
           purchaseEvidence: purchased ? row.purchase_evidence : "NONE",
           sentCount: 1,
           soldCount: purchased ? 1 : 0,
-          notOpenedCount: price > 0 && !purchased ? 1 : 0,
-          freeCount: price <= 0 ? 1 : 0,
-          revenueCents: purchased ? Math.floor(price / ids.length) + (index < price % ids.length ? 1 : 0) : 0,
+          notOpenedCount: price > 0 && row.opened === 0 && !purchased ? 1 : 0,
+          freeCount: price === 0 && !purchased ? 1 : 0,
+          revenueCents: price == null || row.opened == null ? null : purchased ? Math.floor(price / ids.length) + (index < price % ids.length ? 1 : 0) : 0,
           uniqueBuyers: purchased ? 1 : 0,
           lastSoldAt: purchased ? row.created_at : null,
         });
@@ -278,7 +316,7 @@ class DialogReadModels {
   async listDialogMediaFacts(ctx, input) {
     const rows = await c.rows(
       this.db,
-      "SELECT message_id,data->'mediaIds' media_ids,price_cents,provider_opened OR canonical_opened opened,created_at,data->>'updatedAt' updated_at FROM dialog_archive_message WHERE scope_id=$1 AND dialog_id=$2 AND sender='creator' AND data->'mediaIds'<>'[]'::jsonb AND message_id>$3 ORDER BY message_id LIMIT 101",
+      "SELECT message_id,data->'mediaIds' media_ids,price_cents,provider_observed_at,provider_opened,canonical_opened,jsonb_build_object('moneyVersion',data->'moneyVersion','providerOpened',data->'providerOpened') data,created_at,data->>'updatedAt' updated_at FROM dialog_archive_message WHERE scope_id=$1 AND dialog_id=$2 AND sender='creator' AND data->'mediaIds'<>'[]'::jsonb AND message_id>$3 ORDER BY message_id LIMIT 101",
       ctx.scopeId,
       input.dialogId,
       input.afterMessageId || ""
@@ -289,8 +327,8 @@ class DialogReadModels {
       items: rows.map((r) => ({
         messageId: r.message_id,
         mediaIds: r.media_ids,
-        priceCents: Number(r.price_cents),
-        purchased: r.opened,
+        priceCents: moneyOf(r).priceCents,
+        purchased: moneyOf(r).opened == null ? null : moneyOf(r).opened === 1,
         createdAt: c.iso(r.created_at),
         updatedAt: r.updated_at || c.iso(r.created_at),
       })),
@@ -306,7 +344,7 @@ class DialogReadModels {
     };
     if (input.status)
       add(
-        "(CASE WHEN price_cents<=0 THEN 'FREE' WHEN provider_opened OR canonical_opened THEN 'SOLD' ELSE 'NOT_OPENED' END)=?",
+        "(CASE WHEN price_cents IS NULL OR (price_cents=0 AND data->>'moneyVersion' IS DISTINCT FROM '2') OR data->>'purchaseConflict'='true' THEN 'UNKNOWN' WHEN price_cents=0 THEN 'FREE' WHEN provider_opened OR canonical_opened THEN 'SOLD' WHEN provider_observed_at IS NOT NULL OR data->>'providerOpened'='false' THEN 'NOT_OPENED' ELSE 'UNKNOWN' END)=?",
         input.status
       );
     if (input.buyerId) add("dialog_id=?", c.platformId(input.buyerId));
@@ -323,7 +361,7 @@ class DialogReadModels {
       0, Number.MAX_SAFE_INTEGER);
       const rows = await c.rows(
         tx,
-        `SELECT dialog_id,message_id,price_cents,provider_opened,canonical_opened,created_at,first_seen_at,jsonb_build_object('mediaIds',data->'mediaIds','updatedAt',data->'updatedAt') data FROM dialog_archive_message WHERE ${where.join(" AND ")} ORDER BY created_at DESC,message_id DESC,dialog_id DESC LIMIT $${params.length + 1} OFFSET $${params.length + 2}`,
+        `SELECT ${moneyProjection} FROM dialog_archive_message m WHERE ${where.join(" AND ")} ORDER BY created_at DESC,message_id DESC,dialog_id DESC LIMIT $${params.length + 1} OFFSET $${params.length + 2}`,
         ...params, limit, offset
       );
       return { count, rows };
@@ -347,33 +385,42 @@ class DialogReadModels {
       400
     );
     c.check(Date.parse(input.endDate) - Date.parse(input.startDate) <= 366 * 86400000, "DIALOG_RANGE_TOO_LARGE", 400);
-    const projection = `sum(incoming) incoming_messages,sum(outgoing) outgoing_messages,sum(incoming+outgoing) total_messages,count(DISTINCT dialog_id) FILTER(WHERE incoming+outgoing>0) unique_dialogs,
-      count(DISTINCT dialog_id) FILTER(WHERE incoming>0) unique_incoming_fans,count(DISTINCT dialog_id) FILTER(WHERE outgoing>0) unique_outgoing_fans,sum(ppv_sent) ppv_sent,sum(ppv_opened) ppv_purchased,sum(purchased_cents)::float8/100 ppv_purchased_gross`;
-    const rows = await c.rows(
-      this.db,
-      `SELECT to_char(day,'YYYY-MM-DD') date,${projection} FROM dialog_archive_day WHERE scope_id=$1 AND day BETWEEN $2::date AND $3::date GROUP BY day ORDER BY day`,
-      ctx.scopeId,
-      input.startDate,
-      input.endDate
-    );
-    const totalRows = await c.rows(
-      this.db,
-      `SELECT ${projection} FROM dialog_archive_day WHERE scope_id=$1 AND day BETWEEN $2::date AND $3::date`,
-      ctx.scopeId,
-      input.startDate,
-      input.endDate
-    );
-    const coverageRows = await c.rows(
-      this.db,
-      "SELECT count(*) known_dialogs,count(*) incomplete_dialogs FROM dialog_archive_thread WHERE scope_id=$1",
-      ctx.scopeId
-    );
-    const storageRows = await c.rows(
-      this.db,
-      "SELECT sum((stats->>'messagesCount')::bigint) messages_indexed,min(stats->>'oldestMessageAt') oldest_message_at,max(upper_at) newest_message_at FROM dialog_archive_thread WHERE scope_id=$1",
-      ctx.scopeId
-    );
-    return c.jsonResult({ rows, totalRows, coverageRows, storageRows });
+    // One statement and one snapshot for both groupings. v1 rows retain the
+    // original price; no guessed reclassification or UPDATE during rollout.
+    const result = await c.rows(this.db, `WITH legacy AS (
+      SELECT (created_at AT TIME ZONE 'UTC')::date AS day,dialog_id,count(*) n
+      FROM dialog_archive_message WHERE scope_id=$1 AND created_at >= ($2::date::timestamp AT TIME ZONE 'UTC')
+        AND created_at < (($3::date+1)::timestamp AT TIME ZONE 'UTC') AND ${legacyUnknown}
+      GROUP BY 1,2
+    ) SELECT to_char(day,'YYYY-MM-DD') date,
+      sum(incoming)::bigint incoming_messages,sum(outgoing)::bigint outgoing_messages,
+      sum(incoming+outgoing)::bigint total_messages,count(DISTINCT dialog_id) FILTER(WHERE incoming+outgoing>0) unique_dialogs,
+      count(DISTINCT dialog_id) FILTER(WHERE incoming>0) unique_incoming_fans,
+      count(DISTINCT dialog_id) FILTER(WHERE outgoing>0) unique_outgoing_fans,
+      sum(ppv_sent)::bigint ppv_sent,sum(ppv_opened)::bigint ppv_purchased,
+      coalesce(sum(purchased_cents),0)::bigint ppv_purchased_cents,
+      coalesce(sum(unknown_count+coalesce(n,0)),0)::bigint unknown_count
+      FROM dialog_archive_day LEFT JOIN legacy USING(day,dialog_id)
+      WHERE scope_id=$1 AND day BETWEEN $2::date AND $3::date
+      GROUP BY GROUPING SETS ((day),()) ORDER BY day NULLS LAST`,
+      ctx.scopeId,input.startDate,input.endDate);
+    for (const r of result) {
+      const cents = integerUsdCents(String(r.ppv_purchased_cents));
+      c.check(cents !== null && cents >= 0, "DIALOG_TOTAL_OUT_OF_RANGE");
+      // Read-only compatibility display for 268. New consumers read integer cents.
+      r.ppv_purchased_gross = cents / 100;
+      r.revenue_complete = r.unknown_count === 0n;
+      r.revenue_unavailable_reason = r.revenue_complete ? null : "UNKNOWN_PRICE_OR_OPENING";
+    }
+    const rows = result.filter(r => r.date !== null), totalRows = result.filter(r => r.date === null);
+    const coverageRows = await c.rows(this.db, `SELECT count(*) known_dialogs,count(*) FILTER (
+        WHERE jsonb_typeof(state->'coverageProof') IS DISTINCT FROM 'object' OR state->>'scanHasMore'='true' OR state->>'scanError' IS NOT NULL
+        OR (state->'coverageProof'->>'boundary'='window' AND
+        (state->'coverageProof'->>'fromAt')::timestamptz > ($2::date::timestamp AT TIME ZONE 'UTC'))
+      ) incomplete_dialogs, sum((stats->>'messagesCount')::bigint)::bigint messages_indexed,
+      min(stats->>'oldestMessageAt') oldest_message_at,max(upper_at) newest_message_at
+      FROM dialog_archive_thread WHERE scope_id=$1`,ctx.scopeId,input.startDate);
+    return c.jsonResult({ rows, totalRows, coverageRows, storageRows:coverageRows });
   }
   async listUserMessageMetadataFirstSeenSince(ctx, input) {
     return (

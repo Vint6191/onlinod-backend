@@ -30,7 +30,7 @@ async function pruneDialogHistory(tx, scopeId, limit = 64) {
   const freedBytes = (receipts.length + pages.length) * RECEIPT_BYTES;
   if (freedBytes) await c.exec(
     tx,
-    "UPDATE dialog_archive_scope SET used_bytes=GREATEST(0,used_bytes-$2),status=CASE WHEN used_bytes-$2<quota_bytes-16384 THEN 'ACTIVE' ELSE status END WHERE scope_id=$1",
+    "UPDATE dialog_archive_scope SET used_bytes=GREATEST(0,used_bytes-$2::bigint),status=CASE WHEN used_bytes-$2::bigint<quota_bytes-16384 THEN 'ACTIVE' ELSE status END WHERE scope_id=$1::text",
     scopeId,
     freedBytes
   );

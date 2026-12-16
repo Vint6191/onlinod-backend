@@ -123,7 +123,7 @@ class CrmAnalysisService {
     };
     await c.exec(
       tx,
-      "UPDATE crm_profile SET profile=profile || $3::jsonb WHERE scope_id=$1 AND fan_id=$2",
+      "UPDATE crm_profile SET profile=profile || $3::jsonb WHERE scope_id=$1::text AND fan_id=$2::text",
       ctx.scopeId,
       fanId,
       JSON.stringify(patch)
@@ -163,7 +163,7 @@ class CrmAnalysisService {
         return;
       await c.exec(
         tx,
-        `INSERT INTO crm_analysis_work(scope_id,fan_id,config) VALUES($1,$2,$3::jsonb) ON CONFLICT(scope_id,fan_id)
+        `INSERT INTO crm_analysis_work(scope_id,fan_id,config) VALUES($1::text,$2::text,$3::jsonb) ON CONFLICT(scope_id,fan_id)
         DO UPDATE SET generation=crm_analysis_work.generation+1,config=EXCLUDED.config,state='READY',next_run_at=now(),last_error=''`,
         ctx.scopeId,
         fanId,
@@ -196,14 +196,14 @@ class CrmAnalysisService {
         const generation = Number(old?.generation || 0) + (coalesce ? 0 : 1);
         await c.exec(
           tx,
-          `INSERT INTO crm_analysis_work(scope_id,fan_id,generation,config,lane,allow_prefix) VALUES($1,$2,$3,$4::jsonb,$5,$6)
+          `INSERT INTO crm_analysis_work(scope_id,fan_id,generation,config,lane,allow_prefix) VALUES($1::text,$2::text,$3::bigint,$4::jsonb,$5::integer,$6::boolean)
       ON CONFLICT(scope_id,fan_id) DO UPDATE SET generation=EXCLUDED.generation,config=EXCLUDED.config,
-      lane=CASE WHEN $7 THEN crm_analysis_work.lane ELSE EXCLUDED.lane END,
-      allow_prefix=CASE WHEN $7 THEN crm_analysis_work.allow_prefix ELSE EXCLUDED.allow_prefix END,
+      lane=CASE WHEN $7::boolean THEN crm_analysis_work.lane ELSE EXCLUDED.lane END,
+      allow_prefix=CASE WHEN $7::boolean THEN crm_analysis_work.allow_prefix ELSE EXCLUDED.allow_prefix END,
       state=CASE WHEN crm_analysis_work.state='RUNNING' THEN 'RUNNING' ELSE 'READY' END,
-      next_run_at=CASE WHEN $7 THEN crm_analysis_work.next_run_at ELSE now() END,
-      last_error=CASE WHEN $7 THEN crm_analysis_work.last_error ELSE '' END,
-      failures=CASE WHEN $7 THEN crm_analysis_work.failures ELSE 0 END`,
+      next_run_at=CASE WHEN $7::boolean THEN crm_analysis_work.next_run_at ELSE now() END,
+      last_error=CASE WHEN $7::boolean THEN crm_analysis_work.last_error ELSE '' END,
+      failures=CASE WHEN $7::boolean THEN crm_analysis_work.failures ELSE 0 END`,
           ctx.scopeId,
           fanId,
           generation,
@@ -292,7 +292,7 @@ class CrmAnalysisService {
         work.generation = Number(work.generation) + 1;
         work.config = resolved;
         work.allow_prefix = false;
-        await c.exec(tx, "UPDATE crm_analysis_work SET generation=$3,config=$4::jsonb,allow_prefix=false WHERE scope_id=$1 AND fan_id=$2",
+        await c.exec(tx, "UPDATE crm_analysis_work SET generation=$3::bigint,config=$4::jsonb,allow_prefix=false WHERE scope_id=$1::text AND fan_id=$2::text",
           ctx.scopeId, fanId, work.generation, JSON.stringify(resolved));
       }
       const previous = work.active_run_id
@@ -306,7 +306,7 @@ class CrmAnalysisService {
         && Number(previous.persona_revision) === Number(persona.persona_revision) && c.hash(previous.config) === c.hash(work.config))
         run = await c.one(
           tx,
-          `UPDATE crm_analysis_run SET lease_token=$2,lease_device=$3,lease_actor=$4,lease_until=now()+interval '2 minutes',updated_at=now() WHERE run_id=$1 RETURNING *`,
+          `UPDATE crm_analysis_run SET lease_token=$2::text,lease_device=$3::text,lease_actor=$4::text,lease_until=now()+interval '2 minutes',updated_at=now() WHERE run_id=$1::text RETURNING *`,
           previous.run_id,
           token,
           ctx.deviceId,
@@ -314,7 +314,7 @@ class CrmAnalysisService {
         );
       else {
         if (previous)
-          await c.exec(tx, "UPDATE crm_analysis_run SET state='SUPERSEDED' WHERE run_id=$1", previous.run_id);
+          await c.exec(tx, "UPDATE crm_analysis_run SET state='SUPERSEDED' WHERE run_id=$1::text", previous.run_id);
         const p = await this.crm.ensure(ctx, fanId, tx);
         const basis = p.analysis_basis;
         const reuse =
@@ -328,7 +328,7 @@ class CrmAnalysisService {
         run = await c.one(
           tx,
           `INSERT INTO crm_analysis_run(run_id,scope_id,fan_id,generation,lease_token,lease_device,lease_actor,lease_until,config,input,persona_revision,cursor,summary,completed_messages,base_messages)
-          VALUES($1,$2,$3,$4,$5,$6,$7,now()+interval '2 minutes',$8::jsonb,$9::jsonb,$10,$11::jsonb,$12::jsonb,$13,$13) RETURNING *`,
+          VALUES($1::text,$2::text,$3::text,$4::bigint,$5::text,$6::text,$7::text,now()+interval '2 minutes',$8::jsonb,$9::jsonb,$10::bigint,$11::jsonb,$12::jsonb,$13::bigint,$13::bigint) RETURNING *`,
           c.randomUUID(),
           ctx.scopeId,
           fanId,
@@ -346,7 +346,7 @@ class CrmAnalysisService {
       }
       await c.exec(
         tx,
-        "UPDATE crm_analysis_work SET state='RUNNING',active_run_id=$3 WHERE scope_id=$1 AND fan_id=$2",
+        "UPDATE crm_analysis_work SET state='RUNNING',active_run_id=$3::text WHERE scope_id=$1::text AND fan_id=$2::text",
         ctx.scopeId,
         fanId,
         run.run_id
@@ -361,7 +361,7 @@ class CrmAnalysisService {
       const r = await this.owned(ctx, ref, tx);
       const next = await c.one(
         tx,
-        "UPDATE crm_analysis_run SET lease_until=now()+interval '2 minutes' WHERE run_id=$1 RETURNING lease_until",
+        "UPDATE crm_analysis_run SET lease_until=now()+interval '2 minutes' WHERE run_id=$1::text RETURNING lease_until",
         r.run_id
       );
       return new Date(next.lease_until).getTime();
@@ -385,7 +385,7 @@ class CrmAnalysisService {
       if (r.context) return r.context;
       await c.exec(
         tx,
-        "UPDATE crm_analysis_run SET context=$2::jsonb WHERE run_id=$1",
+        "UPDATE crm_analysis_run SET context=$2::jsonb WHERE run_id=$1::text",
         r.run_id,
         JSON.stringify(value)
       );
@@ -417,7 +417,7 @@ class CrmAnalysisService {
       else
         await c.exec(
           tx,
-          "UPDATE crm_analysis_run SET pending=$2::jsonb WHERE run_id=$1",
+          "UPDATE crm_analysis_run SET pending=$2::jsonb WHERE run_id=$1::text",
           r.run_id,
           JSON.stringify(proof)
         );
@@ -451,7 +451,7 @@ class CrmAnalysisService {
       );
       await c.exec(
         tx,
-        "INSERT INTO crm_analysis_chunk(run_id,page_number,page_hash,summary) VALUES($1,$2,$3,$4::jsonb)",
+        "INSERT INTO crm_analysis_chunk(run_id,page_number,page_hash,summary) VALUES($1::text,$2::integer,$3::text,$4::jsonb)",
         r.run_id,
         input.pageNumber,
         input.pageHash,
@@ -459,7 +459,7 @@ class CrmAnalysisService {
       );
       await c.exec(
         tx,
-        "UPDATE crm_analysis_run SET completed_pages=completed_pages+1,completed_messages=completed_messages+$2,cursor=$3::jsonb,input_done=$4,pending=NULL,updated_at=now() WHERE run_id=$1",
+        "UPDATE crm_analysis_run SET completed_pages=completed_pages+1,completed_messages=completed_messages+$2::bigint,cursor=$3::jsonb,input_done=$4::boolean,pending=NULL,updated_at=now() WHERE run_id=$1::text",
         r.run_id,
         r.pending.count,
         JSON.stringify(r.pending.next),
@@ -494,7 +494,7 @@ class CrmAnalysisService {
       );
       await c.exec(
         tx,
-        "UPDATE crm_analysis_run SET summary=$2::jsonb,reduction_through=$3 WHERE run_id=$1",
+        "UPDATE crm_analysis_run SET summary=$2::jsonb,reduction_through=$3::integer WHERE run_id=$1::text",
         r.run_id,
         JSON.stringify(input.summary),
         input.throughPage
@@ -520,7 +520,7 @@ class CrmAnalysisService {
       else
         await c.exec(
           tx,
-          "UPDATE crm_analysis_run SET final=$2::jsonb WHERE run_id=$1",
+          "UPDATE crm_analysis_run SET final=$2::jsonb WHERE run_id=$1::text",
           r.run_id,
           JSON.stringify(value)
         );
@@ -560,7 +560,7 @@ class CrmAnalysisService {
         await this.crm.applyAiPatch(ctx, row.fan_id, patch, tx);
         await c.exec(
           tx,
-          "UPDATE crm_profile SET accepted_input=$3::jsonb,analysis_basis=$4::jsonb WHERE scope_id=$1 AND fan_id=$2",
+          "UPDATE crm_profile SET accepted_input=$3::jsonb,analysis_basis=$4::jsonb WHERE scope_id=$1::text AND fan_id=$2::text",
           ctx.scopeId,
           row.fan_id,
           JSON.stringify(row.input),
@@ -575,7 +575,7 @@ class CrmAnalysisService {
       }
       await c.exec(
         tx,
-        "UPDATE crm_analysis_run SET state=$2,result=$3::jsonb,lease_until=now(),updated_at=now() WHERE run_id=$1",
+        "UPDATE crm_analysis_run SET state=$2::text,result=$3::jsonb,lease_until=now(),updated_at=now() WHERE run_id=$1::text",
         row.run_id,
         superseded ? "SUPERSEDED" : "DONE",
         JSON.stringify(receipt)
@@ -590,7 +590,7 @@ class CrmAnalysisService {
         !superseded && head.history_epoch === row.input.epoch && Number(head.history_revision) > row.input.revision;
       await c.exec(
         tx,
-        "UPDATE crm_analysis_work SET state=$3,generation=generation+$4,active_run_id=NULL,next_run_at=now(),last_error='',failures=0,lane=CASE WHEN $7 THEN lane ELSE 0 END,allow_prefix=CASE WHEN $7 THEN allow_prefix ELSE true END WHERE scope_id=$1 AND fan_id=$2 AND generation=$5 AND active_run_id=$6",
+        "UPDATE crm_analysis_work SET state=$3::text,generation=generation+$4::bigint,active_run_id=NULL,next_run_at=now(),last_error='',failures=0,lane=CASE WHEN $7::boolean THEN lane ELSE 0 END,allow_prefix=CASE WHEN $7::boolean THEN allow_prefix ELSE true END WHERE scope_id=$1::text AND fan_id=$2::text AND generation=$5::bigint AND active_run_id=$6::text",
         ctx.scopeId,
         row.fan_id,
         superseded || appended ? "READY" : "DONE",
@@ -622,13 +622,13 @@ class CrmAnalysisService {
         const resume = !superseded && !cancel && failures < 4;
         await c.exec(
           tx,
-          "UPDATE crm_analysis_run SET state=$2,lease_until=now(),updated_at=now() WHERE run_id=$1",
+          "UPDATE crm_analysis_run SET state=$2::text,lease_until=now(),updated_at=now() WHERE run_id=$1::text",
           r.run_id,
           superseded ? "SUPERSEDED" : resume ? "RUNNING" : "CANCELLED"
         );
         await c.exec(
           tx,
-          "UPDATE crm_analysis_work SET state=$3,active_run_id=$7,failures=$4,last_error=$5,next_run_at=now()+($6::integer*interval '1 millisecond') WHERE scope_id=$1 AND fan_id=$2 AND generation=$8 AND active_run_id=$9",
+          "UPDATE crm_analysis_work SET state=$3::text,active_run_id=$7::text,failures=$4::integer,last_error=$5::text,next_run_at=now()+($6::integer*interval '1 millisecond') WHERE scope_id=$1::text AND fan_id=$2::text AND generation=$8::bigint AND active_run_id=$9::text",
           ctx.scopeId,
           r.fan_id,
           state,
@@ -682,7 +682,7 @@ class CrmAnalysisService {
     for (const p of records) await this.ensureAutomatic(ctx, { ...scope, dialogId: p.fan_id }, options.config);
     await c.exec(
       this.db,
-      "UPDATE crm_scope SET discovery_after=$3 WHERE scope_id=$1 AND discovery_after=$2",
+      "UPDATE crm_scope SET discovery_after=$3::text WHERE scope_id=$1::text AND discovery_after=$2::text",
       ctx.scopeId,
       cursor,
       records.length === limit ? records.at(-1).fan_id : ""
@@ -693,7 +693,7 @@ class CrmAnalysisService {
     const fanId = this.scope(ctx, scope);
     const n = await c.exec(
       this.db,
-      "UPDATE crm_analysis_work SET state='READY',last_error='WAITING_SCAN',next_run_at=now()+interval '30 seconds' WHERE scope_id=$1 AND fan_id=$2 AND generation=$3 AND state='READY'",
+      "UPDATE crm_analysis_work SET state='READY',last_error='WAITING_SCAN',next_run_at=now()+interval '30 seconds' WHERE scope_id=$1::text AND fan_id=$2::text AND generation=$3::bigint AND state='READY'",
       ctx.scopeId,
       fanId,
       generation
@@ -714,7 +714,7 @@ class CrmAnalysisService {
       // cancellations and truly unsupported persisted options remain untouched.
       config(work.config);
       const restart = ["ANALYSIS_CONFIG_NOT_SUPPORTED", "HISTORY_ITEM_TOO_LARGE", "AI_CONTEXT_BUDGET_EXCEEDED"].includes(expected.error);
-      await c.exec(tx, "UPDATE crm_analysis_work SET state='READY',generation=generation+$3,next_run_at=now(),failures=0,last_error='' WHERE scope_id=$1 AND fan_id=$2", ctx.scopeId, fanId, restart ? 1 : 0);
+      await c.exec(tx, "UPDATE crm_analysis_work SET state='READY',generation=generation+$3::bigint,next_run_at=now(),failures=0,last_error='' WHERE scope_id=$1::text AND fan_id=$2::text", ctx.scopeId, fanId, restart ? 1 : 0);
       return true;
     });
   }
@@ -809,7 +809,7 @@ class CrmAnalysisService {
       await this.crm.admitGrowth();
       await c.exec(
         tx,
-        "INSERT INTO crm_reply_run(token,scope_id,fan_id,device_id,actor_id,input,profile_revision,persona_revision) VALUES($1,$2,$3,$4,$5,$6::jsonb,$7,$8)",
+        "INSERT INTO crm_reply_run(token,scope_id,fan_id,device_id,actor_id,input,profile_revision,persona_revision) VALUES($1::text,$2::text,$3::text,$4::text,$5::text,$6::jsonb,$7::bigint,$8::bigint)",
         token,
         ctx.scopeId,
         fanId,
@@ -821,7 +821,7 @@ class CrmAnalysisService {
       );
       await c.exec(
         tx,
-        "UPDATE crm_profile SET reply_token=$3 WHERE scope_id=$1 AND fan_id=$2",
+        "UPDATE crm_profile SET reply_token=$3::text WHERE scope_id=$1::text AND fan_id=$2::text",
         ctx.scopeId,
         fanId,
         token
@@ -903,12 +903,12 @@ class CrmAnalysisService {
         && Number(p.history_revision || 0) <= saved.input.revision, "CRM_REPLY_HISTORY_CHANGED");
       await c.exec(
         tx,
-        "UPDATE crm_profile SET profile=profile || $3::jsonb WHERE scope_id=$1 AND fan_id=$2",
+        "UPDATE crm_profile SET profile=profile || $3::jsonb WHERE scope_id=$1::text AND fan_id=$2::text",
         ctx.scopeId,
         fanId,
         JSON.stringify({ replySuggestions: list, _replyInput: saved.input })
       );
-      await c.exec(tx, "UPDATE crm_reply_run SET result_hash=$2 WHERE token=$1", input.token, digest);
+      await c.exec(tx, "UPDATE crm_reply_run SET result_hash=$2::text WHERE token=$1::text", input.token, digest);
     });
   }
 }

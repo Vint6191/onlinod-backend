@@ -1656,7 +1656,8 @@ async function applyDialogDiscoveryChunk({ db, job, deviceId, chunkResult }) {
     where: { id: runId },
     data: {
       status: "RUNNING", startedAt: run.startedAt || new Date(), lastWorkerDeviceId: clean(deviceId, 200),
-      pagesProcessed: { increment: pagesInBatch }, continuation: object(chunk.continuation), progress: object(chunk.progress),
+      pagesProcessed: { increment: pagesInBatch },
+      continuation: { ...object(chunk.continuation), forceChildFull: params.forceChildFull === true }, progress: object(chunk.progress),
       purchaseSignals: { increment: discovered }, lastError: null,
     },
   });

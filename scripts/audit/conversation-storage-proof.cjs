@@ -339,7 +339,11 @@ async function main() {
     const config = {
       provider: "ollama",
       model: "test-model",
-      configRevision: "fixture",
+      // Exercise the same validated historical config as the 268 client.
+      configRevision: require("node:crypto").createHash("sha256").update(JSON.stringify(["ollama-generate-v1", {
+        endpoint: "http://127.0.0.1:11434/api/generate", model: "test-model", timeoutMs: 600000, format: "json",
+        promptVersion: "crm-paged-v3", temperature: 0.1, topP: 0.9, contextSize: 16384, budgetPolicy: "bounded-v1",
+      }])).digest("hex"),
       promptVersion: "crm-paged-v3",
       schemaVersion: "crm-final-v1",
     };

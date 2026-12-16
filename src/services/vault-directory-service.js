@@ -1,4 +1,5 @@
 "use strict";
+const { mediaRevenueFields } = require("./media-coverage-service");
 const { readMediaSnapshot, exactMediaCount } = require("./media-read-page");
 
 const {
@@ -51,10 +52,13 @@ function analyticsBase(mediaId) {
     soldCount: 0,
     notOpenedCount: 0,
     freeCount: 0,
-    revenueCents: 0,
+    revenueCents: null,
+    knownNetCents: null,
+    revenueAvailable: false,
+    revenueUnavailableReason: "MEDIA_NOT_IN_CATALOG",
     revenueUnknownCount: 0,
     revenueComplete: false,
-    averagePriceCents: 0,
+    averagePriceCents: null,
     uniqueBuyers: 0,
     rank: null,
     neverUsed: false,
@@ -68,7 +72,7 @@ function analyticsBase(mediaId) {
   };
 }
 
-function assetAnalytics(asset, authoritative, rank = null, moneyState = {ready:true,available:true,pending:false}) {
+function assetAnalytics(asset, authoritative, rank = null, moneyState) {
   const mediaId = clean(asset.mediaId);
   const sentCount = integer(asset.sentCount);
   const active = asset.catalogActive === true;
@@ -83,12 +87,8 @@ function assetAnalytics(asset, authoritative, rank = null, moneyState = {ready:t
     soldCount: integer(asset.soldCount),
     notOpenedCount: integer(asset.notOpenedCount),
     freeCount: integer(asset.freeCount),
-    revenueCents: integer(asset.revenueCents),
-    revenueUnknownCount: integer(asset.revenueUnknownCount),
-    revenueAvailable: moneyState.available && integer(asset.revenueUnknownCount) === 0,
-    revenuePending: moneyState.pending,
-    revenueComplete: moneyState.ready && integer(asset.revenueUnknownCount) === 0,
-    averagePriceCents: integer(asset.averagePriceCents),
+    ...mediaRevenueFields(asset, moneyState),
+    averagePriceCents: moneyState.ready && !asset.revenueUnknownCount ? integer(asset.averagePriceCents) : null,
     uniqueBuyers: integer(asset.uniqueBuyers),
     rank,
     neverUsed: usageState === "NEVER_USED",
@@ -180,11 +180,7 @@ async function getVaultDirectoryIntelligence({ agencyId, creatorId, mediaIds = [
       protectedMediaCount: catalogCount,
       soldAssets,
       totalSales: exactMediaCount(totals?._sum?.soldCount),
-      revenueCents: exactMediaCount(totals?._sum?.revenueCents),
-      revenueUnknownCount: exactMediaCount(totals?._sum?.revenueUnknownCount),
-      revenueAvailable: moneyState.available && exactMediaCount(totals?._sum?.revenueUnknownCount) === 0,
-      revenuePending: moneyState.pending,
-      revenueComplete: moneyState.ready && exactMediaCount(totals?._sum?.revenueUnknownCount) === 0,
+      ...mediaRevenueFields(totals?._sum, moneyState),
       lastSaleAt: iso(totals?._max?.lastSoldAt),
     },
     analytics,

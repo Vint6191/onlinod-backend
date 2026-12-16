@@ -61,15 +61,15 @@ async function applyCrmOperationRepair(analysis,ctx,manifest){
    const current=await candidate(tx,ctx.scopeId,item.fanId);
    if(!current || current.expectedHash!==item.expectedHash || current.action!==item.action || current.action==='MANUAL_REVIEW')return {fanId:item.fanId,status:'STALE'};
    if(item.action==='RESTORE_CHECKPOINT'){
-    await c.exec(tx,"UPDATE crm_analysis_run SET state='RUNNING',lease_until=now(),updated_at=now() WHERE run_id=$1 AND state='CANCELLED'",current.runId);
-    await c.exec(tx,"UPDATE crm_analysis_work SET active_run_id=$3,next_run_at=now() WHERE scope_id=$1 AND fan_id=$2 AND generation=$4 AND active_run_id IS NULL AND state='READY'",ctx.scopeId,item.fanId,current.runId,current.generation);
+    await c.exec(tx,"UPDATE crm_analysis_run SET state='RUNNING',lease_until=now(),updated_at=now() WHERE run_id=$1::text AND state='CANCELLED'",current.runId);
+    await c.exec(tx,"UPDATE crm_analysis_work SET active_run_id=$3::text,next_run_at=now() WHERE scope_id=$1::text AND fan_id=$2::text AND generation=$4::bigint AND active_run_id IS NULL AND state='READY'",ctx.scopeId,item.fanId,current.runId,current.generation);
    }else{
-    await c.exec(tx,"UPDATE crm_analysis_run SET state='SUPERSEDED',updated_at=now() WHERE run_id=$1 AND state='CANCELLED'",current.runId);
-    await c.exec(tx,"UPDATE crm_analysis_work SET state='READY',last_error='',failures=0,next_run_at=now() WHERE scope_id=$1 AND fan_id=$2 AND generation=$3 AND active_run_id IS NULL AND state='ERROR'",ctx.scopeId,item.fanId,current.generation);
+    await c.exec(tx,"UPDATE crm_analysis_run SET state='SUPERSEDED',updated_at=now() WHERE run_id=$1::text AND state='CANCELLED'",current.runId);
+    await c.exec(tx,"UPDATE crm_analysis_work SET state='READY',last_error='',failures=0,next_run_at=now() WHERE scope_id=$1::text AND fan_id=$2::text AND generation=$3::bigint AND active_run_id IS NULL AND state='ERROR'",ctx.scopeId,item.fanId,current.generation);
    }
    await analysis.publish(ctx,item.fanId,tx);
    const result={fanId:item.fanId,status:'REPAIRED',action:item.action,runId:current.runId,generation:current.generation};
-   await c.exec(tx,"INSERT INTO crm_audit(id,scope_id,fan_id,actor_id,kind,revision,fields) SELECT $1,$2,$3,$4,'operation_repair',revision,$5::jsonb FROM crm_scope WHERE scope_id=$2",id,ctx.scopeId,item.fanId,ctx.actorId,JSON.stringify({policyVersion:POLICY_VERSION,runId:manifest.runId,targetAt:manifest.targetAt,expectedHash:item.expectedHash,result}));
+   await c.exec(tx,"INSERT INTO crm_audit(id,scope_id,fan_id,actor_id,kind,revision,fields) SELECT $1::text,$2::text,$3::text,$4::text,'operation_repair',revision,$5::jsonb FROM crm_scope WHERE scope_id=$2::text",id,ctx.scopeId,item.fanId,ctx.actorId,JSON.stringify({policyVersion:POLICY_VERSION,runId:manifest.runId,targetAt:manifest.targetAt,expectedHash:item.expectedHash,result}));
    return result;
   });results.push(result);
  }

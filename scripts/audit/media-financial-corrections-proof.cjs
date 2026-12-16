@@ -23,6 +23,27 @@ function fact(messageId,mediaId,{sold=true,count=1,index=0,evidence='CANONICAL',
  await publish(sale,true);await submit('first',[fact('11','a',{count:2,index:0}),fact('11','b',{count:2,index:1})]);await drain();
  await db.creatorMediaAsset.updateMany({where:own,data:{catalogActive:true}});
  assert.equal((await asset('a')).revenueCents,402);assert.equal((await asset('b')).revenueCents,401);
+ // A correct allocation alone does not prove history coverage.
+ const partial=(await media.getMediaSalesSummary({...own,db})).summary;
+ assert.equal(partial.revenueCents,null);assert.equal(partial.knownNetCents,803);
+ assert.equal(partial.revenueComplete,false);assert.equal(partial.revenueAvailable,false);
+ const epoch=crypto.randomUUID(), revision='1', generation=7, dialogId='42';
+ await db.dialogScanRun.create({data:{...own,dialogId:'__dialog_discovery__',mode:'discovery',status:'COMPLETED',
+   pagesProcessed:1,generation,progress:{hasMore:false,dialogsFound:1},completedAt:now}});
+ await db.dialogScanState.create({data:{...own,dialogId,status:'READY',initialScanComplete:true,generation,lastFullScanAt:now}});
+ await db.vaultUnsortedSnapshot.create({data:{...own,itemsCount:2,payload:{lastFullScanAt:capturedAt,
+   scan:{mode:'full',status:'COMPLETED',catalogVerified:true,publicationMode:'exact',completedAt:capturedAt}}}});
+ await commit(tx=>require(root+'/src/services/media-coverage-service').expectUsageSources(tx,own,
+   [{dialogId,usageRevision:revision,usageEpoch:epoch,generation}]));
+ const localRevision=hashCanonicalJson([epoch,revision]);
+ const page=source(key,localRevision,['a','b'].map((id,index)=>({...fact('11',id,{count:2,index}),
+   revenueCents:500,priceCents:1000,providerOpened:null,observationEpoch:epoch,observationRevision:revision})));
+ Object.assign(page.coverage,{evidenceVersion:2,epoch,revision,messageCount:1,generation:String(generation),
+   boundary:'end',fromAt:capturedAt,completedAt:capturedAt,unknownCount:0});
+ page.messageMediaEvidence=[{version:1,complete:true,dialogId,messageId:'11',creatorMediaIds:['a','b'],excludedMediaIds:[]}];
+ page.factPage.mediaEvidenceHash=hashCanonicalJson(page.messageMediaEvidence);
+ page.factPage.runId=crypto.createHash("sha256").update(JSON.stringify([key,localRevision,"media-message-evidence-v2"])).digest("hex");
+ await media.replaceUsageSources({...own,db,sources:[page]});await drain();
  assert.equal((await media.getMediaSalesSummary({...own,db})).summary.revenueCents,803);
  assert.equal((await media.getMediaSalesSummary({...own,db})).summary.revenueComplete,true);
  const initialHead=(await read()).headRevision;await publish({netCents:803});await drain();assert.equal((await read()).headRevision,initialHead);
@@ -40,7 +61,7 @@ function fact(messageId,mediaId,{sold=true,count=1,index=0,evidence='CANONICAL',
  // two-attachment package. A partial PC must keep its original allocation.
  await submit('independent-provider',[fact('11','a',{evidence:'PROVIDER',count:2,index:0}),fact('12','c')]);await drain();await db.creatorMediaAsset.updateMany({where:own,data:{catalogActive:true}});
  assert.equal((await asset('a')).soldCount,1);assert.equal((await asset('a')).revenueUnknownCount,1);assert.equal((await asset('c')).revenueCents,900);
- let summary=(await media.getMediaSalesSummary({...own,db})).summary;assert.equal(summary.revenueCents,900);assert.equal(summary.revenueComplete,false);
+ let summary=(await media.getMediaSalesSummary({...own,db})).summary;assert.equal(summary.knownNetCents,900);assert.equal(summary.revenueCents,null);assert.equal(summary.revenueAvailable,false);assert.equal(summary.revenueComplete,false);
  const sales=await media.listMediaSalesAssets({...own,db});assert.equal(sales.items.find(item=>item.mediaId==='a').revenueComplete,false);
  pass('association11→12 withdraws canonical old proof; late171 cannot resurrect it; independent provider purchase remains visibly unknown money');
  // Existing171 rows have no observedPayload or allocation metadata, and old

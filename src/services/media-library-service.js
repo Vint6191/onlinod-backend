@@ -1,4 +1,5 @@
 "use strict";
+const { mediaRevenueFields } = require("./media-coverage-service");
 const { runDbTransaction } = require("./db-transaction-service");
 const { mediaOffset, exactMediaCount, readMediaPage, readMediaSnapshot } = require("./media-read-page");
 
@@ -560,12 +561,7 @@ async function readMediaSalesSummarySnapshot({ agencyId, creatorId, db }) {
       creatorId: id,
       soldAssets: exactMediaCount(totals.soldAssets),
       totalSales: exactMediaCount(totals.totalSales),
-      revenueCents: moneyState.unavailableReason ? null : exactMediaCount(totals.revenueCents),
-      revenueUnavailableReason: moneyState.unavailableReason || null,
-      revenueUnknownCount: exactMediaCount(totals.revenueUnknownCount),
-      revenueAvailable: moneyState.available && exactMediaCount(totals.revenueUnknownCount) === 0,
-      revenuePending: moneyState.pending,
-      revenueComplete: moneyState.ready && exactMediaCount(totals.revenueUnknownCount) === 0,
+      ...mediaRevenueFields(totals, moneyState),
       opened: exactMediaCount(totals.totalSales),
       notOpened: exactMediaCount(totals.notOpened),
       free: exactMediaCount(totals.free),
@@ -580,7 +576,7 @@ async function readMediaSalesSummarySnapshot({ agencyId, creatorId, db }) {
 }
 
 
-function assetToSalesAsset(asset, moneyState = {ready:true,available:true,pending:false}) {
+function assetToSalesAsset(asset, moneyState) {
   return {
     id: String(asset.id),
     creatorId: String(asset.creatorId),
@@ -593,14 +589,9 @@ function assetToSalesAsset(asset, moneyState = {ready:true,available:true,pendin
       fullUrl: asset.fullUrl || asset.previewUrl || asset.thumbUrl || "",
     },
     soldCount: integer(asset.soldCount),
-    totalRevenueCents: moneyState.unavailableReason ? null : integer(asset.revenueCents),
-    revenueUnavailableReason: moneyState.unavailableReason || null,
-    revenueUnknownCount: integer(asset.revenueUnknownCount),
-    revenueAvailable: moneyState.available && integer(asset.revenueUnknownCount) === 0,
-    revenuePending: moneyState.pending,
-    revenueComplete: moneyState.ready && integer(asset.revenueUnknownCount) === 0,
+    ...mediaRevenueFields(asset, moneyState, "totalRevenueCents"),
     uniqueBuyers: integer(asset.uniqueBuyers),
-    averagePriceCents: moneyState.unavailableReason ? null : integer(asset.averagePriceCents),
+    averagePriceCents: moneyState.ready && !asset.revenueUnknownCount ? integer(asset.averagePriceCents) : null,
     openedCount: integer(asset.soldCount),
     notOpenedCount: integer(asset.notOpenedCount),
     freeCount: integer(asset.freeCount),
@@ -630,7 +621,10 @@ async function readMediaSalesAssetsSnapshot({ agencyId, creatorId, offset = 0, l
   });
   const moneyState = await require("./media-financial-projection-service").financialProjectionState(db, id);
   const items = assets.map(asset => assetToSalesAsset(asset, moneyState));
-  return { ok: true, items, count, offset: skip, nextOffset: skip + items.length, hasMore: skip + items.length < count };
+  return { ok: true, items, count, offset: skip, nextOffset: skip + items.length, hasMore: skip + items.length < count,
+    revenueComplete: moneyAllowed && moneyState.ready && items.every(item => item.revenueComplete),
+    revenueUnavailableReason: !moneyAllowed ? "REVENUE_RESTRICTED"
+      : moneyState.unavailableReason || items.find(item => !item.revenueComplete)?.revenueUnavailableReason || null };
 }
 
 module.exports = {

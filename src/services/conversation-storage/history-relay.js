@@ -23,7 +23,7 @@ class HistoryRelay {
         });
         await c.exec(
           this.dialogs.db,
-          "UPDATE dialog_archive_outbox SET acknowledged_revision=GREATEST(acknowledged_revision,$3),attempts=0 WHERE scope_id=$1 AND dialog_id=$2",
+          "UPDATE dialog_archive_outbox SET acknowledged_revision=GREATEST(acknowledged_revision,$3::bigint),attempts=0 WHERE scope_id=$1::text AND dialog_id=$2::text",
           ctx.scopeId,
           row.dialog_id,
           row.revision
@@ -31,7 +31,7 @@ class HistoryRelay {
       } catch (error) {
         await c.exec(
           this.dialogs.db,
-          "UPDATE dialog_archive_outbox SET attempts=LEAST(attempts+1,12),retry_at=now()+interval '30 seconds' WHERE scope_id=$1 AND dialog_id=$2",
+          "UPDATE dialog_archive_outbox SET attempts=LEAST(attempts+1,12),retry_at=now()+interval '30 seconds' WHERE scope_id=$1::text AND dialog_id=$2::text",
           ctx.scopeId,
           row.dialog_id
         );

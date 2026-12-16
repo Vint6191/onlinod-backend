@@ -1,5 +1,7 @@
 "use strict";
 const c = require("./common");
+const obs = require("./dialog-observations");
+const { decimalUsdCents, usdAmountFromCents } = require("../currency-contract");
 const { pruneDialogHistory } = require("./garbage-collection");
 const { HISTORY_PROJECTION, historyFragment } = require("./ai-context-policy");
 const THREAD_BYTES = 16384,
@@ -8,6 +10,7 @@ const THREAD_BYTES = 16384,
   MAX_PAGE_BYTES = 524288;
 const STATE_FIELDS = new Set([
   "fullScanDone",
+  "fullScanGeneration",
   "newestMessageId",
   "newestMessageAt",
   "lastScanAt",
@@ -20,7 +23,6 @@ const STATE_FIELDS = new Set([
   "scanPausedAt",
   "collectionComplete",
 ]);
-const isoOrNull = (v) => (v ? c.iso(v) : null);
 function emptyStats() {
   return {
     messagesCount: 0,
@@ -31,7 +33,8 @@ function emptyStats() {
     paidMessagesCount: 0,
     openedCount: 0,
     purchasedMessagesCount: 0,
-    totalPrice: 0,
+    totalPriceCents: 0,
+    unknownCount: 0,
   };
 }
 function contribution(m) {
@@ -45,8 +48,32 @@ function contribution(m) {
     paidMessagesCount: m.price > 0 ? 1 : 0,
     openedCount: m.opened ? 1 : 0,
     purchasedMessagesCount: m.sender === "creator" && m.price > 0 && m.opened ? 1 : 0,
-    totalPrice: m.price,
+    totalPriceCents: m.priceCents ?? 0,
+    unknownCount: obs.unknownCount(m, true),
   };
+}
+async function threadStats(db, thread) {
+  const saved = thread.stats || {};
+  const stats = { ...emptyStats(), ...saved, totalPriceCents:saved.totalPriceCents ?? decimalUsdCents(saved.totalPrice) ?? 0 };
+  // Seed a v1 thread only once, while its dialog is already locked. Untouched
+  // v1 rows (including deleted-at-source messages) must remain visible gaps.
+  if (saved.unknownCount == null && saved.messagesCount) {
+    const row = await c.one(db, `SELECT count(*) n FROM dialog_archive_message
+      WHERE scope_id=$1 AND dialog_id=$2 AND sender='creator' AND data->>'moneyVersion' IS DISTINCT FROM '2'
+        AND (price_cents IS NULL OR price_cents=0 OR
+          (provider_observed_at IS NULL AND NOT provider_opened AND NOT canonical_opened))`,
+      thread.scope_id, thread.dialog_id);
+    stats.unknownCount = Number(row.n);
+  }
+  return stats;
+}
+function accumulate(stats, before, after) {
+  for (const key of Object.keys(emptyStats())) {
+    const value = Number(stats[key] || 0) + (after[key] - before[key]);
+    c.check(Number.isSafeInteger(value) && value >= 0, "DIALOG_AGGREGATE_INVALID");
+    stats[key] = value;
+  }
+  stats.totalPrice = usdAmountFromCents(stats.totalPriceCents);
 }
 function comparable(m, includeMediaEvidence = true) {
   return {
@@ -90,7 +117,7 @@ function mergeMediaEvidence(previous, incoming) {
   c.check(creatorMediaIds.length <= 100 && excludedMediaIds.length <= 100, "DIALOG_MEDIA_EVIDENCE_TOO_LARGE", 413);
   return { version: 1, complete: true, creatorMediaIds, excludedMediaIds };
 }
-function normalize(ctx, dialogId, raw) {
+function normalize(ctx, dialogId, raw, partial = false) {
   c.check(
     raw && raw.creatorId === ctx.creatorId && String(raw.dialogId) === dialogId,
     "DIALOG_MESSAGE_SCOPE_MISMATCH",
@@ -113,10 +140,7 @@ function normalize(ctx, dialogId, raw) {
   );
   c.check(typeof raw.text === "string" && Buffer.byteLength(raw.text) <= 65536, "DIALOG_MESSAGE_TOO_LARGE", 413);
   c.check(Array.isArray(raw.mediaIds) && raw.mediaIds.length <= 100, "DIALOG_MEDIA_INVALID", 400);
-  const cents = Math.round(Number(raw.price) * 100);
-  c.check(Number.isSafeInteger(cents) && cents >= 0, "DIALOG_PRICE_INVALID", 400);
-  const explicitOpened = raw.opened === 0 || raw.opened === 1 || typeof raw.opened === "boolean";
-  c.check(!raw.providerPurchaseObservedAt || explicitOpened, "DIALOG_PURCHASE_OBSERVATION_VALUE_REQUIRED", 400);
+  const money = obs.normalizeMoney(raw);
   const m = {
     messageId,
     platformCreatorId: ctx.platformCreatorId,
@@ -125,10 +149,8 @@ function normalize(ctx, dialogId, raw) {
     sender: raw.sender,
     text: raw.text,
     mediaIds: [...new Set(raw.mediaIds.map(c.platformId))],
-    price: cents / 100,
-    opened: raw.opened === 1 || raw.opened === true ? 1 : 0,
-    ...(raw.providerPurchaseObservedAt ? { providerPurchaseObservedAt: c.iso(raw.providerPurchaseObservedAt) } : {}),
-    createdAt: c.iso(raw.createdAt),
+    ...money,
+    createdAt: partial ? null : c.iso(raw.createdAt),
     changedAt: raw.changedAt ? c.iso(raw.changedAt) : null,
     source: raw.source === "delta_scan" ? "delta_scan" : "full_scan",
   };
@@ -141,13 +163,18 @@ function normalize(ctx, dialogId, raw) {
 }
 function publicRecord(ctx, dialogId, row) {
   // A read contains effective state, never a fresh provider observation.
-  const { providerPurchaseObservedAt: _observation, ...data } = row.data;
+  const { providerPurchaseObservedAt: _observation, providerRevision: _provider, providerConflict: _conflict,
+    priceRevision: _price, priceChangedAt: _priceAt, textRevision: _text, textChangedAt: _textAt,
+    mediaRevision: _media, mediaChangedAt: _mediaAt, ...data } = row.data;
+  const money = obs.moneyOf(row);
   return {
     ...data,
     id: `${ctx.creatorId}:${dialogId}:${row.message_id}`,
     creatorId: ctx.creatorId,
     dialogId,
-    opened: row.provider_opened || row.canonical_opened ? 1 : 0,
+    ...money,
+    presentFields: data.presentFields ?? ["createdAt", "text", "mediaIds",
+      ...(money.priceCents == null ? [] : ["price"]), ...(money.opened == null ? [] : ["opened"])],
     firstSeenAt: c.iso(row.first_seen_at),
     updatedAt: row.data.updatedAt || c.iso(row.first_seen_at),
   };
@@ -157,17 +184,21 @@ class DialogRepository {
     this.db = db;
     this.admitGrowth = admitGrowth;
   }
+  async beginObservation(ctx, input) {
+    const scope = await this.scope(ctx);
+    return obs.issueObservation(this.db, ctx, input, scope);
+  }
   async scope(ctx, db = this.db) {
     let row = await c.one(
       db,
-      "SELECT * FROM dialog_archive_scope WHERE scope_id=$1 AND agency_id=$2",
+      `SELECT *,${obs.CLOCK_SQL} AS db_us FROM dialog_archive_scope WHERE scope_id=$1 AND agency_id=$2`,
       ctx.scopeId,
       ctx.agencyId
     );
     if (!row) {
       await c.exec(
         db,
-        `INSERT INTO dialog_archive_scope(scope_id,agency_id,platform,platform_creator_id,epoch) VALUES($1,$2,'onlyfans',$3,$4) ON CONFLICT DO NOTHING`,
+        `INSERT INTO dialog_archive_scope(scope_id,agency_id,platform,platform_creator_id,epoch) VALUES($1::text,$2::text,'onlyfans',$3::text,$4::text) ON CONFLICT DO NOTHING`,
         ctx.scopeId,
         ctx.agencyId,
         ctx.platformCreatorId,
@@ -175,7 +206,7 @@ class DialogRepository {
       );
       row = await c.one(
         db,
-        "SELECT * FROM dialog_archive_scope WHERE scope_id=$1 AND agency_id=$2",
+        `SELECT *,${obs.CLOCK_SQL} AS db_us FROM dialog_archive_scope WHERE scope_id=$1 AND agency_id=$2`,
         ctx.scopeId,
         ctx.agencyId
       );
@@ -188,14 +219,14 @@ class DialogRepository {
     c.platformId(dialogId);
     let row = await c.one(
       db,
-      "SELECT * FROM dialog_archive_thread WHERE scope_id=$1 AND dialog_id=$2",
+      `SELECT *,${obs.CLOCK_SQL} AS db_us FROM dialog_archive_thread WHERE scope_id=$1 AND dialog_id=$2`,
       ctx.scopeId,
       dialogId
     );
     if (row) return row;
     const added = await c.rows(
       db,
-      `INSERT INTO dialog_archive_thread(scope_id,dialog_id,platform_fan_id,stats) VALUES($1,$2,$2,$3::jsonb) ON CONFLICT DO NOTHING RETURNING dialog_id`,
+      `INSERT INTO dialog_archive_thread(scope_id,dialog_id,platform_fan_id,stats) VALUES($1::text,$2::text,$2::text,$3::jsonb) ON CONFLICT DO NOTHING RETURNING dialog_id`,
       ctx.scopeId,
       dialogId,
       JSON.stringify(emptyStats())
@@ -203,13 +234,13 @@ class DialogRepository {
     if (added.length) {
       const charged = await c.rows(
         db,
-        `UPDATE dialog_archive_scope SET used_bytes=used_bytes+$2 WHERE scope_id=$1 AND used_bytes+$2<=quota_bytes RETURNING scope_id`,
+        `UPDATE dialog_archive_scope SET used_bytes=used_bytes+$2::bigint WHERE scope_id=$1::text AND used_bytes+$2::bigint<=quota_bytes RETURNING scope_id`,
         ctx.scopeId,
         THREAD_BYTES
       );
       c.check(charged.length, "DIALOG_STORAGE_LIMIT", 507);
     }
-    return c.one(db, "SELECT * FROM dialog_archive_thread WHERE scope_id=$1 AND dialog_id=$2", ctx.scopeId, dialogId);
+    return c.one(db, `SELECT *,${obs.CLOCK_SQL} AS db_us FROM dialog_archive_thread WHERE scope_id=$1 AND dialog_id=$2`, ctx.scopeId, dialogId);
   }
   state(ctx, scope, thread) {
     return {
@@ -227,6 +258,7 @@ class DialogRepository {
       scanPagesDone: 0,
       scanPausedAt: null,
       ...thread.state,
+      revision: String(thread.revision || 0),
       scanStartedAt: thread.collector_token || null,
       updatedAt: c.iso(thread.updated_at),
       collectionFromAt: c.iso(scope.collection_from),
@@ -242,7 +274,7 @@ class DialogRepository {
       const dialogId = c.platformId(input.dialogId);
       const thread = (await c.one(
         tx,
-        "SELECT * FROM dialog_archive_thread WHERE scope_id=$1 AND dialog_id=$2",
+        `SELECT *,${obs.CLOCK_SQL} AS db_us FROM dialog_archive_thread WHERE scope_id=$1 AND dialog_id=$2`,
         ctx.scopeId,
         dialogId
       )) || { dialog_id: dialogId, upper_id: null, upper_at: null, state: {}, updated_at: scope.created_at };
@@ -281,7 +313,7 @@ class DialogRepository {
       c.check(["full", "delta"].includes(patch.scanMode), "DIALOG_SCAN_MODE_INVALID", 400);
       c.check(
         !thread.collector_until ||
-          new Date(thread.collector_until).getTime() <= Date.now() ||
+          new Date(thread.collector_until).getTime() <= Number(thread.db_us) / 1000 ||
           thread.collector_device === ctx.deviceId,
         "DIALOG_COLLECTOR_BUSY",
         423
@@ -292,7 +324,7 @@ class DialogRepository {
     const released = patch.scanHasMore === false || Boolean(patch.scanPausedAt) || Boolean(patch.scanError);
     await c.exec(
       db,
-      `UPDATE dialog_archive_thread SET collector_device=$3,collector_token=$4,collector_until=CASE WHEN $5 THEN now() ELSE now()+interval '2 minutes' END WHERE scope_id=$1 AND dialog_id=$2`,
+      `UPDATE dialog_archive_thread SET collector_device=$3::text,collector_token=$4::text,collector_until=CASE WHEN $5::boolean THEN now() ELSE now()+interval '2 minutes' END WHERE scope_id=$1::text AND dialog_id=$2::text`,
       ctx.scopeId,
       thread.dialog_id,
       ctx.deviceId,
@@ -319,16 +351,26 @@ class DialogRepository {
       if (patch.scanStartedAt && patch.scanStartedAt !== thread.state.scanStartedAt) {
         patch.scanCursorId = null;
         patch.scanPagesDone = 0;
+        patch.knownBefore = obs.iso(thread.db_us);
+        if (patch.scanMode === "full") {
+          patch.fullScanGeneration = patch.fullScanGeneration ?? null;
+          patch.coverageProof = null;
+          patch.proofInProgress = null;
+        } else delete patch.fullScanGeneration;
       }
+      if (!patch.scanStartedAt || patch.scanStartedAt === thread.state.scanStartedAt) delete patch.fullScanGeneration;
+      if (patch.fullScanGeneration != null) c.text(patch.fullScanGeneration);
+      if (patch.scanError) patch.coverageProof = null;
       const next = { ...thread.state, ...patch };
+      if (!next.coverageProof) delete next.coverageProof;
       await c.exec(
         tx,
-        "UPDATE dialog_archive_thread SET state=$3::jsonb,updated_at=now() WHERE scope_id=$1 AND dialog_id=$2",
+        "UPDATE dialog_archive_thread SET state=$3::jsonb,updated_at=now() WHERE scope_id=$1::text AND dialog_id=$2::text",
         ctx.scopeId,
         input.dialogId,
         JSON.stringify(next)
       );
-      return this.state(ctx, scope, { ...thread, state: next, updated_at: new Date() });
+      return this.state(ctx, scope, { ...thread, state: next, updated_at: obs.iso(thread.db_us) });
     });
   }
   async commitPurchase(ctx, input, command, receiptInput) {
@@ -357,68 +399,63 @@ class DialogRepository {
         await this.admitGrowth();
         await pruneDialogHistory(tx, ctx.scopeId, 32);
         const thread = await this.thread(ctx, dialogId, tx);
-        let providerOpened = old.provider_opened, canonicalOpened = old.canonical_opened;
-        let canonicalRevision = String(old.canonical_revision || 0);
-        let providerObservedAt = isoOrNull(old.provider_observed_at);
-        if (input.kind === "canonical" && BigInt(input.revision) > BigInt(canonicalRevision)) {
-          canonicalOpened = input.opened === true;
-          canonicalRevision = String(input.revision);
-        }
-        if (input.kind === "provider" && (!providerObservedAt || c.iso(input.observedAt) > providerObservedAt)) {
-          providerOpened = input.opened === true;
-          providerObservedAt = c.iso(input.observedAt);
-        }
-        const changed = providerOpened !== old.provider_opened || canonicalOpened !== old.canonical_opened
-          || canonicalRevision !== String(old.canonical_revision) || providerObservedAt !== isoOrNull(old.provider_observed_at);
+        const data = { ...old.data, ...obs.moneyOf(old) };
+        const stamp = obs.verifyObservation(scope, ctx, dialogId,
+          input.providerPurchaseObservation?.observation ?? input.observation, null, messageId)
+          || obs.liveRevision(ctx, thread.db_us);
+        const {providerOpened, canonicalOpened, canonicalRevision, providerObservedAt} =
+          obs.mergePurchase(old, data, input, stamp, thread.db_us);
+        const changed = old.data.moneyVersion !== 2 || providerOpened !== old.provider_opened || canonicalOpened !== old.canonical_opened
+          || canonicalRevision !== String(old.canonical_revision) || data.providerRevision !== (old.data.providerRevision ?? null)
+          || data.providerOpened !== obs.moneyOf(old).providerOpened || data.purchaseConflict !== Boolean(old.data.purchaseConflict);
         const summary = { inserted: 0, updated: changed ? 1 : 0, duplicates: changed ? 0 : 1 };
         let delta = command ? RECEIPT_BYTES : 0;
-        let revision = Number(thread.revision), stats = { ...emptyStats(), ...thread.stats };
+        let revision = Number(thread.revision), stats = await threadStats(tx, thread);
         if (changed) {
           revision++;
-          const opened = providerOpened || canonicalOpened ? 1 : 0;
-          const updatedAt = new Date().toISOString();
-          const data = { ...old.data, opened, updatedAt };
+          data.updatedAt = obs.iso(thread.db_us);
           const bytes = Buffer.byteLength(JSON.stringify(data)) + MESSAGE_OVERHEAD;
           delta += bytes - Number(old.storage_bytes);
           const before = contribution(publicRecord(ctx, dialogId, old)), after = contribution(data);
-          for (const key of Object.keys(emptyStats()))
-            stats[key] = Math.max(0, Number(stats[key] || 0) + after[key] - before[key]);
-          await c.exec(tx, `UPDATE dialog_archive_message SET provider_opened=$4,canonical_opened=$5,
-            canonical_revision=$6,provider_observed_at=$7::timestamptz,
-            data=jsonb_set(jsonb_set(data,'{opened}',to_jsonb($8::integer)),'{updatedAt}',to_jsonb($9::text)),
-            storage_bytes=$10,revision=$11 WHERE scope_id=$1 AND dialog_id=$2 AND message_id=$3`,
+          accumulate(stats,before,after);
+          await c.exec(tx, `UPDATE dialog_archive_message SET provider_opened=$4::boolean,canonical_opened=$5::boolean,
+            canonical_revision=$6::bigint,provider_observed_at=$7::timestamptz,
+            data=$8::jsonb,price_cents=$9::bigint,storage_bytes=$10::integer,revision=$11::bigint,
+            content_hash=$12::text WHERE scope_id=$1::text AND dialog_id=$2::text AND message_id=$3::text`,
           ctx.scopeId, dialogId, messageId, providerOpened, canonicalOpened, canonicalRevision,
-          providerObservedAt, opened, updatedAt, bytes, revision);
+          providerObservedAt, JSON.stringify(data), data.priceCents, bytes, revision, c.hash(comparable(data)));
           const purchasedDelta = after.purchasedMessagesCount - before.purchasedMessagesCount;
-          await c.exec(tx, `INSERT INTO dialog_archive_day(scope_id,day,dialog_id,ppv_opened,purchased_cents)
-            VALUES($1,$2::date,$3,$4,$5) ON CONFLICT(scope_id,day,dialog_id) DO UPDATE SET
+          const centsDelta = data.priceCents === null ? 0 : purchasedDelta * data.priceCents;
+          await c.exec(tx, `INSERT INTO dialog_archive_day(scope_id,day,dialog_id,ppv_opened,purchased_cents,unknown_count)
+            VALUES($1::text,$2::date,$3::text,$4::bigint,$5::bigint,$6::bigint) ON CONFLICT(scope_id,day,dialog_id) DO UPDATE SET
             ppv_opened=dialog_archive_day.ppv_opened+EXCLUDED.ppv_opened,
-            purchased_cents=dialog_archive_day.purchased_cents+EXCLUDED.purchased_cents`,
-          ctx.scopeId, c.iso(old.created_at).slice(0, 10), dialogId, purchasedDelta, purchasedDelta * Number(old.price_cents));
-          await c.exec(tx, `UPDATE dialog_archive_thread SET revision=$3,rewrite_revision=$3,stats=$4::jsonb,updated_at=now()
-            WHERE scope_id=$1 AND dialog_id=$2`, ctx.scopeId, dialogId, revision, JSON.stringify(stats));
-          await c.exec(tx, `INSERT INTO dialog_archive_outbox(scope_id,dialog_id,revision,rewrite_revision) VALUES($1,$2,$3,$3)
+            purchased_cents=dialog_archive_day.purchased_cents+EXCLUDED.purchased_cents,
+            unknown_count=dialog_archive_day.unknown_count+EXCLUDED.unknown_count`,
+          ctx.scopeId, c.iso(old.created_at).slice(0, 10), dialogId, purchasedDelta, centsDelta, after.unknownCount - obs.unknownCount(old.data));
+          await c.exec(tx, `UPDATE dialog_archive_thread SET revision=$3::bigint,rewrite_revision=$3::bigint,stats=$4::jsonb,updated_at=now()
+            WHERE scope_id=$1::text AND dialog_id=$2::text`, ctx.scopeId, dialogId, revision, JSON.stringify(stats));
+          await c.exec(tx, `INSERT INTO dialog_archive_outbox(scope_id,dialog_id,revision,rewrite_revision) VALUES($1::text,$2::text,$3::bigint,$3::bigint)
             ON CONFLICT(scope_id,dialog_id) DO UPDATE SET revision=EXCLUDED.revision,rewrite_revision=EXCLUDED.rewrite_revision,retry_at=now()`,
           ctx.scopeId, dialogId, revision);
           await c.exec(tx, `INSERT INTO dialog_archive_debt(scope_id,dialog_id,owner,desired)
-            SELECT $1,$2,x,$3 FROM unnest(ARRAY['analysis','media','ui']) x
+            SELECT $1::text,$2::text,x,$3::bigint FROM unnest(ARRAY['analysis','media','ui']) x
             ON CONFLICT(scope_id,dialog_id,owner) DO UPDATE SET desired=EXCLUDED.desired,status='WAITING',next_at=now(),attempts=0`,
           ctx.scopeId, dialogId, revision);
         }
-        const charged = await c.rows(tx, `UPDATE dialog_archive_scope SET used_bytes=used_bytes+$2,revision=revision+$3,
-          status='ACTIVE',relay_pending=relay_pending OR $3>0 WHERE scope_id=$1 AND ($2<=0 OR used_bytes+$2<=quota_bytes) RETURNING *`,
+        const charged = await c.rows(tx, `UPDATE dialog_archive_scope SET used_bytes=used_bytes+$2::bigint,revision=revision+$3::bigint,
+          status='ACTIVE',relay_pending=relay_pending OR $3::bigint>0 WHERE scope_id=$1::text AND ($2::bigint<=0 OR used_bytes+$2::bigint<=quota_bytes) RETURNING *`,
         ctx.scopeId, delta, summary.updated);
         c.check(charged.length, "DIALOG_STORAGE_LIMIT", 507);
         scope = charged[0];
-        const result = { summary, state: this.state(ctx, scope, { ...thread, updated_at: changed ? new Date() : thread.updated_at }) };
+        const result = { summary, state: this.state(ctx, scope, { ...thread, revision, updated_at: changed ? obs.iso(thread.db_us) : thread.updated_at }) };
         c.bounded(result, RECEIPT_BYTES - 1024);
         if (command) await c.exec(tx, `INSERT INTO dialog_archive_receipt(scope_id,command_id,request_hash,result,expires_at)
-          VALUES($1,$2,$3,$4::jsonb,now()+interval '2 days')`, ctx.scopeId, command, requestHash, JSON.stringify(result));
+          VALUES($1::text,$2::text,$3::text,$4::jsonb,now()+interval '2 days')`, ctx.scopeId, command, requestHash, JSON.stringify(result));
         return result;
       });
     } catch (error) {
       if (error.code === "DIALOG_STORAGE_LIMIT")
-        await c.exec(this.db, "UPDATE dialog_archive_scope SET status='QUOTA_REACHED' WHERE scope_id=$1", ctx.scopeId);
+        await c.exec(this.db, "UPDATE dialog_archive_scope SET status='QUOTA_REACHED' WHERE scope_id=$1::text", ctx.scopeId);
       throw error;
     }
   }
@@ -426,7 +463,8 @@ class DialogRepository {
     const dialogId = c.platformId(input.dialogId);
     c.check(Array.isArray(input.messages) && input.messages.length <= 200, "DIALOG_BATCH_INVALID", 400);
     c.bounded(input, MAX_PAGE_BYTES);
-    const normalized = input.messages.map((m) => normalize(ctx, dialogId, m)),
+    const partial = input.presentFields && !input.presentFields.includes("createdAt");
+    const normalized = input.messages.map((m) => normalize(ctx, dialogId, m, partial)),
       requestHash = c.hash(receiptInput);
     if (command) c.commandId(command, { receiptReplay: true });
     try {
@@ -448,6 +486,9 @@ class DialogRepository {
           // after receipt retention or an independent database restore.
           c.commandId(command);
         }
+        if (partial && !(await c.one(tx,
+          "SELECT 1 FROM dialog_archive_message WHERE scope_id=$1 AND dialog_id=$2 AND message_id=$3",
+          ctx.scopeId, dialogId, normalized[0].messageId))) return null;
         await this.admitGrowth();
         let thread = await this.thread(ctx, dialogId, tx);
         const f = input.frontier;
@@ -463,7 +504,7 @@ class DialogRepository {
           );
           c.check(
             !thread.collector_until ||
-              new Date(thread.collector_until).getTime() < Date.now() ||
+              new Date(thread.collector_until).getTime() < Number(thread.db_us) / 1000 ||
               thread.collector_device === ctx.deviceId,
             "DIALOG_COLLECTOR_BUSY",
             423
@@ -495,7 +536,7 @@ class DialogRepository {
         }
         const summary = { inserted: 0, updated: 0, duplicates: 0 };
         let delta = ((command ? 1 : 0) + (f ? 1 : 0)) * RECEIPT_BYTES,
-          stats = { ...emptyStats(), ...thread.stats },
+          stats = await threadStats(tx, thread),
           revision = Number(thread.revision),
           rewrite = Number(thread.rewrite_revision);
         let upper = thread.upper_at ? { at: c.iso(thread.upper_at), id: thread.upper_id } : null;
@@ -516,30 +557,31 @@ class DialogRepository {
           "DIALOG_DUPLICATE_MESSAGE_IN_PAGE",
           400
         );
-        for (const candidate of normalized) {
+        const pageStamp = obs.verifyObservation(scope, ctx, dialogId, f?.observation, f);
+        let completePage = Boolean(pageStamp);
+        for (const [index, candidate] of normalized.entries()) {
           const old = priorById.get(candidate.messageId);
-          if (old && input.presentFields) {
-            for (const key of ["text", "mediaIds", "price", "createdAt"])
-              if (!input.presentFields.includes(key)) candidate[key] = old.data[key];
-            if (!input.presentFields.includes("mediaIds")) {
-              if (old.data.mediaEvidence) candidate.mediaEvidence = old.data.mediaEvidence;
-              else delete candidate.mediaEvidence;
-            }
-          }
+          const raw = input.messages[index];
+          const stamp = obs.verifyObservation(scope, ctx, dialogId, raw.observation, f,
+            input.targeted ? candidate.messageId : null) || obs.liveRevision(ctx,thread.db_us);
+          if (pageStamp && stamp !== pageStamp) completePage = false;
+          if (partial) candidate.createdAt = c.iso(old.created_at);
           // The new server archive starts at activation; this is not an implicit local-history import.
           if (!old && new Date(candidate.createdAt) < new Date(scope.collection_from) && !input.targeted) {
+            completePage = false;
             summary.duplicates++;
             continue;
           }
           const oldData = old ? publicRecord(ctx, dialogId, old) : null;
-          const stale =
-            old &&
-            Date.parse(candidate.changedAt || candidate.createdAt) <
-              Date.parse(old.data.changedAt || old.data.createdAt);
-          const { providerPurchaseObservedAt: observationAt, ...observedMessage } = candidate;
-          const next = stale ? { ...old.data } : { ...observedMessage };
-          delete next.providerPurchaseObservedAt;
-          if (candidate.sender === "creator") {
+          const { next, observeMedia, observeProvider } =
+            obs.mergeContent(old, candidate, raw, input.presentFields, stamp);
+          if (old)
+            c.check(
+              (input.presentFields && !input.presentFields.includes("createdAt") ||
+                candidate.createdAt === c.iso(old.created_at)) && candidate.sender === old.sender,
+              "DIALOG_IMMUTABLE_IDENTITY_CONFLICT"
+            );
+          if (candidate.sender === "creator" && observeMedia) {
             // Attachments are historical observations. A sparse message update
             // cannot erase them. Only explicit fan-ownership evidence removes
             // an ID; an unknown legacy ID never becomes certified by this union.
@@ -550,63 +592,46 @@ class DialogRepository {
             c.check(next.mediaIds.length <= 100, "DIALOG_MEDIA_TOO_LARGE", 413);
             if (mediaEvidence) next.mediaEvidence = mediaEvidence;
           }
-          if (old)
-            c.check(
-              next.createdAt === c.iso(old.created_at) && next.sender === old.sender,
-              "DIALOG_IMMUTABLE_IDENTITY_CONFLICT"
-            );
-          let providerOpened = Boolean(old?.provider_opened),
-            canonicalOpened = Boolean(old?.canonical_opened);
-          let canonicalRevision = String(old?.canonical_revision || 0),
-            providerObservedAt = old?.provider_observed_at ? c.iso(old.provider_observed_at) : null;
-          // Missing opened is not a new negative. Untimed legacy positives can
-          // seed an unverified record, but cannot override a versioned result.
-          if (!providerObservedAt && !observationAt && candidate.opened === 1) providerOpened = true;
-          if (observationAt && (!providerObservedAt || observationAt > providerObservedAt)) {
-            providerOpened = candidate.opened === 1;
-            providerObservedAt = observationAt;
-          }
-          const proof = input.purchaseProof;
-          if (proof && proof.messageId === candidate.messageId) {
-            if (proof.kind === "canonical" && BigInt(proof.revision) > BigInt(canonicalRevision)) {
-              canonicalOpened = proof.opened === true;
-              canonicalRevision = String(proof.revision);
-            }
-            if (proof.kind === "provider" && (!providerObservedAt || c.iso(proof.observedAt) > providerObservedAt)) {
-              providerOpened = proof.opened === true;
-              providerObservedAt = c.iso(proof.observedAt);
-            }
-          }
-          next.opened = providerOpened || canonicalOpened ? 1 : 0;
+          const proof = input.purchaseProof?.messageId === candidate.messageId ? input.purchaseProof :
+            observeProvider && candidate.providerOpened != null ? {kind:"provider",opened:candidate.providerOpened,live:Boolean(input.presentFields)} : null;
+          const { providerOpened, canonicalOpened, canonicalRevision, providerObservedAt } =
+            obs.mergePurchase(old, next, proof, stamp, thread.db_us);
           const fingerprint = c.hash(comparable(next));
-          if (
-            old &&
+          const duplicate = old &&
             old.content_hash === fingerprint &&
             old.provider_opened === providerOpened &&
             old.canonical_opened === canonicalOpened &&
             String(old.canonical_revision) === canonicalRevision &&
-            (!providerObservedAt || providerObservedAt === isoOrNull(old.provider_observed_at))
-          ) {
+            old.data.moneyVersion === 2 &&
+            old.data.providerOpened === next.providerOpened &&
+            old.data.purchaseConflict === next.purchaseConflict &&
+            old.data.priceConflict === next.priceConflict &&
+            old.data.providerConflict === next.providerConflict;
+          if (duplicate) {
+            // Retain the newer observation fences even for equal content. Do
+            // not invalidate history, publish debt, or touch day totals for it.
             summary.duplicates++;
-            continue;
+            if (old.data.providerRevision === next.providerRevision &&
+                old.data.priceRevision === next.priceRevision &&
+                old.data.textRevision === next.textRevision &&
+                old.data.mediaRevision === next.mediaRevision &&
+                old.data.priceChangedAt === next.priceChangedAt &&
+                old.data.textChangedAt === next.textChangedAt &&
+                old.data.mediaChangedAt === next.mediaChangedAt) continue;
           }
-          revision++;
-          if (
-            old ||
-            (upper &&
-              (next.createdAt < upper.at || (next.createdAt === upper.at && BigInt(next.messageId) < BigInt(upper.id))))
-          )
+          if (!duplicate) revision++;
+          if (!duplicate && (old ||
+            (upper && (next.createdAt < upper.at || (next.createdAt === upper.at && BigInt(next.messageId) < BigInt(upper.id))))))
             rewrite = revision;
           stats.oldestMessageAt =
             !stats.oldestMessageAt || next.createdAt < stats.oldestMessageAt ? next.createdAt : stats.oldestMessageAt;
-          next.firstSeenAt = old ? c.iso(old.first_seen_at) : new Date().toISOString();
-          next.updatedAt = new Date().toISOString();
+          next.firstSeenAt = old ? c.iso(old.first_seen_at) : obs.iso(thread.db_us);
+          next.updatedAt = duplicate ? old.data.updatedAt : obs.iso(thread.db_us);
           const bytes = Buffer.byteLength(JSON.stringify(next)) + MESSAGE_OVERHEAD;
           delta += bytes - Number(old?.storage_bytes || 0);
           const before = contribution(oldData),
             after = contribution(next);
-          for (const key of Object.keys(emptyStats()))
-            stats[key] = Math.max(0, Number(stats[key] || 0) + after[key] - before[key]);
+          if (!duplicate) accumulate(stats,before,after);
           if (
             !upper ||
             next.createdAt > upper.at ||
@@ -621,7 +646,7 @@ class DialogRepository {
             created_at: next.createdAt,
             changed_at: next.changedAt,
             sender: next.sender,
-            price_cents: Math.round(next.price * 100),
+            price_cents: next.priceCents,
             provider_opened: providerOpened,
             canonical_opened: canonicalOpened,
             canonical_revision: canonicalRevision,
@@ -629,8 +654,9 @@ class DialogRepository {
             data: next,
             content_hash: fingerprint,
             storage_bytes: bytes,
-            revision,
+            revision: duplicate ? String(old.revision) : revision,
           });
+          if (duplicate) continue;
           for (const [value, sign] of [
             [oldData, -1],
             [next, 1],
@@ -647,15 +673,20 @@ class DialogRepository {
                 ppv_opened: 0,
                 offered_cents: 0,
                 purchased_cents: 0,
+                unknown_count: 0,
               };
               agg.incoming += creator ? 0 : sign;
               agg.outgoing += creator ? sign : 0;
               agg.media += value.mediaIds.length * sign;
               agg.ppv_sent += creator && value.price > 0 ? sign : 0;
               agg.ppv_opened += creator && value.price > 0 && value.opened ? sign : 0;
-              agg.offered_cents += creator ? Math.round(value.price * 100) * sign : 0;
-              agg.purchased_cents +=
-                creator && value.price > 0 && value.opened ? Math.round(value.price * 100) * sign : 0;
+              agg.unknown_count += obs.unknownCount(value) * sign;
+              if (creator && value.priceCents != null) {
+                agg.offered_cents += value.priceCents * sign;
+                if (value.opened) agg.purchased_cents += value.priceCents * sign;
+                c.check(Number.isSafeInteger(agg.offered_cents) && Number.isSafeInteger(agg.purchased_cents),
+                  "DIALOG_AGGREGATE_INVALID");
+              }
               days.set(day, agg);
             }
           if (old) summary.updated++;
@@ -665,19 +696,20 @@ class DialogRepository {
           await c.exec(
             tx,
             `INSERT INTO dialog_archive_message(scope_id,dialog_id,message_id,platform_creator_id,platform_fan_id,platform_author_id,created_at,changed_at,sender,price_cents,provider_opened,canonical_opened,canonical_revision,provider_observed_at,data,content_hash,storage_bytes,revision)
-        SELECT $1,$2,x.* FROM jsonb_to_recordset($3::jsonb) x(message_id text,platform_creator_id text,platform_fan_id text,platform_author_id text,created_at timestamptz,changed_at timestamptz,sender text,price_cents bigint,provider_opened boolean,canonical_opened boolean,canonical_revision bigint,provider_observed_at timestamptz,data jsonb,content_hash text,storage_bytes integer,revision bigint)
+        SELECT $1::text,$2::text,x.* FROM jsonb_to_recordset($3::jsonb) x(message_id text,platform_creator_id text,platform_fan_id text,platform_author_id text,created_at timestamptz,changed_at timestamptz,sender text,price_cents bigint,provider_opened boolean,canonical_opened boolean,canonical_revision bigint,provider_observed_at timestamptz,data jsonb,content_hash text,storage_bytes integer,revision bigint)
         ON CONFLICT(scope_id,dialog_id,message_id) DO UPDATE SET changed_at=EXCLUDED.changed_at,price_cents=EXCLUDED.price_cents,provider_opened=EXCLUDED.provider_opened,canonical_opened=EXCLUDED.canonical_opened,canonical_revision=EXCLUDED.canonical_revision,provider_observed_at=EXCLUDED.provider_observed_at,data=EXCLUDED.data,content_hash=EXCLUDED.content_hash,storage_bytes=EXCLUDED.storage_bytes,revision=EXCLUDED.revision`,
             ctx.scopeId,
             dialogId,
             JSON.stringify(writes)
           );
-          await c.exec(
+          if (days.size) await c.exec(
             tx,
-            `INSERT INTO dialog_archive_day(scope_id,day,dialog_id,incoming,outgoing,media,ppv_sent,ppv_opened,offered_cents,purchased_cents)
-          SELECT $1,x.day,$2,x.incoming,x.outgoing,x.media,x.ppv_sent,x.ppv_opened,x.offered_cents,x.purchased_cents
-          FROM jsonb_to_recordset($3::jsonb) x(day date,incoming bigint,outgoing bigint,media bigint,ppv_sent bigint,ppv_opened bigint,offered_cents bigint,purchased_cents bigint)
+            `INSERT INTO dialog_archive_day(scope_id,day,dialog_id,incoming,outgoing,media,ppv_sent,ppv_opened,offered_cents,purchased_cents,unknown_count)
+          SELECT $1::text,x.day,$2::text,x.incoming,x.outgoing,x.media,x.ppv_sent,x.ppv_opened,x.offered_cents,x.purchased_cents,x.unknown_count
+          FROM jsonb_to_recordset($3::jsonb) x(day date,incoming bigint,outgoing bigint,media bigint,ppv_sent bigint,ppv_opened bigint,offered_cents bigint,purchased_cents bigint,unknown_count bigint)
           ON CONFLICT(scope_id,day,dialog_id) DO UPDATE SET incoming=dialog_archive_day.incoming+EXCLUDED.incoming,outgoing=dialog_archive_day.outgoing+EXCLUDED.outgoing,
           media=dialog_archive_day.media+EXCLUDED.media,ppv_sent=dialog_archive_day.ppv_sent+EXCLUDED.ppv_sent,ppv_opened=dialog_archive_day.ppv_opened+EXCLUDED.ppv_opened,
+          unknown_count=dialog_archive_day.unknown_count+EXCLUDED.unknown_count,
           offered_cents=dialog_archive_day.offered_cents+EXCLUDED.offered_cents,purchased_cents=dialog_archive_day.purchased_cents+EXCLUDED.purchased_cents`,
             ctx.scopeId,
             dialogId,
@@ -686,7 +718,7 @@ class DialogRepository {
         }
         const charged = await c.rows(
           tx,
-          `UPDATE dialog_archive_scope SET used_bytes=used_bytes+$2,revision=revision+$3,status='ACTIVE',relay_pending=relay_pending OR $3>0 WHERE scope_id=$1 AND ($2<=0 OR used_bytes+$2<=quota_bytes) RETURNING *`,
+          `UPDATE dialog_archive_scope SET used_bytes=used_bytes+$2::bigint,revision=revision+$3::bigint,status='ACTIVE',relay_pending=relay_pending OR $3::bigint>0 WHERE scope_id=$1::text AND ($2::bigint<=0 OR used_bytes+$2::bigint<=quota_bytes) RETURNING *`,
           ctx.scopeId,
           delta,
           summary.inserted + summary.updated
@@ -698,6 +730,7 @@ class DialogRepository {
         );
         c.bounded(patch, 2000);
         c.check((!patch.fullScanDone && !patch.collectionComplete) || Boolean(f), "DIALOG_COMPLETENESS_PROOF_REQUIRED");
+        delete patch.fullScanGeneration;
         const nextState = {
           ...thread.state,
           ...patch,
@@ -709,6 +742,16 @@ class DialogRepository {
         if (f) {
           nextState.scanCursorId = nextState.scanHasMore ? f.nextCursor || null : null;
           nextState.scanPagesDone = Number(thread.state.scanPagesDone || 0) + 1;
+          const continuous = !f.cursor ? nextState.scanPagesDone === 1 : thread.state.proofInProgress === f.episode;
+          const verifiedFull = completePage && continuous && thread.state.scanMode === "full" &&
+            thread.collector_token === f.episode && !nextState.scanError;
+          nextState.proofInProgress = verifiedFull && nextState.scanHasMore && f.nextCursor ? f.episode : null;
+          if (verifiedFull && patch.scanHasMore === false && patch.fullScanDone === true &&
+              (f.boundary === "end" || f.boundary === "window")) {
+            nextState.coverageProof = { epoch:scope.epoch, generation:thread.state.fullScanGeneration ?? null,
+              boundary:f.boundary, completedAt:obs.iso(thread.db_us), fromAt:c.iso(scope.collection_from),
+              episode:f.episode, revision:String(revision) };
+          }
         }
         if (scope.collection_from) {
           nextState.fullScanDone = false;
@@ -716,9 +759,9 @@ class DialogRepository {
         }
         await c.exec(
           tx,
-          `UPDATE dialog_archive_thread SET revision=$3,rewrite_revision=$4,state=$5::jsonb,stats=$6::jsonb,upper_at=$7::timestamptz,upper_id=$8,updated_at=now(),
-        collector_device=CASE WHEN $9 THEN $10 ELSE collector_device END,collector_token=CASE WHEN $9 THEN $11 ELSE collector_token END,collector_until=CASE WHEN $9 THEN CASE WHEN $12 THEN now()+interval '2 minutes' ELSE now() END ELSE collector_until END
-        WHERE scope_id=$1 AND dialog_id=$2`,
+          `UPDATE dialog_archive_thread SET revision=$3::bigint,rewrite_revision=$4::bigint,state=$5::jsonb,stats=$6::jsonb,upper_at=$7::timestamptz,upper_id=$8::text,updated_at=now(),
+        collector_device=CASE WHEN $9::boolean THEN $10::text ELSE collector_device END,collector_token=CASE WHEN $9::boolean THEN $11::text ELSE collector_token END,collector_until=CASE WHEN $9::boolean THEN CASE WHEN $12::boolean THEN now()+interval '2 minutes' ELSE now() END ELSE collector_until END
+        WHERE scope_id=$1::text AND dialog_id=$2::text`,
           ctx.scopeId,
           dialogId,
           revision,
@@ -735,7 +778,7 @@ class DialogRepository {
         if (summary.inserted + summary.updated)
           await c.exec(
             tx,
-            `INSERT INTO dialog_archive_outbox(scope_id,dialog_id,revision,rewrite_revision) VALUES($1,$2,$3,$4)
+            `INSERT INTO dialog_archive_outbox(scope_id,dialog_id,revision,rewrite_revision) VALUES($1::text,$2::text,$3::bigint,$4::bigint)
         ON CONFLICT(scope_id,dialog_id) DO UPDATE SET revision=EXCLUDED.revision,rewrite_revision=EXCLUDED.rewrite_revision,retry_at=now()`,
             ctx.scopeId,
             dialogId,
@@ -744,13 +787,13 @@ class DialogRepository {
           );
         const result = {
           summary,
-          state: this.state(ctx, scope, { ...thread, state: nextState, updated_at: new Date() }),
+          state: this.state(ctx, scope, { ...thread, revision, state: nextState, updated_at: obs.iso(thread.db_us) }),
         };
         c.bounded(result, RECEIPT_BYTES - 1024);
-        if (writes.length)
+        if (summary.inserted + summary.updated)
           await c.exec(
             tx,
-            `INSERT INTO dialog_archive_debt(scope_id,dialog_id,owner,desired) SELECT $1,$2,x,$3 FROM unnest(ARRAY['analysis','media','ui']) x ON CONFLICT(scope_id,dialog_id,owner) DO UPDATE SET desired=EXCLUDED.desired,status='WAITING',next_at=now(),attempts=0`,
+            `INSERT INTO dialog_archive_debt(scope_id,dialog_id,owner,desired) SELECT $1::text,$2::text,x,$3::bigint FROM unnest(ARRAY['analysis','media','ui']) x ON CONFLICT(scope_id,dialog_id,owner) DO UPDATE SET desired=EXCLUDED.desired,status='WAITING',next_at=now(),attempts=0`,
             ctx.scopeId,
             dialogId,
             revision
@@ -758,7 +801,7 @@ class DialogRepository {
         if (f)
           await c.exec(
             tx,
-            "INSERT INTO dialog_archive_page(scope_id,dialog_id,episode,cursor,next_cursor,known_page,result,request_hash) VALUES($1,$2,$3,$4,$5,$6,$7::jsonb,$8)",
+            "INSERT INTO dialog_archive_page(scope_id,dialog_id,episode,cursor,next_cursor,known_page,result,request_hash) VALUES($1::text,$2::text,$3::text,$4::text,$5::text,$6::integer,$7::jsonb,$8::text)",
             ctx.scopeId,
             dialogId,
             f.episode,
@@ -771,7 +814,7 @@ class DialogRepository {
         if (command)
           await c.exec(
             tx,
-            `INSERT INTO dialog_archive_receipt(scope_id,command_id,request_hash,result,expires_at) VALUES($1,$2,$3,$4::jsonb,now()+interval '2 days')`,
+            `INSERT INTO dialog_archive_receipt(scope_id,command_id,request_hash,result,expires_at) VALUES($1::text,$2::text,$3::text,$4::jsonb,now()+interval '2 days')`,
             ctx.scopeId,
             command,
             requestHash,
@@ -781,7 +824,7 @@ class DialogRepository {
       });
     } catch (error) {
       if (error.code === "DIALOG_STORAGE_LIMIT")
-        await c.exec(this.db, "UPDATE dialog_archive_scope SET status='QUOTA_REACHED' WHERE scope_id=$1", ctx.scopeId);
+        await c.exec(this.db, "UPDATE dialog_archive_scope SET status='QUOTA_REACHED' WHERE scope_id=$1::text", ctx.scopeId);
       throw error;
     }
   }
@@ -811,9 +854,9 @@ class DialogRepository {
   async getReplyMessages(ctx, input) {
     if (!input.upper) return [];
     const result = await c.rows(this.db, `WITH candidates AS MATERIALIZED (
-      SELECT message_id,created_at,provider_opened,canonical_opened,first_seen_at,
+      SELECT message_id,created_at,provider_opened,canonical_opened,first_seen_at,price_cents,provider_observed_at,
         jsonb_build_object('messageId',message_id,'createdAt',data->'createdAt','sender',sender,
-          'text',right(data->>'text',5632),'mediaIds',data->'mediaIds','price',data->'price') ||
+          'text',right(data->>'text',5632),'mediaIds',data->'mediaIds','moneyVersion',data->'moneyVersion','providerOpened',data->'providerOpened') ||
         CASE WHEN char_length(data->>'text')>5632 THEN jsonb_build_object('textView',jsonb_build_object(
           'policy','crm-replies-context-v1','omittedPrefixCodePoints',char_length(data->>'text')-5632,'originalTextCodePoints',char_length(data->>'text'))) ELSE '{}'::jsonb END AS data
       FROM dialog_archive_message WHERE scope_id=$1 AND dialog_id=$2 AND
@@ -831,11 +874,13 @@ class DialogRepository {
     if (!input.messageIds.length) return [];
     const records = await c.rows(
       this.db,
-      "SELECT * FROM dialog_archive_message WHERE scope_id=$1 AND dialog_id=$2 AND message_id=ANY($3::text[]) AND ($4::timestamptz IS NULL OR first_seen_at<$4::timestamptz)",
+      `SELECT m.* FROM dialog_archive_message m JOIN dialog_archive_thread t USING(scope_id,dialog_id)
+        WHERE m.scope_id=$1 AND m.dialog_id=$2 AND m.message_id=ANY($3::text[])
+        AND ($4::boolean IS FALSE OR m.first_seen_at<(t.state->>'knownBefore')::timestamptz)`,
       ctx.scopeId,
       input.dialogId,
       input.messageIds,
-      input.knownBefore || null
+      Boolean(input.knownBefore)
     );
     const candidates = new Map(
       (input.unchangedMessages || []).map((m) => [m.messageId, normalize(ctx, input.dialogId, m)])
@@ -849,7 +894,8 @@ class DialogRepository {
             // not defeat the bounded known-page overlap and rescan all history.
             // The commit fingerprint still includes the proof and publishes it.
             c.hash(comparable(candidates.get(row.message_id), false)) === c.hash(comparable(row.data, false)) &&
-            Boolean(candidates.get(row.message_id).opened) === row.provider_opened)
+            (candidates.get(row.message_id).providerOpened == null ||
+             candidates.get(row.message_id).providerOpened === obs.moneyOf(row).providerOpened))
       )
       .map((row) => row.message_id);
   }
@@ -916,7 +962,7 @@ class DialogRepository {
     const s = await this.scope(ctx);
     const t = await c.one(
       this.db,
-      "SELECT * FROM dialog_archive_thread WHERE scope_id=$1 AND dialog_id=$2",
+      `SELECT *,${obs.CLOCK_SQL} AS db_us FROM dialog_archive_thread WHERE scope_id=$1 AND dialog_id=$2`,
       ctx.scopeId,
       scope.dialogId
     );
@@ -998,7 +1044,7 @@ class DialogRepository {
           text: m.text,
           mediaIds: m.mediaIds,
           price: m.price,
-          opened: m.opened === 1,
+          opened: m.opened == null ? null : m.opened === 1,
         };
         const size = Buffer.byteLength(JSON.stringify(item)) + (items.length ? 1 : 0);
         if (bytes + size > maxBytes) {
@@ -1047,7 +1093,7 @@ class DialogRepository {
       let bytes = 2, next = after || null, completed = 0;
       for (const row of rows) {
         const m = publicRecord(ctx, input.scope.dialogId, row);
-        let item = { messageId: m.messageId, createdAt: m.createdAt, sender: m.sender, text: m.text, mediaIds: m.mediaIds, price: m.price, opened: m.opened === 1 };
+        let item = { messageId: m.messageId, createdAt: m.createdAt, sender: m.sender, text: m.text, mediaIds: m.mediaIds, price: m.price, opened: m.opened == null ? null : m.opened === 1 };
         const offset = continuing && m.messageId === after.messageId ? after.textOffset : 0;
         const available = maxBytes - bytes - (items.length ? 1 : 0);
         if (offset || Buffer.byteLength(JSON.stringify(item)) > available) {

@@ -98,6 +98,9 @@ function compactResult(raw) {
     updated: integer(value.updated, 0, 0, 100_000_000),
     duplicates: integer(value.duplicates, 0, 0, 100_000_000),
     skippedHistory: integer(value.skippedHistory, 0, 0, 100_000_000),
+    usageEpoch: clean(value.usageEpoch, 200),
+    usageRevision: clean(value.usageRevision, 20),
+    usageDialogId: clean(value.usageDialogId, 180),
     localMessageCount: value.localMessageCount == null
       ? null
       : integer(value.localMessageCount, 0, 0, 100_000_000),
@@ -410,6 +413,7 @@ async function reclaimOwnedDialogHistoryBatchTx(db, input = {}) {
       creatorId: updatedRun.creatorId,
       generation: integer(updatedRun.generation, 0),
       mode: dialogs[0]?.mode || "initial",
+      forceChildFull: nextContinuation.forceChildFull === true,
       dialogs,
       leaseToken: token,
       leaseRevision,
@@ -579,6 +583,13 @@ async function claimDialogHistoryBatchTx(db, input) {
 
   const creatorId = first.creatorId;
   const generation = integer(completedDiscovery.generation, integer(first.generation, 0));
+  // A queued 268 discovery may predate persistence of forceChildFull.
+  let forceChildFull = completedDiscovery.continuation?.forceChildFull;
+  if (forceChildFull === undefined && completedDiscovery.jobId && db.jobInstance?.findUnique) {
+    const owner = await db.jobInstance.findUnique({ where: { id: completedDiscovery.jobId }, select: { params:true } });
+    forceChildFull = owner?.params?.forceChildFull === true;
+  }
+  forceChildFull = forceChildFull === true;
   const wanted = batchSize(input.batchSize);
   const candidates = await db.dialogScanState.findMany({
     where: {
@@ -663,6 +674,7 @@ async function claimDialogHistoryBatchTx(db, input) {
     leaseRevision: 1,
     leaseUntil: expiresAt.toISOString(),
     mode: claimed[0]?.mode || "initial",
+    forceChildFull,
     dialogs: claimed,
   };
   const updatedRun = await db.dialogScanRun.update({
@@ -688,6 +700,7 @@ async function claimDialogHistoryBatchTx(db, input) {
       creatorId,
       generation,
       mode: claimed[0]?.mode || "initial",
+      forceChildFull,
       dialogs: claimed,
       leaseToken: token,
       leaseRevision: 1,
@@ -856,6 +869,7 @@ async function completeDialogHistoryBatchTx(tx, input) {
       .map((item) => object(item))
       .map((item) => ({
         dialogId: clean(item.dialogId, 180),
+        fanId: clean(item.fanId, 180),
         mode: clean(item.mode, 40)?.toLowerCase() === "incremental" ? "incremental" : "initial",
       }))
       .filter((item) => item.dialogId);
@@ -881,6 +895,7 @@ async function completeDialogHistoryBatchTx(tx, input) {
     let duplicates = 0;
     let skippedHistory = 0;
 
+    const expectedSources = [];
     for (const dialogId of claimedDialogs) {
       const result = results.get(dialogId) || {
         dialogId,
@@ -907,7 +922,7 @@ async function completeDialogHistoryBatchTx(tx, input) {
         completed += 1;
         const itemMode = claimedModeByDialogId.get(dialogId)
           || (String(run.mode).startsWith("incremental") ? "incremental" : "initial");
-        await tx.dialogScanState.updateMany({
+        const completedState = await tx.dialogScanState.updateMany({
           where: { agencyId: run.agencyId, creatorId: run.creatorId, dialogId, activeRunId: run.id },
           data: {
             status: "READY",
@@ -934,6 +949,11 @@ async function completeDialogHistoryBatchTx(tx, input) {
             lastError: null,
           },
         });
+        if (completedState.count === 1) {
+          expectedSources.push({dialogId, fanId: claimedItems.find(item => item.dialogId === dialogId)?.fanId,
+            generation: run.generation, forceFull: continuation.forceChildFull === true,
+            usageEpoch: result.usageEpoch, usageRevision: result.usageRevision, usageDialogId: result.usageDialogId});
+        }
       } else if (result.unavailable === true) {
         unavailable += 1;
         const reason = [result.code || "DIALOG_UNAVAILABLE", result.status ? `HTTP ${result.status}` : null, result.error]
@@ -976,6 +996,7 @@ async function completeDialogHistoryBatchTx(tx, input) {
       }
     }
 
+    await require("./media-coverage-service").expectUsageSources(tx, run, expectedSources);
     const summary = {
       batchId: run.id,
       total: claimedDialogs.length,

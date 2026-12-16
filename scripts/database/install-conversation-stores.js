@@ -1,20 +1,35 @@
 "use strict";
 const { configuration } = require("../../src/services/conversation-storage/databases");
-const { schema, readCatalog, assertCatalog, assertReceipt } = require("../../src/services/conversation-storage/schema-contract");
+const { schema, readCatalog, assertCatalog, installedVersion } = require("../../src/services/conversation-storage/schema-contract");
 const { fail } = require("../../src/services/conversation-storage/common");
 const { PrismaClient } = require("@prisma/client");
 const { annotateFailure, reportFailure, preservePrimaryFailure } = require("./install-diagnostics");
 
 async function inspect(db, domain) {
-  const spec = schema(domain), catalog = await readCatalog(db);
+  return inspectSpec(db, schema(domain));
+}
+async function inspectSpec(db, spec) {
+  const { domain, version } = spec;
+  const catalog = await readCatalog(db);
   const hasReceiptTable = catalog.tables.some((row) => row.name === "conversation_schema_version");
   if (hasReceiptTable) {
     assertCatalog(spec.catalog, catalog, true);
     const rows = await db.$queryRawUnsafe('SELECT domain,version,checksum FROM "public"."conversation_schema_version"');
     if (rows.length) {
-      assertReceipt(rows, spec);
-      assertCatalog(spec.catalog, catalog);
-      return { domain, version: 1, fresh: false };
+      const current = installedVersion(rows, catalog, spec);
+      if (current === version) return { domain, version, fresh: false };
+      // ADD COLUMN ... DEFAULT <constant> must be metadata only. No fallback
+      // to a table rewrite on obsolete PostgreSQL releases.
+      const [access] = await db.$queryRawUnsafe(`SELECT
+        current_setting('server_version_num')::int >= 110000 AS compatible,
+        current_setting('transaction_read_only')='off'
+          AND has_table_privilege('public.conversation_schema_version','UPDATE')
+          AND (SELECT bool_and(pg_has_role(c.relowner, 'USAGE')) FROM pg_class c
+            JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='public'
+            AND c.relname IN ('dialog_archive_message','dialog_archive_day','dialog_archive_scope')) AS allowed`);
+      if (!access.compatible) throw fail("DATABASE_SERVER_INCOMPATIBLE", 503);
+      if (!access.allowed) throw fail("DATABASE_ACCESS_DENIED", 503);
+      return { domain, version, fresh: false, upgradeFrom: current };
     }
   }
   if (catalog.tables.some((row) => row.name !== "conversation_schema_version")) {
@@ -29,31 +44,40 @@ async function inspect(db, domain) {
   if (hasReceiptTable && !(await db.$queryRawUnsafe(
     `SELECT has_table_privilege('public.conversation_schema_version','INSERT') AS allowed`
   ))[0].allowed) throw fail("DATABASE_ACCESS_DENIED", 503);
-  return { domain, version: 1, fresh: true };
+  return { domain, version, fresh: true };
 }
 
 async function install(db, domain) {
   try {
     const spec = schema(domain);
     return await db.$transaction(async (tx) => {
+      await tx.$executeRawUnsafe("SET LOCAL lock_timeout = '3s'");
       await tx.$executeRawUnsafe("SELECT pg_advisory_xact_lock(180001)");
-      const installation = await inspect(tx, domain);
-      if (!installation.fresh) {
-        // Verification is read-only. A known CRLF receipt is retained verbatim
-        // and never authorizes repairing unknown DDL.
-        return installation;
-      }
-      for (const statement of spec.source.replace(/^\s*--.*$/gm, "").split(";").map((value) => value.trim()).filter(Boolean)) {
+      const installation = await inspectSpec(tx, spec);
+      if (!installation.fresh && !installation.upgradeFrom) return installation;
+      const sql = installation.fresh ? spec.source : spec.migration;
+      for (const statement of sql.replace(/^\s*--.*$/gm, "").split(";").map((value) => value.trim()).filter(Boolean)) {
         await tx.$executeRawUnsafe(statement);
       }
-      await tx.$executeRawUnsafe(
-        'INSERT INTO "public"."conversation_schema_version"(domain,version,checksum) VALUES($1,1,$2)',
-        domain, spec.checksum
-      );
-      // A new receipt and all DDL share this transaction. Catalog mismatch or
-      // any SQL failure rolls both back; existing user data is never reset.
-      assertCatalog(spec.catalog, await readCatalog(tx));
-      return { domain, version: 1, fresh: true };
+      if (installation.fresh) {
+        await tx.$executeRawUnsafe(
+          'INSERT INTO "public"."conversation_schema_version"(domain,version,checksum) VALUES($1::text,$2::integer,$3::text)',
+          domain, spec.version, spec.checksum
+        );
+      } else {
+        const changed = await tx.$executeRawUnsafe(
+          `UPDATE "public"."conversation_schema_version" SET version=$2::integer,checksum=$3::text
+           WHERE domain=$1::text AND version=$4::integer AND checksum=ANY($5::text[])`,
+          domain, spec.version, spec.checksum, installation.upgradeFrom, [...spec.previous.checksums]
+        );
+        if (changed !== 1) throw fail("CONVERSATION_MIGRATION_CHECKSUM_MISMATCH", 503);
+      }
+      // The receipt and DDL commit together. Verify both before releasing locks.
+      const rows = await tx.$queryRawUnsafe('SELECT domain,version,checksum FROM "public"."conversation_schema_version"');
+      if (installedVersion(rows, await readCatalog(tx), spec) !== spec.version) {
+        throw fail("CONVERSATION_DATABASE_MIGRATION_REQUIRED", 503);
+      }
+      return installation;
     }, { timeout: 60000, maxWait: 10000 });
   } catch (error) {
     throw annotateFailure(error, { phase: "CONVERSATION_INSTALL", domain });
@@ -95,7 +119,7 @@ async function main({ onDomainComplete } = {}) {
     await inDomain(config, domain, "CONVERSATION_INSTALL", async (db) => {
       const result = await install(db, domain);
       onDomainComplete?.(domain);
-      console.log(`${domain}: schema 1 ${result.fresh ? "installed" : "verified"}`);
+      console.log(`${domain}: schema ${result.version} ${result.fresh ? "installed" : result.upgradeFrom ? "upgraded" : "verified"}`);
     });
   }
 }

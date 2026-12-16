@@ -40,6 +40,12 @@ router.post("/creators/:creatorId/call", async (req, res) => {
     c.text(target, 40);
     c.text(method, 80);
     const ctx = await conversationContext(req, req.params.creatorId, prisma, { target, method });
+    if (target === "changes" && method === "apply") {
+      // Transport age is not part of the durable payload or the command hash.
+      const { observationAgeMs, ageIsContinuous } = req.body;
+      ctx.ageIsContinuous = ageIsContinuous === true && Number.isSafeInteger(observationAgeMs) && observationAgeMs >= 0;
+      ctx.observationAgeMs = ctx.ageIsContinuous ? observationAgeMs : null;
+    }
     if (target === "crmProfiles" && ["getPanelSnapshot", "updateProfile"].includes(method))
       ctx.canViewMoney = await canUsePermission({ member: req.auth.membership, key: "money.view_earnings" });
     c.check(Array.isArray(args), "CONVERSATION_ARGUMENTS_INVALID", 400);

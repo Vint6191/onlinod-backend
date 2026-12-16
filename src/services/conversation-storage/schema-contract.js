@@ -52,15 +52,24 @@ SELECT jsonb_build_object(
     FROM relations c JOIN pg_rewrite r ON r.ev_class=c.oid WHERE r.rulename<>'_RETURN'),'[]'::jsonb)
 ) AS catalog`;
 
-function schema(domain) {
-  if (!domains.has(domain)) throw fail("CONVERSATION_DOMAIN_INVALID", 503);
-  const contract = require("./schema-contract.json").domains[domain];
-  const source = readFileSync(join(__dirname, "sql", `${domain}-v1.sql`), "utf8").replace(/\r\n/g, "\n");
+function sourceSpec(domain, version, source, contract) {
   const checksum = digest(source);
   if (checksum !== contract.sourceChecksum) throw fail("CONVERSATION_MIGRATION_CHECKSUM_MISMATCH", 503);
   // Only the two known platform encodings of these exact SQL bytes are
   // compatible. An unknown historical receipt is never rewritten or adopted.
-  return { domain, source, checksum, checksums: new Set([checksum, digest(source.replace(/\n/g, "\r\n"))]), catalog: contract.catalog };
+  return { domain, version, source, checksum, checksums: new Set([checksum, digest(source.replace(/\n/g, "\r\n"))]), catalog: contract.catalog };
+}
+function schema(domain) {
+  if (!domains.has(domain)) throw fail("CONVERSATION_DOMAIN_INVALID", 503);
+  const read = version => readFileSync(join(__dirname, "sql", domain + "-v" + version + ".sql"), "utf8").replace(/\r\n/g, "\n");
+  const original = sourceSpec(domain, 1, read(1), require("./schema-contract.json").domains[domain]);
+  if (domain === "crm") return original;
+  // The v2 receipt commits to both immutable scripts. A fresh installation
+  // and a verified v1 upgrade therefore have the same receipt and catalog.
+  const migration = read(2);
+  const contract = require("./schema-contract-dialogs-v2.json");
+  if (contract.version !== 2) throw fail("CONVERSATION_MIGRATION_CHECKSUM_MISMATCH", 503);
+  return { ...sourceSpec(domain, 2, original.source + migration, contract), migration, previous: original };
 }
 async function readCatalog(db) {
   return (await db.$queryRawUnsafe(catalogSql))[0].catalog;
@@ -92,17 +101,23 @@ function assertCatalog(expected, actual, onlyVersion = false) {
 }
 function assertReceipt(rows, spec) {
   if (rows.some((row) => row.domain !== spec.domain)) throw fail("CONVERSATION_DATABASES_MUST_BE_SEPARATE", 503);
-  if (rows.length !== 1 || rows[0].version !== 1 || !spec.checksums.has(rows[0].checksum)) {
+  if (rows.length !== 1 || rows[0].version !== spec.version || !spec.checksums.has(rows[0].checksum)) {
     throw fail("CONVERSATION_MIGRATION_CHECKSUM_MISMATCH", 503);
   }
+}
+function installedVersion(rows, catalog, spec) {
+  const installed = spec.previous && rows[0]?.version === spec.previous.version ? spec.previous : spec;
+  assertReceipt(rows, installed);
+  assertCatalog(installed.catalog, catalog);
+  return installed.version;
 }
 async function verify(db, domain) {
   const spec = schema(domain), catalog = await readCatalog(db);
   if (!catalog.tables.some((row) => row.name === "conversation_schema_version")) throw fail("CONVERSATION_DATABASE_MIGRATION_REQUIRED", 503);
   assertCatalog(spec.catalog, catalog, true);
   const rows = await db.$queryRawUnsafe('SELECT domain,version,checksum FROM "public"."conversation_schema_version"');
-  assertReceipt(rows, spec);
-  assertCatalog(spec.catalog, catalog);
-  return { ready: true, version: 1, domain };
+  const version = installedVersion(rows, catalog, spec);
+  if (version !== spec.version) throw fail("CONVERSATION_DATABASE_MIGRATION_REQUIRED", 503);
+  return { ready: true, version, domain };
 }
-module.exports = { schema, readCatalog, assertCatalog, assertReceipt, verify };
+module.exports = { schema, readCatalog, assertCatalog, assertReceipt, installedVersion, verify };

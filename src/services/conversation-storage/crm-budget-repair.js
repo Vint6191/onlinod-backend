@@ -49,7 +49,7 @@ async function repairInvalidBudget({ db, agencyId, platformCreatorId, fanId, exp
     const revision = expectedRevision + 1, profile = { ...row.profile, budgetMin: after.budgetMin, budgetMax: after.budgetMax };
     const fields = { ...row.field_versions, budgetMin: revision, budgetMax: revision };
     const manual = [...new Set([...row.manual_fields, "budgetMin", "budgetMax"])];
-    await c.exec(tx, "UPDATE crm_profile SET profile=$3::jsonb,revision=$4,field_versions=$5::jsonb,manual_fields=$6::jsonb,updated_at=now() WHERE scope_id=$1 AND fan_id=$2", ctx.scopeId, fanId, JSON.stringify(profile), revision, JSON.stringify(fields), JSON.stringify(manual));
+    await c.exec(tx, "UPDATE crm_profile SET profile=$3::jsonb,revision=$4::bigint,field_versions=$5::jsonb,manual_fields=$6::jsonb,updated_at=now() WHERE scope_id=$1::text AND fan_id=$2::text", ctx.scopeId, fanId, JSON.stringify(profile), revision, JSON.stringify(fields), JSON.stringify(manual));
     const result = { ok: true, policyVersion: 1, commandId, fanId, expectedRevision, revision, before, after, reason };
     await repository.touch(ctx, fanId, tx, "budget.repair.reviewed", result);
     return result;
