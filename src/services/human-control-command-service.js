@@ -188,6 +188,7 @@ async function apply(tx, agencyId, userId, member, c, context, deviceId) {
     return { humanReference: {} };
   }
   if (c.action === "media.metadata") {
+    await require("./vault-catalog-authority").lockCatalog(tx, { agencyId, creatorId: c.targetId });
     const row = await tx.creatorMediaAsset.findUnique({
       where: { creatorId_mediaId: { creatorId: c.targetId, mediaId: p.mediaId } },
     });
@@ -202,6 +203,7 @@ async function apply(tx, agencyId, userId, member, c, context, deviceId) {
       creatorId: c.targetId,
       mediaId: p.mediaId,
       input: p.metadata,
+      expectedAssetId: p.expectedAssetId,
       userId,
       db: tx,
     });

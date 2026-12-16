@@ -1,7 +1,7 @@
 "use strict";
 
 const prisma = require("../prisma");
-const { readOwner } = require("./vault-catalog-authority");
+const { readOwner, catalogProof } = require("./vault-catalog-authority");
 const { dbAuthorityNow } = require("./db-time-authority-service");
 
 const DAILY_VAULT_INTELLIGENCE_INTERVAL_MS = 24 * 60 * 60 * 1000;
@@ -69,15 +69,10 @@ async function loadDailyVaultIntelligenceState({ agencyId, creatorId, db = prism
 
   const payload = object(snapshot?.payload);
   const scan = object(payload.scan);
-  const catalogCompletedAt = mostRecent([
-    payload.lastFullScanAt,
-    payload.lastIncrementalScanAt,
-    payload.lastMergeScanAt,
-    clean(scan.status, 40).toUpperCase() === "COMPLETED" ? scan.completedAt : null,
-  ]);
-  const discoveryCompletedAt = latestCompletedDiscovery
-    ? mostRecent([latestCompletedDiscovery.completedAt, latestCompletedDiscovery.updatedAt])
-    : null;
+  // The last exact publication anchors maintenance, even if the latest
+  // attempt was partial. An incremental merge is never a new baseline.
+  const catalogCompletedAt = mostRecent([catalogProof(payload)?.verifiedAt]);
+  const discoveryCompletedAt = mostRecent([latestCompletedDiscovery?.completedAt]);
 
   return {
     snapshot,
@@ -100,7 +95,7 @@ async function loadDailyVaultIntelligenceState({ agencyId, creatorId, db = prism
 // again under the catalog lock before inserting a job, even if a whole
 // cancellation window has elapsed while the caller was suspended.
 function catalogAdmission(state, now, intervalMs) {
-  if (!state.catalogCompletedAt || !state.discoveryCompletedAt) return "baseline_missing";
+  if (![state.catalogCompletedAt, state.discoveryCompletedAt].every(at => timestamp(at) > 0 && timestamp(at) <= now.getTime())) return "baseline_missing";
   if (!isDue(state.catalogCompletedAt, now, intervalMs)) return "fresh";
   if (state.catalogControl.state === "PAUSED") return "catalog_paused";
   if (state.catalogControl.state === "CANCELLED" && !isDue(state.catalogControl.at, now, intervalMs))
@@ -145,7 +140,7 @@ async function ensureDailyVaultIntelligenceCycle({
   // Daily maintenance is deliberately incremental. It must never create the
   // first heavy scan behind the operator's back; both authoritative baselines
   // must exist before automatic maintenance is allowed.
-  if (!state.catalogCompletedAt || !state.discoveryCompletedAt) {
+  if (![state.catalogCompletedAt, state.discoveryCompletedAt].every(at => timestamp(at) > 0 && timestamp(at) <= now.getTime())) {
     return {
       ok: true,
       created: 0,

@@ -24,7 +24,7 @@ const { emitRuntimeDiagnostic, diagnosticError } = require("../services/runtime-
 const router = express.Router();
 
 const JOB_SERVER_CAPABILITIES = Object.freeze({
-  vaultTraversalAuthorityV1: true,
+  vaultTraversalAuthorityV2: true,
   creatorEventDrivenSyncV2: true,
   campaignCausalObservationV1: true,
   campaignServerFanRefreshV1: true,
@@ -133,6 +133,7 @@ const claimSchema = z.object({
   dialogDiscoveryOnly: z.boolean().optional(),
   capabilities: z.object({
     vaultTraversalAuthorityV1: z.boolean().optional().default(false),
+    vaultTraversalAuthorityV2: z.boolean().optional().default(false),
     dialogTargetedReconciliationV1: z.boolean().optional().default(false),
     legacyStorageRetirementV1: z.boolean().optional().default(false),
     campaignCausalObservationV1: z.boolean().optional().default(false),
@@ -156,6 +157,7 @@ const claimSchema = z.object({
 
 const leaseMutationSchema = z.object({
   vaultTraversalAuthorityV1: z.boolean().optional(),
+  vaultTraversalAuthorityV2: z.boolean().optional(),
   deviceId: deviceSchema,
   leaseToken: tokenSchema,
   leaseRevision: leaseRevisionSchema,
@@ -258,6 +260,7 @@ router.post("/:id/lease/renew", async (req, res, next) => {
     const input = leaseMutationSchema.parse(req.body);
     const lease = await renewLease({
       vaultTraversalAuthorityV1: input.vaultTraversalAuthorityV1,
+      vaultTraversalAuthorityV2: input.vaultTraversalAuthorityV2,
       jobId: req.params.id,
       userId: actorUserId(req),
       deviceId: input.deviceId,

@@ -5,6 +5,9 @@ const { randomUUID } = require("node:crypto");
 const { hashCanonicalJson: digest } = require("./realtime-receipt-hash");
 const { runDbTransaction, lockDbAdvisoryXact } = require("./db-transaction-service");
 const { publishMediaResult } = require("./media-entity-change-service");
+const { lockCatalog } = require("./vault-catalog-authority");
+const { touchCatalogWriter } = require("./vault-deletion-authority");
+const { READBACK_VERSION, readbackBinding, validEvidence } = require("./vault-folder-readback");
 const PROTOCOL = "VAULT_PAIR_INTENT_V1", GRANT_MS = 15_000;
 const fail = (code, status = 409) => Object.assign(new Error(code), { code, status });
 const iso = value => new Date(value).toISOString();
@@ -21,7 +24,7 @@ function expectedPairs(values) {
 }
 function envelope(i, extra={}) { return {ok:true,protocol:PROTOCOL,protocolVersion:1,creatorId:i.creatorId,...(i.folderId?{folderId:i.folderId}:{}),...(i.intentId?{intentId:i.intentId}:{}),...extra}; }
 async function now(tx) { return new Date((await tx.$queryRawUnsafe('SELECT clock_timestamp() AS now'))[0].now); }
-async function transaction(i, work, historicalReceipt = false) {
+async function transaction(i, work, { historicalReceipt = false, readOnly = false } = {}) {
   identity(i);
   return runDbTransaction(i.db||require("../prisma"),async tx=>{
     if (!historicalReceipt) {
@@ -29,15 +32,34 @@ async function transaction(i, work, historicalReceipt = false) {
     if(!creator.length)throw fail("CREATOR_NOT_FOUND",404);
     if(i.authorize)await i.authorize(tx);
     }
+    // Serialize with explicit media deletion before taking intent or pair
+    // locks. No provider read or write occurs inside this transaction.
+    if (!readOnly) {
+      await lockCatalog(tx, i);
+      await touchCatalogWriter(tx, i);
+    }
     return work(tx);
   },{timeout:30000,maxWait:10000});
 }
 async function pairLocks(tx,i,ids) {
   for(const mediaId of [...new Set(ids)].sort())await lockDbAdvisoryXact({db:tx,key:JSON.stringify(["vault-folder",i.agencyId,i.creatorId,mediaId,i.folderId])});
 }
+// A client can capture revision zero before the first authority row exists.
+// After deletion, never grant that old snapshot. Materialize a neutral head
+// on both capture and prepare so a subsequent deletion also advances it.
+async function fenceDeletedPairs(tx, i, ids) {
+  await tx.$executeRawUnsafe(`INSERT INTO "VaultFolderPair"
+      ("agencyId","creatorId","mediaId","folderId",revision,present)
+    SELECT "agencyId","creatorId","mediaId",$3::text,1,NULL FROM "VaultAssetDeletion"
+      WHERE "agencyId"=$1::text AND "creatorId"=$2::text AND "mediaId"=ANY($4::text[])
+      ORDER BY "mediaId" ON CONFLICT DO NOTHING`, ...sqlScope(i), i.folderId, ids);
+}
 async function head(tx,i,mediaId,create=false) {
   if(create)await tx.$executeRawUnsafe(`INSERT INTO "VaultFolderPair"("agencyId","creatorId","mediaId","folderId",present)
-    VALUES($1,$2,$3,$4,(SELECT COALESCE("folderIds",'[]'::jsonb) ? $4 FROM "CreatorMediaAsset" WHERE "agencyId"=$1 AND "creatorId"=$2 AND "mediaId"=$3 LIMIT 1)) ON CONFLICT DO NOTHING`,...sqlScope(i),mediaId,i.folderId);
+    VALUES($1,$2,$3,$4,(SELECT CASE
+      WHEN COALESCE("folderIds",'[]'::jsonb) ? $4 THEN true
+      WHEN "folderMembershipKnown" IS DISTINCT FROM false THEN false ELSE NULL END
+      FROM "CreatorMediaAsset" WHERE "agencyId"=$1 AND "creatorId"=$2 AND "mediaId"=$3 LIMIT 1)) ON CONFLICT DO NOTHING`,...sqlScope(i),mediaId,i.folderId);
   return (await tx.$queryRawUnsafe('SELECT * FROM "VaultFolderPair" WHERE "agencyId"=$1 AND "creatorId"=$2 AND "mediaId"=$3 AND "folderId"=$4 FOR UPDATE',...sqlScope(i),mediaId,i.folderId))[0]||null;
 }
 async function intent(tx,i,checkDevice=true) {
@@ -55,7 +77,11 @@ async function project(tx,i,mediaId,present) {
       ELSE COALESCE("folderIds",'[]'::jsonb)-$4::text END,"updatedAt"=clock_timestamp()
     WHERE "agencyId"=$1 AND "creatorId"=$2 AND "mediaId"=$3 RETURNING "folderIds"`,...sqlScope(i),mediaId,i.folderId,present);
   if(rows.length){
-    await tx.$executeRawUnsafe('UPDATE "CreatorMediaAsset" SET "sortingStatus"=CASE WHEN jsonb_array_length("folderIds")>0 THEN \'SORTED\' ELSE \'UNSORTED\' END WHERE "agencyId"=$1 AND "creatorId"=$2 AND "mediaId"=$3',...sqlScope(i),mediaId);
+    await tx.$executeRawUnsafe(`UPDATE "CreatorMediaAsset" SET
+      "folderMembershipKnown"=CASE WHEN jsonb_array_length("folderIds")>0 THEN true ELSE "folderMembershipKnown" END,
+      "sortingStatus"=CASE WHEN jsonb_array_length("folderIds")>0 THEN 'SORTED'
+        WHEN "folderMembershipKnown" IS DISTINCT FROM false THEN 'UNSORTED' ELSE 'UNKNOWN' END
+      WHERE "agencyId"=$1 AND "creatorId"=$2 AND "mediaId"=$3`,...sqlScope(i),mediaId);
     await publishMediaResult({db:tx,agencyId:i.agencyId,creatorId:i.creatorId,kind:"FOLDER_MEMBERSHIP",state:[{mediaId,folderIds:rows[0].folderIds}]});
   }
 }
@@ -65,6 +91,7 @@ async function observation(tx,i,mediaId,revision) {
 async function snapshotFolderPairs(i) {return transaction(i,async tx=>{
   const ids=expectedPairs(i.mediaIds.map(mediaId=>({mediaId,revision:0}))).map(x=>x.mediaId);
   await pairLocks(tx,i,ids);
+  await fenceDeletedPairs(tx,i,ids);
   const pairs=[];
   for(const mediaId of ids){const row=await head(tx,i,mediaId), conflict=row?await observation(tx,i,mediaId,row.revision):null;pairs.push({mediaId,revision:row?.revision||0,present:row?.present??null,blocked:row?.activeIntentId?{intentId:row.activeIntentId,status:"UNKNOWN",reason:"PREVIOUS_MEMBERSHIP_RESULT_UNKNOWN"}:conflict&&!conflict.resolution&&conflict.observedPresent!==row.present?{intentId:`observation:${row.revision}`,status:"UNKNOWN",reason:"CATALOG_OBSERVATION_REQUIRES_READBACK"}:null});}
   return envelope(i,{serverNow:iso(await now(tx)),pairs});
@@ -80,6 +107,7 @@ async function prepareFolderIntent(i) {return transaction(i,async tx=>{
     return envelope(i,{serverNow:iso(await now(tx)),pairs:rows.map(r=>({mediaId:r.mediaId,revision:r.revision,status:r.state,...(r.acknowledgement?{acknowledgement:r.acknowledgement}:{}),...(r.resolution?{resolution:r.resolution}:{}),...(r.grantExpiresAt?{expiresAt:iso(r.grantExpiresAt)}:{})}))});
   }
   await pairLocks(tx,i,expected.map(x=>x.mediaId));
+  await fenceDeletedPairs(tx,i,expected.map(x=>x.mediaId));
   const protectedIds = new Set(i.assertWritable ? await i.assertWritable(tx,expected.map(x=>x.mediaId)) || [] : []);
   const clock=await now(tx);
   const gate=(await tx.$queryRawUnsafe('SELECT * FROM "OfProviderRequestGatePermit" WHERE "permitId"=$1 AND "agencyId"=$2 AND "creatorId"=$3 AND "deviceId"=$4 AND "userId"=$5 AND capability=\'write\' AND "startedAt" IS NULL AND "canceledAt" IS NULL AND "expiresAt">$6',i.gatePermitId||"",i.agencyId,i.creatorId,i.deviceId,i.userId,clock))[0];
@@ -128,7 +156,7 @@ async function settleFolderIntent(i) {return transaction(i,async tx=>{
     pairs.push(ack);
   }
   return envelope(i,{accepted:true,pairs});
-}, true);}
+}, { historicalReceipt: true });}
 async function resolutionContext(tx,i){
   if(i.intentId===`observation:${i.revision}`){
     await pairLocks(tx,i,[i.mediaId]);const current=await head(tx,i,i.mediaId),row=await observation(tx,i,i.mediaId,i.revision),clock=await now(tx);
@@ -145,17 +173,24 @@ async function resolutionContext(tx,i){
 }
 async function fenceFolderReadback(i){return transaction(i,async tx=>{
   const {row,clock,observed}=await resolutionContext(tx,i);if(row.resolution)return envelope(i,{resolved:true,resolution:row.resolution});
+  if(i.readbackVersion!==READBACK_VERSION) throw fail("VAULT_READBACK_VERSION_REQUIRED",426);
   const resolutionFence=randomUUID();
-  if(observed)await tx.$executeRawUnsafe('UPDATE "VaultFolderObservation" SET "resolutionFence"=$6,"resolutionFenceAt"=$7 WHERE "agencyId"=$1 AND "creatorId"=$2 AND "mediaId"=$3 AND "folderId"=$4 AND revision=$5',...sqlScope(i),i.mediaId,i.folderId,i.revision,resolutionFence,clock);
-  else await tx.$executeRawUnsafe('UPDATE "VaultFolderIntentPair" SET "resolutionFence"=$5,"resolutionFenceAt"=$6 WHERE "agencyId"=$1 AND "creatorId"=$2 AND "intentId"=$3 AND "mediaId"=$4',...sqlScope(i),i.intentId,i.mediaId,resolutionFence,clock);
-  return envelope(i,{mediaId:i.mediaId,revision:i.revision,resolutionFence,serverNow:iso(clock)});
+  const binding=readbackBinding(i,resolutionFence);
+  if(observed)await tx.$executeRawUnsafe('UPDATE "VaultFolderObservation" SET "resolutionFence"=$6,"resolutionFenceAt"=$7 WHERE "agencyId"=$1 AND "creatorId"=$2 AND "mediaId"=$3 AND "folderId"=$4 AND revision=$5',...sqlScope(i),i.mediaId,i.folderId,i.revision,binding,clock);
+  else await tx.$executeRawUnsafe('UPDATE "VaultFolderIntentPair" SET "resolutionFence"=$5,"resolutionFenceAt"=$6 WHERE "agencyId"=$1 AND "creatorId"=$2 AND "intentId"=$3 AND "mediaId"=$4',...sqlScope(i),i.intentId,i.mediaId,binding,clock);
+  return envelope(i,{mediaId:i.mediaId,revision:i.revision,resolutionFence,readbackVersion:READBACK_VERSION,serverNow:iso(clock)});
 });}
 async function resolveFolderIntent(i){return transaction(i,async tx=>{
   if(typeof i.present!=="boolean"||!["READBACK","USER"].includes(i.resolution))throw fail("VAULT_RESOLUTION_INVALID",400);
   const {row,clock,observed}=await resolutionContext(tx,i);
   if(row.resolution){if(row.resolution.present!==i.present)throw fail("VAULT_RESOLUTION_CONFLICT");return envelope(i,{accepted:true,...row.resolution});}
-  if(i.resolution==="READBACK"&&(!i.resolutionFence||i.resolutionFence!==row.resolutionFence||!row.resolutionFenceAt))throw fail("VAULT_READBACK_FENCE_REQUIRED");
-  const resolution={mediaId:i.mediaId,revision:i.revision+1,present:i.present,method:i.resolution,resolvedAt:iso(clock),userId:i.userId,deviceId:i.deviceId};
+  if(i.resolution==="READBACK"){
+    if(!i.resolutionFence || !row.resolutionFenceAt || readbackBinding(i,i.resolutionFence)!==row.resolutionFence)
+      throw fail("VAULT_READBACK_FENCE_REQUIRED");
+    if(!validEvidence(i))throw fail("VAULT_READBACK_EVIDENCE_INVALID",400);
+  } else if(i.evidence!==undefined || i.resolutionFence!==undefined)throw fail("VAULT_RESOLUTION_INVALID",400);
+  const resolution={mediaId:i.mediaId,revision:i.revision+1,present:i.present,method:i.resolution,resolvedAt:iso(clock),userId:i.userId,deviceId:i.deviceId,
+    ...(i.resolution==="READBACK"?{evidence:i.evidence}:{})};
   await tx.$executeRawUnsafe('UPDATE "VaultFolderPair" SET revision=revision+1,present=$5,"activeIntentId"=NULL,"updatedAt"=clock_timestamp() WHERE "agencyId"=$1 AND "creatorId"=$2 AND "mediaId"=$3 AND "folderId"=$4',...sqlScope(i),i.mediaId,i.folderId,i.present);
   if(observed)await tx.$executeRawUnsafe('UPDATE "VaultFolderObservation" SET resolution=$6::jsonb WHERE "agencyId"=$1 AND "creatorId"=$2 AND "mediaId"=$3 AND "folderId"=$4 AND revision=$5',...sqlScope(i),i.mediaId,i.folderId,i.revision,JSON.stringify(resolution));
   else await tx.$executeRawUnsafe('UPDATE "VaultFolderIntentPair" SET state=\'RESOLVED\',resolution=$5::jsonb,"updatedAt"=clock_timestamp() WHERE "agencyId"=$1 AND "creatorId"=$2 AND "intentId"=$3 AND "mediaId"=$4',...sqlScope(i),i.intentId,i.mediaId,JSON.stringify(resolution));
@@ -178,5 +213,5 @@ async function listBlockedFolderPairs(i){return transaction(i,async tx=>{
     SELECT * FROM waiting WHERE $3::text IS NULL OR ("mediaId","folderId")>($3::text,$4::text) ORDER BY "mediaId","folderId" LIMIT 501`,...sqlScope(i),cursor?.[0]||null,cursor?.[1]||null);
   const hasMore=rows.length>500,pairs=rows.slice(0,500),last=pairs[pairs.length-1];
   return envelope(i,{serverNow:iso(await now(tx)),pairs:pairs.map(x=>({...x,creatorId:i.creatorId,status:"UNKNOWN"})),nextCursor:hasMore?Buffer.from(JSON.stringify([last.mediaId,last.folderId])).toString("base64url"):null});
-});}
+}, { readOnly: true });}
 module.exports={PROTOCOL,GRANT_MS,snapshotFolderPairs,prepareFolderIntent,settleFolderIntent,fenceFolderReadback,resolveFolderIntent,listBlockedFolderPairs};

@@ -94,3 +94,21 @@ async function writeDecision(db, input, previous, { status, generation, jobId })
 }
 
 module.exports = { lockCatalog, catalogIdentity, readOwner, ownsCatalog, sameGeneration, writeDecision, legacyIdentity, conflict };
+
+// Historical proof is kept across an unsuccessful refresh for diagnostics
+// and daily planning. Only currentProof may be used for negative answers.
+function catalogProof(snapshot) {
+  const p = (snapshot?.payload ?? snapshot)?.catalogProof;
+  return p?.version === 2 && p.sourceKind === "MESSAGES" &&
+    [p.generation, p.jobId, p.messagesFolderId].every(s => typeof s === "string" && s.trim() && s.length <= 240) &&
+    Number.isSafeInteger(p.count) && p.count >= 0 &&
+    typeof p.verifiedAt === "string" && Date.parse(p.verifiedAt) > 0 ? p : null;
+}
+function currentProof(snapshot) {
+  const payload = snapshot?.payload ?? snapshot;
+  const proof = catalogProof(payload);
+  return proof && payload.scan?.catalogVerified === true && payload.scan.status === "COMPLETED" &&
+    payload.messagesFolderId === proof.messagesFolderId && payload.lastFullScanAt === proof.verifiedAt ? proof : null;
+}
+module.exports.catalogProof = catalogProof;
+module.exports.currentProof = currentProof;

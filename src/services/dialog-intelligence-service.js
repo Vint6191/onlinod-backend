@@ -1381,12 +1381,18 @@ function markerChanged(state, row) {
   return null;
 }
 
-function discoveryPlanDecision(state, row, { childMode, forceChildFull }) {
+function discoveryPlanDecision(state, row, { childMode, forceChildFull, generation }) {
   if (!state) {
     return { shouldPlan: true, scanMode: 'initial', nextStatus: 'PLANNED', reason: 'new_dialog' };
   }
   const currentStatus = clean(state.status, 40).toUpperCase();
   const initialComplete = state.initialScanComplete === true;
+  // Provider closure and an exhausted retry budget belong to one plan.
+  // A new discovery may observe a reopened chat with an unchanged head.
+  if (state.dialogRetryState?.attempts > 0 && state.dialogRetryState.generation !== generation) {
+    return { shouldPlan: true, scanMode: forceChildFull || !initialComplete ? 'initial' : 'incremental',
+      nextStatus: 'PLANNED', reason: 'recheck_availability' };
+  }
   if (childMode === 'initial') {
     const shouldPlan = forceChildFull || !initialComplete;
     return {
@@ -1482,6 +1488,7 @@ async function applyDialogDiscoveryChunk({ db, job, deviceId, chunkResult }) {
         status: true,
         scanMode: true,
         initialScanComplete: true,
+        dialogRetryState: true,
         newestMessageId: true,
         newestMessageAt: true,
         confirmedWatermarkMessageId: true,
@@ -1501,7 +1508,7 @@ async function applyDialogDiscoveryChunk({ db, job, deviceId, chunkResult }) {
 
     for (const row of discoveryRows) {
       const existingState = existingById.get(row.dialogId);
-      const decision = discoveryPlanDecision(existingState, row, { childMode, forceChildFull });
+      const decision = discoveryPlanDecision(existingState, row, { childMode, forceChildFull, generation });
       const marker = discoveryMarker(row);
       if (decision.shouldPlan) planned += 1;
       else if (decision.nextStatus === 'UNAVAILABLE') unavailableUnchanged += 1;
@@ -1601,7 +1608,7 @@ async function applyDialogDiscoveryChunk({ db, job, deviceId, chunkResult }) {
       const existingState = await db.dialogScanState.findUnique({
         where: { creatorId_dialogId: { creatorId: job.creatorId, dialogId: row.dialogId } },
       });
-      const decision = discoveryPlanDecision(existingState, row, { childMode, forceChildFull });
+      const decision = discoveryPlanDecision(existingState, row, { childMode, forceChildFull, generation });
       const marker = discoveryMarker(row);
       const resetCounters = forceChildFull || decision.scanMode === 'initial';
       await db.dialogScanState.upsert({

@@ -195,6 +195,7 @@ router.put("/:creatorId/usage-sources/current-authorized", putCurrentAuthorizedU
 router.put("/:creatorId/usage-sources", putCurrentAuthorizedUsageSources);
 
 const pairAuthority = require("../services/vault-folder-pair-authority-service");
+const { READBACK_VERSION, evidenceSchema } = require("../services/vault-folder-readback");
 const pairId = z.string().min(1).max(240);
 const pairBase = z.object({ protocol: z.literal(pairAuthority.PROTOCOL), deviceId: pairId, submissionId: pairId.optional() });
 const pairIdentity = pairBase.extend({ intentId: pairId, folderId: pairId });
@@ -203,7 +204,7 @@ const pairSnapshot = pairBase.extend({ folderId: pairId, mediaIds: z.array(pairI
 const pairPrepare = pairIdentity.extend({ action: z.enum(["add", "remove"]), expected: z.array(pairRevision).min(1).max(5000), gatePermitId: pairId }).strict();
 const pairSettle = pairIdentity.extend({ results: z.array(pairRevision.extend({ outcome: z.enum(["APPLIED", "UNKNOWN", "UNUSED"]), receipt: z.record(z.unknown()).optional() }).strict()).min(1).max(5000) }).strict();
 const pairResolutionIdentity = pairIdentity.extend({ mediaId: pairId, revision: z.number().int().min(0) });
-const pairResolve = pairResolutionIdentity.extend({ resolution: z.enum(["READBACK", "USER"]), present: z.boolean(), resolutionFence: pairId.optional() }).strict();
+const pairResolve = pairResolutionIdentity.extend({ resolution: z.enum(["READBACK", "USER"]), present: z.boolean(), resolutionFence: pairId.optional(), evidence: evidenceSchema.optional() }).strict();
 function pairRoute(suffix, schema, operation) {
   router.post(`/:creatorId/folders/authority-v1/${suffix}`, async (req, res) => {
     try {
@@ -237,7 +238,7 @@ function pairRoute(suffix, schema, operation) {
 pairRoute("snapshot", pairSnapshot, pairAuthority.snapshotFolderPairs);
 pairRoute("prepare", pairPrepare, pairAuthority.prepareFolderIntent);
 pairRoute("settle", pairSettle, pairAuthority.settleFolderIntent);
-pairRoute("resolution-fence", pairResolutionIdentity.strict(), pairAuthority.fenceFolderReadback);
+pairRoute("resolution-fence", pairResolutionIdentity.extend({ readbackVersion: z.literal(READBACK_VERSION).optional() }).strict(), pairAuthority.fenceFolderReadback);
 pairRoute("resolve", pairResolve, pairAuthority.resolveFolderIntent);
 pairRoute("blocked", pairBase.extend({cursor:z.string().max(2000).optional()}).strict(), pairAuthority.listBlockedFolderPairs);
 

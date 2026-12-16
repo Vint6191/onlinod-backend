@@ -561,7 +561,7 @@ test("one completion report closes the whole batch and is idempotent", async () 
     results: [
       { dialogId: "dialog-01", ok: true, pages: 4, messages: 120, inserted: 120, newestMessageId: "message-120", newestMessageAt: "2026-07-22T12:00:00.000Z" },
       { dialogId: "dialog-02", ok: false, retryable: true, error: "HTTP_429" },
-      { dialogId: "dialog-03", ok: false, retryable: false, unavailable: true, code: "DIALOG_UNAVAILABLE", status: 403, error: "geo blocked" },
+      { dialogId: "dialog-03", ok: false, retryable: false, unavailable: true, code: "DIALOG_UNAVAILABLE_ACCESS_CLOSED", status: 403, error: "geo blocked", localMessageCount: 0 },
       { dialogId: "dialog-04", ok: false, retryable: false, code: "INVALID_SCAN_WORK", error: "bad payload" },
     ],
   };
@@ -579,7 +579,7 @@ test("one completion report closes the whole batch and is idempotent", async () 
   assert.equal(db._states.get("dialog-01").confirmedWatermarkAt.toISOString(), "2026-07-22T12:00:00.000Z");
   assert.equal(db._states.get("dialog-02").status, "PLANNED");
   assert.equal(db._states.get("dialog-03").status, "UNAVAILABLE");
-  assert.match(db._states.get("dialog-03").lastError, /DIALOG_UNAVAILABLE.*HTTP 403.*geo blocked/);
+  assert.equal(db._states.get("dialog-03").lastError, "DIALOG_TERMINAL:ACCESS_CLOSED");
   assert.equal(db._states.get("dialog-04").status, "FAILED");
   assert.equal(db._runs.get(claim.batch.id).status, "COMPLETED");
   assert.equal(db._runs.get(claim.batch.id).progress.skipped, 1);
@@ -900,7 +900,7 @@ test("a discovery that starts during the mutable state check keeps realtime wate
   assert.equal(fence.recoveryRunId, "manual-generation-11");
 });
 
-test("terminal phantom dialog results are resolved as unavailable instead of failing the creator scan", async () => {
+test("VS-04 a missing target ID needs a bounded retry", async () => {
   const db = createDb();
   seedPlanned(db, 1);
   seedCompletedDiscovery(db);
@@ -923,13 +923,15 @@ test("terminal phantom dialog results are resolved as unavailable instead of fai
   });
 
   assert.equal(completed.failed, 0);
-  assert.equal(completed.unavailable, 1);
-  assert.equal(db._states.get("dialog-01").status, "UNAVAILABLE");
+  // VS-04: a phantom ID or a free-form error is inconclusive.
+  assert.equal(completed.unavailable, 0);
+  assert.equal(completed.replanned, 1);
+  assert.equal(db._states.get("dialog-01").status, "PLANNED");
   assert.equal(db._runs.get(claim.batch.id).lastError, null);
 });
 
 
-test("OnlyFans User not found result is resolved as unavailable", async () => {
+test("VS-04 User not found text alone does not prove closure", async () => {
   const db = createDb();
   seedPlanned(db, 1);
   seedCompletedDiscovery(db);
@@ -952,12 +954,14 @@ test("OnlyFans User not found result is resolved as unavailable", async () => {
   });
 
   assert.equal(completed.failed, 0);
-  assert.equal(completed.unavailable, 1);
-  assert.equal(db._states.get("dialog-01").status, "UNAVAILABLE");
+  // VS-04: a phantom ID or a free-form error is inconclusive.
+  assert.equal(completed.unavailable, 0);
+  assert.equal(completed.replanned, 1);
+  assert.equal(db._states.get("dialog-01").status, "PLANNED");
   assert.equal(db._runs.get(claim.batch.id).lastError, null);
 });
 
-test("terminal phantom machine code in error text is also resolved as unavailable", async () => {
+test("VS-04 an error containing a machine code does not prove closure", async () => {
   const db = createDb();
   seedPlanned(db, 1);
   seedCompletedDiscovery(db);
@@ -979,8 +983,10 @@ test("terminal phantom machine code in error text is also resolved as unavailabl
   });
 
   assert.equal(completed.failed, 0);
-  assert.equal(completed.unavailable, 1);
-  assert.equal(db._states.get("dialog-01").status, "UNAVAILABLE");
+  // VS-04: a phantom ID or a free-form error is inconclusive.
+  assert.equal(completed.unavailable, 0);
+  assert.equal(completed.replanned, 1);
+  assert.equal(db._states.get("dialog-01").status, "PLANNED");
   assert.equal(db._runs.get(claim.batch.id).lastError, null);
 });
 
@@ -1169,3 +1175,45 @@ test("Audit16 batch continuation rejects creator access revoked after claim", as
   );
 });
 
+
+async function reportUnavailable275(db, result) {
+  const actor = { agencyId: "agency-1", deviceId: "device-a" };
+  const { batch } = await claimDialogHistoryBatchTx(db, {
+    ...actor, creatorIds: ["creator-1"], batchSize: 1,
+  });
+  assert.ok(batch);
+  const input = { ...actor, batchId: batch.id, leaseToken: batch.leaseToken,
+    results: [{ dialogId: "dialog-01", ok: false, ...result }] };
+  await completeDialogHistoryBatchTx(db, input);
+  await completeDialogHistoryBatchTx(db, input);
+  return db._states.get("dialog-01");
+}
+for (const reason of ["FAN_DELETED", "FAN_BLOCKED", "ACCESS_CLOSED"]) {
+  test("VS-04 only explicit provider closure qualifies for the exception " + reason, async () => {
+    const db = createDb();
+    seedPlanned(db, 1);
+    seedCompletedDiscovery(db);
+    const row = await reportUnavailable275(db, { status: 403, retryable: false, unavailable: true, localMessageCount: 0, code: "DIALOG_UNAVAILABLE_" + reason });
+    assert.equal(row.status, "UNAVAILABLE");
+    assert.equal(row.lastError, "DIALOG_TERMINAL:" + reason);
+    assert.equal(row.dialogRetryState.terminal, reason);
+    assert.equal(row.dialogRetryState.generation, row.generation);
+    assert.notEqual(row.initialScanComplete, true);
+  });
+}
+for (const [status, code] of [[429,"DIALOG_UNAVAILABLE_FAN_DELETED"], [403,"DIALOG_UNAVAILABLE"], [0,"NETWORK_ERROR"]]) {
+  test("VS-04 temporary result has finite retries, replay costs nothing HTTP " + status, async () => {
+    const db = createDb();
+    seedPlanned(db, 1);
+    seedCompletedDiscovery(db);
+    for (const attempts of [1, 2, 3]) {
+      const row = await reportUnavailable275(db, { status, retryable: !status, unavailable: true, code });
+      assert.equal(row.status, attempts < 3 ? "PLANNED" : "FAILED");
+      assert.equal(row.dialogRetryState.attempts, attempts);
+      if (attempts < 3) {
+        assert.ok(row.dialogRetryState.nextAtMs > Date.now() + (attempts === 1 ? 29000 : 119000));
+        row.dialogRetryState.nextAtMs = 0;
+      } else assert.match(row.lastError, /^DIALOG_TEMPORARY_EXHAUSTED:/);
+    }
+  });
+}

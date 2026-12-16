@@ -79,6 +79,7 @@ function normalizeUsageFactSource(input) {
           || !Number.isSafeInteger(fact.revenueCents) || fact.revenueCents < 0 || fact.revenueCents > 2_000_000_000
           || (!fact.soldCount && fact.revenueCents !== 0))
       || fact.uniqueBuyers !== fact.soldCount
+      || (fact.sentAt !== undefined && (!extended || timestamp(fact.sentAt) !== fact.sentAt || !(Date.parse(fact.sentAt) > 0)))
       || (fact.soldCount ? !timestamp(fact.lastSoldAt) : fact.lastSoldAt !== null)) fail("MEDIA_USAGE_FACT_INVALID", sourceKey, "fact contribution");
     const next = [fact.messageId, fact.mediaId];
     if (prior && compareKey(prior, next) >= 0) fail("MEDIA_USAGE_FACT_INVALID", sourceKey, "fact keyset order");
@@ -95,6 +96,7 @@ function normalizeUsageFactSource(input) {
     }
     if (fact.purchaseEvidence !== undefined && !["PROVIDER","CANONICAL","NONE"].includes(fact.purchaseEvidence)) fail("MEDIA_USAGE_FACT_INVALID", sourceKey, "purchase evidence");
     return { messageId: fact.messageId, mediaId: fact.mediaId, ...counters(fact),
+      ...(fact.sentAt ? { sentAt: fact.sentAt } : {}),
       ...(extended ? { priceCents: fact.priceCents, providerOpened: fact.providerOpened,
         observationEpoch: fact.observationEpoch, observationRevision: fact.observationRevision,
         purchaseConflict: fact.purchaseConflict === true,
@@ -360,7 +362,8 @@ async function mergeUsageFactSourceTx(tx, { agencyId, creatorId, source }) {
   }
   if (extended && run.current) {
     const complete = terminal && (!legacy || activate);
-    run.coverage.latest = { ...source.coverage, capturedAt: source.capturedAt.toISOString(), complete };
+    run.coverage.latest = { ...source.coverage, capturedAt: source.capturedAt.toISOString(), complete,
+      delivered: source.factPage.done && (!legacy || activate) };
     run.coverage.unknownMessageCount = Math.max(source.coverage.unknownCount, run.receipt.unknownMessages);
     run.coverage.unknownReason = run.receipt.unknownReason
       || (run.coverage.unknownMessageCount ? "MESSAGE_EVIDENCE_INCOMPLETE" : null);

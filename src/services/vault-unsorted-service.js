@@ -28,18 +28,6 @@ function integer(value, fallback = 0, min = 0, max = Number.MAX_SAFE_INTEGER) {
   if (!Number.isFinite(parsed)) return fallback;
   return Math.max(min, Math.min(max, Math.floor(parsed)));
 }
-function uniqueStrings(values, limit = 100_000) {
-  const out = [];
-  const seen = new Set();
-  for (const value of Array.isArray(values) ? values : []) {
-    const id = clean(value, 240);
-    if (!id || seen.has(id)) continue;
-    seen.add(id);
-    out.push(id);
-    if (out.length >= limit) break;
-  }
-  return out;
-}
 function iso(value) {
   if (!value) return null;
   const date = value instanceof Date ? value : new Date(value);
@@ -56,11 +44,12 @@ function normalizeStatus(value) {
 function snapshotPayload(snapshot, patch = {}) {
   const payload = object(snapshot?.payload);
   const scan = object(payload.scan);
+  const catalogProof = patch.catalogProof ?? authority.catalogProof(snapshot);
   return {
-    schema: 3,
+    schema: 3, catalogProof,
     kind: "vault_unsorted_snapshot",
     messagesFolderId: clean(patch.messagesFolderId ?? payload.messagesFolderId, 240),
-    updatedAt: patch.updatedAt || new Date().toISOString(),
+    updatedAt: patch.updatedAt || payload.updatedAt || iso(snapshot?.updatedAt),
     lastFullScanAt: patch.lastFullScanAt === undefined ? (payload.lastFullScanAt || null) : patch.lastFullScanAt,
     lastIncrementalScanAt: patch.lastIncrementalScanAt === undefined ? (payload.lastIncrementalScanAt || null) : patch.lastIncrementalScanAt,
     lastMergeScanAt: patch.lastMergeScanAt === undefined ? (payload.lastMergeScanAt || null) : patch.lastMergeScanAt,
@@ -71,14 +60,16 @@ function snapshotPayload(snapshot, patch = {}) {
       pages: integer(patch.pages ?? scan.pages),
       scanned: integer(patch.scanned ?? scan.scanned),
       knownStreak: integer(patch.knownStreak ?? scan.knownStreak),
-      expectedCount: integer(patch.expectedCount ?? scan.expectedCount),
+      countKnown: (patch.countKnown ?? scan.countKnown) === true,
+      expectedCount: (patch.countKnown ?? scan.countKnown) === true ? integer(patch.expectedCount ?? scan.expectedCount) : null,
       published: patch.published === undefined ? (scan.published !== false) : patch.published === true,
       publicationMode: ["exact", "merge"].includes(clean(patch.publicationMode ?? scan.publicationMode, 20))
         ? clean(patch.publicationMode ?? scan.publicationMode, 20)
         : null,
-      catalogVerified: patch.catalogVerified === undefined
-        ? (scan.catalogVerified === undefined ? Boolean(payload.lastFullScanAt) : scan.catalogVerified === true)
-        : patch.catalogVerified === true,
+      catalogVerified: Boolean(catalogProof && (patch.catalogVerified ?? scan.catalogVerified) === true &&
+        normalizeStatus(patch.scanStatus ?? scan.status) === "COMPLETED" &&
+        (patch.lastFullScanAt ?? payload.lastFullScanAt) === catalogProof.verifiedAt &&
+        (patch.messagesFolderId ?? payload.messagesFolderId) === catalogProof.messagesFolderId),
       warning: patch.warning === undefined ? (scan.warning || null) : patch.warning,
       startedAt: patch.startedAt === undefined ? (scan.startedAt || null) : patch.startedAt,
       completedAt: patch.completedAt === undefined ? (scan.completedAt || null) : patch.completedAt,
@@ -116,6 +107,7 @@ function publicSnapshot(snapshot) {
     lastFullScanAt: payload.lastFullScanAt || null,
     lastIncrementalScanAt: payload.lastIncrementalScanAt || null,
     lastMergeScanAt: payload.lastMergeScanAt || null,
+    catalogProof: payload.catalogProof,
     scan: payload.scan,
   };
 }
@@ -126,18 +118,28 @@ async function loadActiveJob(db, creatorId) {
   });
 }
 async function counts(db, agencyId, creatorId) {
-  const [itemsCount, unsortedCount] = await Promise.all([
+  if (typeof db.$queryRawUnsafe === "function") {
+    const [row] = await db.$queryRawUnsafe(`SELECT COUNT(*)::integer AS "itemsCount",
+      COUNT(*) FILTER (WHERE "sortingStatus"='UNSORTED' AND "folderMembershipKnown" IS DISTINCT FROM false)::integer AS "unsortedCount",
+      COUNT(*) FILTER (WHERE "sortingStatus"='SORTED')::integer AS "sortedCount"
+      FROM "CreatorMediaAsset" WHERE "agencyId"=$1::text AND "creatorId"=$2::text AND "catalogActive"`,agencyId,creatorId);
+    return row;
+  }
+  const [itemsCount, unsortedCount, sortedCount] = await Promise.all([
     db.creatorMediaAsset.count({ where: { agencyId, creatorId, catalogActive: true } }),
-    db.creatorMediaAsset.count({ where: { agencyId, creatorId, catalogActive: true, sortingStatus: "UNSORTED" } }),
+    db.creatorMediaAsset.count({ where: { agencyId, creatorId, catalogActive: true, sortingStatus: "UNSORTED",
+      OR: [{ folderMembershipKnown: true }, { folderMembershipKnown: null }] } }),
+    db.creatorMediaAsset.count({ where: { agencyId, creatorId, catalogActive: true, sortingStatus: "SORTED" } }),
   ]);
-  return { itemsCount, unsortedCount, sortedCount: Math.max(0, itemsCount - unsortedCount) };
+  return { itemsCount, unsortedCount, sortedCount };
 }
 async function updateSnapshot(db, { agencyId, creatorId, userId = null, patch = {}, countOverride = null }) {
   const current = await db.vaultUnsortedSnapshot.findUnique({
     where: { agencyId_creatorId: { agencyId, creatorId } },
   });
   const nextCounts = countOverride || await counts(db, agencyId, creatorId);
-  const payload = snapshotPayload(current, patch);
+  const capturedAt = await dbAuthorityNow({ db, fallbackNow: new Date() });
+  const payload = snapshotPayload(current, { ...patch, updatedAt: capturedAt.toISOString() });
   if (typeof db.$queryRawUnsafe === "function" && ["COMPLETED", "FAILED"].includes(patch.scanStatus)) {
     const key = { agencyId, creatorId };
     const owner = await authority.readOwner(db, key);
@@ -156,13 +158,13 @@ async function updateSnapshot(db, { agencyId, creatorId, userId = null, patch = 
       payload,
       ...nextCounts,
       updatedByUserId: userId || null,
-      capturedAt: new Date(),
+      capturedAt,
     },
     update: {
       payload,
       ...nextCounts,
       updatedByUserId: userId || undefined,
-      capturedAt: new Date(),
+      capturedAt,
     },
   });
 }
@@ -185,9 +187,10 @@ async function updateRunningSnapshotProgress(db, {
   scanned,
   knownStreak,
   expectedCount,
+  now,
 }) {
   const normalizedMode = normalizeMode(mode);
-  const updatedAt = new Date().toISOString();
+  const updatedAt = now.toISOString();
 
   if (typeof db.$executeRawUnsafe === "function") {
     const recountPublishedCatalog = normalizedMode === "incremental";
@@ -195,7 +198,8 @@ async function updateRunningSnapshotProgress(db, {
       WITH catalog_counts AS (
         SELECT
           COUNT(*)::integer AS "itemsCount",
-          COUNT(*) FILTER (WHERE "sortingStatus" = 'UNSORTED')::integer AS "unsortedCount"
+          COUNT(*) FILTER (WHERE "sortingStatus" = 'UNSORTED' AND "folderMembershipKnown" IS DISTINCT FROM false)::integer AS "unsortedCount",
+          COUNT(*) FILTER (WHERE "sortingStatus" = 'SORTED')::integer AS "sortedCount"
         FROM "CreatorMediaAsset"
         WHERE "agencyId" = $1
           AND "creatorId" = $2
@@ -205,7 +209,7 @@ async function updateRunningSnapshotProgress(db, {
     const countAssignments = recountPublishedCatalog ? `,
         "itemsCount" = catalog_counts."itemsCount",
         "unsortedCount" = catalog_counts."unsortedCount",
-        "sortedCount" = GREATEST(0, catalog_counts."itemsCount" - catalog_counts."unsortedCount")
+        "sortedCount" = catalog_counts."sortedCount"
     ` : "";
     const countFrom = recountPublishedCatalog ? "FROM catalog_counts" : "";
     const updatedRows = await db.$executeRawUnsafe(`
@@ -234,7 +238,8 @@ async function updateRunningSnapshotProgress(db, {
               'pages', $7::integer,
               'scanned', $8::integer,
               'knownStreak', $9::integer,
-              'expectedCount', $10::integer,
+              'expectedCount', $10::bigint,
+              'countKnown', $10::bigint IS NOT NULL,
               'published', false,
               'lastError', NULL
             )
@@ -256,7 +261,7 @@ async function updateRunningSnapshotProgress(db, {
     integer(pages),
     integer(scanned),
     integer(knownStreak),
-    integer(expectedCount),
+    expectedCount == null ? null : integer(expectedCount),
     clean(userId, 240) || null);
     if (Number(updatedRows) > 0) return null;
   }
@@ -275,7 +280,7 @@ async function updateRunningSnapshotProgress(db, {
       pages,
       scanned,
       knownStreak,
-      expectedCount,
+      expectedCount, countKnown: expectedCount != null,
       published: false,
       lastError: null,
     },
@@ -306,11 +311,14 @@ async function reconcileOrphanedSnapshot(db, { agencyId, creatorId, snapshot, ac
   const result = object(job?.result);
   const progress = object(job?.progress);
   const mode = normalizeMode(result.mode || job?.params?.mode || payload.scan.mode);
-  const completedAt = iso(job?.completedAt) || new Date().toISOString();
+  const completedAt = iso(job?.completedAt) || (await dbAuthorityNow({ db, fallbackNow: new Date() })).toISOString();
   let patch;
   if (String(job?.status || "").toUpperCase() === "DONE") {
     const publicationMode = clean(result.publicationMode, 20) === "exact" ? "exact" : "merge";
-    const exactFullPublication = mode === "full" && publicationMode === "exact";
+    const proof = authority.catalogProof(snapshot);
+    const exactFullPublication = mode === "full" && publicationMode === "exact" &&
+      proof?.jobId === jobId && proof.generation === job.params?.catalogGeneration &&
+      payload.messagesFolderId === proof.messagesFolderId && payload.lastFullScanAt === proof.verifiedAt;
     patch = {
       scanStatus: "COMPLETED",
       mode,
@@ -319,11 +327,11 @@ async function reconcileOrphanedSnapshot(db, { agencyId, creatorId, snapshot, ac
       scanned: integer(result.scanned ?? progress.current ?? progress.scanned ?? payload.scan.scanned),
       knownStreak: integer(result.knownStreak ?? progress.knownStreak ?? payload.scan.knownStreak),
       published: true,
-      publicationMode: mode === "full" ? publicationMode : "merge",
-      ...(exactFullPublication ? { catalogVerified: true } : {}),
+      publicationMode: exactFullPublication ? "exact" : "merge",
+      catalogVerified: exactFullPublication,
       warning: clean(result.warning, 2_000) || null,
       completedAt,
-      lastFullScanAt: exactFullPublication ? completedAt : undefined,
+      lastFullScanAt: exactFullPublication ? proof.verifiedAt : undefined,
       lastMergeScanAt: mode === "full" && !exactFullPublication ? completedAt : undefined,
       lastIncrementalScanAt: mode === "incremental" ? completedAt : undefined,
       lastError: null,
@@ -412,7 +420,8 @@ async function listVaultUnsortedMedia({ agencyId, creatorId, offset = 0, limit =
   const mediaType = ["photo", "video", "audio", "gif", "unknown"].includes(clean(type, 20).toLowerCase())
     ? clean(type, 20).toLowerCase()
     : null;
-  const where = { agencyId, creatorId, catalogActive: true, sortingStatus: "UNSORTED", ...(mediaType ? { mediaType } : {}) };
+  const where = { agencyId, creatorId, catalogActive: true, sortingStatus: "UNSORTED",
+    OR: [{ folderMembershipKnown: true }, { folderMembershipKnown: null }], ...(mediaType ? { mediaType } : {}) };
   const { rows, count: total } = await readMediaPage(db, {
     where, orderBy: [{ lastSeenAt: "desc" }, { mediaId: "desc" }], offset: safeOffset, limit: safeLimit,
   });
@@ -453,8 +462,8 @@ async function scheduleVaultUnsortedScan({
 }) {
   const area = { agencyId, creatorId };
   return withCatalog(db, area, async tx => {
-    const owner = await authority.catalogIdentity(tx, area);
-    const now = await dbAuthorityNow({ db: tx });
+    let owner = await authority.catalogIdentity(tx, area);
+    let now = await dbAuthorityNow({ db: tx });
     const daily = require("./vault-intelligence-daily-service");
     if (dailyObservation || source === daily.DAILY_VAULT_INTELLIGENCE_SOURCE) {
       const reason = await daily.revalidateDailyCatalog({ ...area, db: tx, now, observation: dailyObservation });
@@ -467,22 +476,29 @@ async function scheduleVaultUnsortedScan({
     const existing = await tx.vaultUnsortedSnapshot.findUnique({ where: { agencyId_creatorId: area } });
     if (owner.status === "ACTIVE") {
       const job = await ownerJob(tx, area, owner);
-      if (job && ACTIVE_JOB_STATUSES.includes(job.status)) {
+      if (job && ACTIVE_JOB_STATUSES.includes(job.status) &&
+          job.params?.vaultTraversalAuthorityVersion !== 2 && (!job.leaseUntil || job.leaseUntil <= now)) {
+        // An unleased pre-v2 cursor cannot be resumed as evidence. The terminal
+        // transition and new generation share the catalog lock and commit.
+        await pagesAuthority.failStaging(tx, job, now);
+        owner = await authority.catalogIdentity(tx, area);
+        now = await dbAuthorityNow({ db: tx });
+      } else if (job && ACTIVE_JOB_STATUSES.includes(job.status)) {
         const view = publicJob(job, now), snapshot = publicSnapshot(existing);
         if (snapshot) snapshot.scan.status = view.status;
         return { ok: true, created: false, reason: view.reason || "already_in_flight", status: view.status, job: view, snapshot };
-      }
-      return rejected("OPERATION_VERSION_CONFLICT", "The scan has finished. Refresh its state.");
+      } else return rejected("OPERATION_VERSION_CONFLICT", "The scan has finished. Refresh its state.");
     }
     const normalizedMode = normalizeMode(mode);
     const generation = crypto.randomUUID();
-    const preferredMessagesFolderId = clean(snapshotPayload(existing).messagesFolderId, 240);
+    const deletionRevision = await require("./vault-deletion-authority").deletionRevision(tx, area);
+    const previous = normalizedMode === "incremental" && authority.currentProof(existing);
     const scheduled = await scheduleJobNow({
       db: tx, ...area, now, jobKey: VAULT_UNSORTED_JOB_KEY,
       params: {
         mode: normalizedMode, source: clean(source, 80) || "vault_ui",
-        catalogGeneration: generation, vaultTraversalAuthorityVersion: 1,
-        ...(preferredMessagesFolderId ? { preferredMessagesFolderId } : {}),
+        catalogGeneration: generation, vaultTraversalAuthorityVersion: 2, deletionRevision,
+        catalogStartedAt: now.toISOString(), ...(previous ? { previousCatalog: previous } : {}),
         pageLimit: VAULT_UNSORTED_PAGE_SIZE, listsLimit: VAULT_UNSORTED_LISTS_PAGE_SIZE,
         knownStreakLimit: VAULT_UNSORTED_KNOWN_STREAK, maxPages: VAULT_UNSORTED_MAX_PAGES,
       },
@@ -494,7 +510,7 @@ async function scheduleVaultUnsortedScan({
     await authority.writeDecision(tx, area, owner, { status: "ACTIVE", generation, jobId });
     const snapshot = await updateSnapshot(tx, { ...area, userId, patch: {
       scanStatus: "QUEUED", mode: normalizedMode, jobId, pages: 0, scanned: 0,
-      expectedCount: 0, knownStreak: 0, startedAt: now.toISOString(), completedAt: null,
+      expectedCount: null, countKnown: false, knownStreak: 0, startedAt: now.toISOString(), completedAt: null,
       lastError: null, published: false, warning: null, publicationMode: "",
     } });
     return { ok: true, created: true, reason: scheduled.reason, job: publicJob(scheduled.job, now), snapshot: publicSnapshot(snapshot) };
@@ -536,6 +552,8 @@ async function resumeVaultUnsortedScan({ agencyId, creatorId, userId, db = prism
     const paused = owner.status === "PAUSED" && await ownerJob(tx, area, owner);
     if (!paused || paused.status !== "CANCELLED")
       return rejected("OPERATION_VERSION_CONFLICT", "The displayed pause is no longer current");
+    if (paused.params?.vaultTraversalAuthorityVersion !== 2)
+      return rejected("VAULT_CATALOG_UPGRADE_REQUIRED", "Cancel the old traversal and start a new full scan.");
     if (paused.params?.mode === "full" && !(await pagesAuthority.verifyStaging(tx, paused)).valid)
       return rejected("VAULT_CATALOG_STAGING_INCOMPLETE", "Saved scan data is incomplete. Cancel and start a new full scan.");
     const now = await dbAuthorityNow({ db: tx });
@@ -587,131 +605,19 @@ async function cancelVaultUnsortedScan({ agencyId, creatorId, userId, db = prism
   });
 }
 
-function normalizeChunkItem(value) {
-  const row = object(value);
-  const mediaId = clean(row.mediaId || row.id, 240);
-  if (!mediaId) return null;
-  const mediaType = ["photo", "video", "audio", "gif", "unknown"].includes(clean(row.mediaType || row.type, 20).toLowerCase())
-    ? clean(row.mediaType || row.type, 20).toLowerCase()
-    : "unknown";
-  return {
-    mediaId,
-    status: row.sorted === true || clean(row.status, 30).toUpperCase() === "SORTED" ? "SORTED" : "UNSORTED",
-    mediaType,
-    thumbUrl: clean(row.thumbUrl || row.thumb, 4000) || null,
-    previewUrl: clean(row.previewUrl || row.preview || row.thumbUrl || row.thumb, 4000) || null,
-    fullUrl: clean(row.fullUrl || row.url || row.previewUrl || row.thumbUrl || row.thumb, 4000) || null,
-    duration: integer(row.duration, 0, 0, 24 * 60 * 60),
-    folderIds: uniqueStrings(row.folderIds, 500),
-  };
-}
-
-async function upsertMediaLibraryScanItems(db, { agencyId, creatorId, jobId, mode, items, now }) {
-  if (!items.length) return;
-  const fullScan = mode === "full";
-  // A full generation is written only to staging. The published Media Library
-  // stays byte-for-byte stable until the expected count fence passes in the
-  // completion transaction. Incremental pages can safely update live rows.
-  if (typeof db.$executeRawUnsafe === "function") {
-    const params = [];
-    const rows = items.map((item) => {
-      const values = fullScan
-        ? [
-            crypto.randomUUID(), agencyId, creatorId, item.mediaId, item.status,
-            item.mediaType, item.duration, item.thumbUrl, item.previewUrl, item.fullUrl,
-            JSON.stringify(item.folderIds), now, jobId, now, now,
-          ]
-        : [
-            crypto.randomUUID(), agencyId, creatorId, item.mediaId, true, item.status,
-            item.mediaType, item.duration, item.thumbUrl, item.previewUrl, item.fullUrl,
-            JSON.stringify(item.folderIds), now, jobId, now, now,
-          ];
-      const base = params.length;
-      params.push(...values);
-      const refs = values.map((_, index) => `$${base + index + 1}`);
-      refs[fullScan ? 10 : 11] = `${refs[fullScan ? 10 : 11]}::jsonb`;
-      return `(${refs.join(", ")})`;
-    });
-    const sql = fullScan ? `
-      INSERT INTO "MediaLibraryScanItem" (
-        "id", "agencyId", "creatorId", "mediaId", "sortingStatus", "mediaType",
-        "durationSec", "thumbUrl", "previewUrl", "fullUrl", "folderIds",
-        "seenAt", "jobId", "createdAt", "updatedAt"
-      ) VALUES ${rows.join(", ")}
-      ON CONFLICT ("jobId", "mediaId") DO UPDATE SET
-        "sortingStatus" = EXCLUDED."sortingStatus",
-        "mediaType" = EXCLUDED."mediaType",
-        "durationSec" = EXCLUDED."durationSec",
-        "thumbUrl" = EXCLUDED."thumbUrl",
-        "previewUrl" = EXCLUDED."previewUrl",
-        "fullUrl" = EXCLUDED."fullUrl",
-        "folderIds" = EXCLUDED."folderIds",
-        "seenAt" = EXCLUDED."seenAt",
-        "updatedAt" = EXCLUDED."updatedAt"
-    ` : `
-      INSERT INTO "CreatorMediaAsset" (
-        "id", "agencyId", "creatorId", "mediaId", "catalogActive", "sortingStatus", "mediaType",
-        "durationSec", "thumbUrl", "previewUrl", "fullUrl", "folderIds",
-        "lastSeenAt", "lastSeenJobId", "createdAt", "updatedAt"
-      ) VALUES ${rows.join(", ")}
-      ON CONFLICT ("creatorId", "mediaId") DO UPDATE SET
-        "agencyId" = EXCLUDED."agencyId",
-        "catalogActive" = true,
-        "sortingStatus" = EXCLUDED."sortingStatus",
-        "mediaType" = EXCLUDED."mediaType",
-        "durationSec" = EXCLUDED."durationSec",
-        "thumbUrl" = EXCLUDED."thumbUrl",
-        "previewUrl" = EXCLUDED."previewUrl",
-        "fullUrl" = EXCLUDED."fullUrl",
-        "folderIds" = EXCLUDED."folderIds",
-        "lastSeenAt" = EXCLUDED."lastSeenAt",
-        "lastSeenJobId" = EXCLUDED."lastSeenJobId",
-        "updatedAt" = EXCLUDED."updatedAt"
-    `;
-    await db.$executeRawUnsafe(sql, ...params);
-    return;
-  }
-  for (const item of items) {
-    const data = {
-      agencyId,
-      creatorId,
-      mediaId: item.mediaId,
-      sortingStatus: item.status,
-      mediaType: item.mediaType,
-      durationSec: item.duration,
-      thumbUrl: item.thumbUrl,
-      previewUrl: item.previewUrl,
-      fullUrl: item.fullUrl,
-      folderIds: item.folderIds,
-    };
-    if (fullScan) {
-      await db.mediaLibraryScanItem.upsert({
-        where: { jobId_mediaId: { jobId, mediaId: item.mediaId } },
-        create: { ...data, jobId, seenAt: now },
-        update: { ...data, seenAt: now },
-      });
-    } else {
-      await db.creatorMediaAsset.upsert({
-        where: { creatorId_mediaId: { creatorId, mediaId: item.mediaId } },
-        create: { ...data, catalogActive: true, firstSeenAt: now, lastSeenAt: now, lastSeenJobId: jobId },
-        update: { ...data, catalogActive: true, lastSeenAt: now, lastSeenJobId: jobId },
-      });
-    }
-  }
-}
-
+const catalogItems = require("./vault-catalog-items");
 const pagesAuthority = require("./vault-page-authority");
 
 async function applyVaultUnsortedChunk({ db, job, userId, chunkResult }) {
   if (!job.creatorId || !job.agencyId) throw new Error("Vault Unsorted job is missing creator scope");
   const chunk = object(chunkResult);
-  const cursor = pagesAuthority.cursorOf(job);
+  const cursor = { ...pagesAuthority.cursorOf(job) };
   const mode = normalizeMode(job.params?.mode);
   const area = { agencyId: job.agencyId, creatorId: job.creatorId };
   const now = job.vaultPageNow || await dbAuthorityNow({ db, fallbackNow: new Date() });
-  pagesAuthority.validateSource(cursor, chunk);
+  pagesAuthority.validateSource(cursor, chunk, job);
   if (cursor.phase === "lists") {
-    const transition = pagesAuthority.listTransition(job, cursor, chunk, mode);
+    const transition = pagesAuthority.listTransition(job, cursor, chunk, mode, now);
     if (transition.kind === "vault_unsorted_begin") {
       const next = transition.jobContinuationOverride;
       // A new owner starts with its own empty staging set. Beginning a scan
@@ -720,7 +626,7 @@ async function applyVaultUnsortedChunk({ db, job, userId, chunkResult }) {
         ...area, userId,
         patch: {
           scanStatus: "RUNNING", mode, jobId: job.id, messagesFolderId: next.messagesFolderId,
-          pages: 0, scanned: 0, knownStreak: 0, expectedCount: next.expectedCount,
+          pages: 0, scanned: 0, knownStreak: 0, expectedCount: next.expectedCount, countKnown: next.countKnown,
           published: false, startedAt: now.toISOString(), completedAt: null, lastError: null,
         },
       });
@@ -731,10 +637,10 @@ async function applyVaultUnsortedChunk({ db, job, userId, chunkResult }) {
   const pageLimit = integer(job.params?.pageLimit, VAULT_UNSORTED_PAGE_SIZE, 1, VAULT_UNSORTED_PAGE_SIZE);
   if (!Array.isArray(chunk.items) || chunk.items.length > pageLimit)
     pagesAuthority.invalid("Invalid Vault media page size");
-  const items = chunk.items.map(normalizeChunkItem);
-  if (items.some(item => !item)) pagesAuthority.invalid("Missing Vault media id");
-  const distinct = new Map(items.map(item => [item.mediaId, item]));
-  const ids = [...distinct.keys()];
+  const custom = new Set(cursor.customFolderIds);
+  const items = chunk.items.map(item => catalogItems.normalize(item, custom));
+  const ids = [...new Set(items.map(item => item.mediaId))];
+  let prior = [];
   const knownLimit = integer(job.params?.knownStreakLimit, VAULT_UNSORTED_KNOWN_STREAK, 1, 500);
   const maxPages = integer(job.params?.maxPages, VAULT_UNSORTED_MAX_PAGES, 1, VAULT_UNSORTED_MAX_PAGES);
   let knownStreak = integer(cursor.knownStreak, 0, 0, knownLimit);
@@ -744,113 +650,66 @@ async function applyVaultUnsortedChunk({ db, job, userId, chunkResult }) {
       pagesAuthority.invalid("No proof of saved staging size", "VAULT_CHECKPOINT_INVALID");
     // Only look up ids from this page, never count the whole staging set
     // per page. A missing earlier row remains detectable at publication.
-    const previous = ids.length ? await db.mediaLibraryScanItem.findMany({
-      where: { ...area, jobId: job.id, mediaId: { in: ids } }, select: { mediaId: true },
+    prior = ids.length ? await db.mediaLibraryScanItem.findMany({
+      where: { ...area, jobId: job.id, mediaId: { in: ids } },
     }) : [];
-    stagedCount = cursor.stagedCount + ids.length - previous.length;
+    stagedCount = cursor.stagedCount + ids.length - prior.length;
   } else if (ids.length) {
     const previous = await db.creatorMediaAsset.findMany({
       where: { ...area, catalogActive: true, mediaId: { in: ids } },
-      select: { mediaId: true, lastSeenJobId: true },
+      select: { mediaId: true, lastSeenJobId: true, catalogGeneration: true, updatedAt: true },
     });
+    const baseline = job.params.previousCatalog;
+    if (!baseline || previous.length !== items.length || items.some(item => !item.presentFields.includes("folderIds")) ||
+        previous.some(row => row.catalogGeneration !== baseline.generation || row.lastSeenJobId === job.id ||
+          row.updatedAt >= new Date(job.params.catalogStartedAt))) cursor.changedSet = true;
     const known = new Set(previous.filter(row => row.lastSeenJobId !== job.id).map(row => row.mediaId));
     for (const item of items) knownStreak = known.delete(item.mediaId) ? knownStreak + 1 : 0;
+  }
+  const rows = catalogItems.prepare(items, prior, cursor, job, now);
+  let applied = [];
+  if (mode === "full") await catalogItems.stage(db, rows);
+  else if (rows.length) {
+    const saved = await catalogItems.publish(db, job, now, rows);
+    if (saved.count !== rows.length) cursor.sourceIncomplete = true;
+    const committed = new Set(saved.ids || []);
+    applied = rows.filter(item => committed.has(item.mediaId)).map(item=>item.mediaId);
   }
   const transition = pagesAuthority.mediaTransition({
     cursor, chunk, mode, items, knownStreak, stagedCount, knownLimit, maxPages, pageLimit, now,
   });
   const { pages, scanned } = transition.completionResult || transition.jobContinuationOverride;
-  await upsertMediaLibraryScanItems(db, { ...area, jobId: job.id, mode, items: [...distinct.values()], now });
+  if (mode === "incremental" && transition.completionResult) {
+    const baseline = job.params.previousCatalog;
+    transition.completionResult.sameSet = Boolean(baseline && !cursor.changedSet &&
+      !transition.completionResult.sourceIncomplete && cursor.messagesFolderId === baseline.messagesFolderId &&
+      baseline.count === scanned);
+  }
   await updateRunningSnapshotProgress(db, {
     ...area, userId, mode, jobId: job.id, messagesFolderId: cursor.messagesFolderId,
-    pages, scanned, knownStreak, expectedCount: integer(cursor.expectedCount),
+    pages, scanned, knownStreak, expectedCount: cursor.countKnown ? cursor.expectedCount : null, now,
   });
-  if (mode === "incremental" && items.length) await require("./media-entity-change-service").publishMediaResult({
+  if (mode === "incremental" && applied.length) await require("./media-entity-change-service").publishMediaResult({
     db, ...area, kind: "VAULT_CATALOG_PAGE", entityId: `vault-catalog:${job.creatorId}`,
-    state: { jobId: job.id, pages, items },
+    state: { jobId: job.id, pages, items: applied.map(mediaId => ({ mediaId })) },
   });
   return transition;
 }
 
-async function publishFullGeneration(db, job) {
-  if (typeof db.$executeRawUnsafe === "function") {
-    await db.$executeRawUnsafe(`
-      INSERT INTO "CreatorMediaAsset" (
-        "id", "agencyId", "creatorId", "mediaId", "catalogActive",
-        "sortingStatus", "mediaType", "durationSec", "thumbUrl", "previewUrl",
-        "fullUrl", "folderIds", "firstSeenAt", "lastSeenAt", "lastSeenJobId",
-        "createdAt", "updatedAt"
-      )
-      SELECT
-        stage."id", stage."agencyId", stage."creatorId", stage."mediaId", true,
-        stage."sortingStatus", stage."mediaType", stage."durationSec",
-        stage."thumbUrl", stage."previewUrl", stage."fullUrl", stage."folderIds",
-        stage."seenAt", stage."seenAt", stage."jobId", stage."createdAt", stage."updatedAt"
-      FROM "MediaLibraryScanItem" stage
-      WHERE stage."agencyId" = $1 AND stage."creatorId" = $2 AND stage."jobId" = $3
-      ON CONFLICT ("creatorId", "mediaId") DO UPDATE SET
-        "agencyId" = EXCLUDED."agencyId",
-        "catalogActive" = true,
-        "sortingStatus" = EXCLUDED."sortingStatus",
-        "mediaType" = EXCLUDED."mediaType",
-        "durationSec" = EXCLUDED."durationSec",
-        "thumbUrl" = EXCLUDED."thumbUrl",
-        "previewUrl" = EXCLUDED."previewUrl",
-        "fullUrl" = EXCLUDED."fullUrl",
-        "folderIds" = EXCLUDED."folderIds",
-        "lastSeenAt" = EXCLUDED."lastSeenAt",
-        "lastSeenJobId" = EXCLUDED."lastSeenJobId",
-        "updatedAt" = EXCLUDED."updatedAt"
-    `, job.agencyId, job.creatorId, job.id);
-    await db.mediaLibraryScanItem.deleteMany({ where: { agencyId: job.agencyId, creatorId: job.creatorId, jobId: job.id } });
-    return;
-  }
-
-  const rows = await db.mediaLibraryScanItem.findMany({
-    where: { agencyId: job.agencyId, creatorId: job.creatorId, jobId: job.id },
-    take: 10_000_000,
-  });
-  for (const row of rows) {
-    await db.creatorMediaAsset.upsert({
-      where: { creatorId_mediaId: { creatorId: job.creatorId, mediaId: row.mediaId } },
-      create: {
-        agencyId: job.agencyId,
-        creatorId: job.creatorId,
-        mediaId: row.mediaId,
-        catalogActive: true,
-        sortingStatus: row.sortingStatus,
-        mediaType: row.mediaType,
-        durationSec: row.durationSec,
-        thumbUrl: row.thumbUrl,
-        previewUrl: row.previewUrl,
-        fullUrl: row.fullUrl,
-        folderIds: row.folderIds,
-        firstSeenAt: row.seenAt,
-        lastSeenAt: row.seenAt,
-        lastSeenJobId: job.id,
-      },
-      update: {
-        catalogActive: true,
-        sortingStatus: row.sortingStatus,
-        mediaType: row.mediaType,
-        durationSec: row.durationSec,
-        thumbUrl: row.thumbUrl,
-        previewUrl: row.previewUrl,
-        fullUrl: row.fullUrl,
-        folderIds: row.folderIds,
-        lastSeenAt: row.seenAt,
-        lastSeenJobId: job.id,
-      },
-    });
-  }
-  await db.mediaLibraryScanItem.deleteMany({ where: { agencyId: job.agencyId, creatorId: job.creatorId, jobId: job.id } });
-}
-
 async function applyVaultUnsortedCompletion({ db = prisma, job, userId, result }) {
   if (!job.creatorId || !job.agencyId) throw new Error("Vault Unsorted job is missing creator scope");
-  const payload = object(result);
+  // Terminal HTTP data may be retried after a commit. Always use the
+  // server-owned final checkpoint while holding this generation's lease.
+  const payload = object(job.continuation?.driverPhase === "complete" ? job.continuation.result : result);
   const mode = normalizeMode(job.params?.mode);
-  const expectedMediaCount = integer(payload.expectedMediaCount, 0, 0, 10_000_000);
+  if (job.params?.vaultTraversalAuthorityVersion !== 2 || payload.traversalVersion !== 2 ||
+      payload.catalogGeneration !== job.params.catalogGeneration || !pagesAuthority.validId(payload.messagesFolderId) ||
+      payload.sourceKind !== "MESSAGES" || payload.mode !== mode)
+    pagesAuthority.invalid("Missing v2 completion evidence");
+  const expectedMediaCount = payload.countKnown === true && Number.isSafeInteger(payload.expectedMediaCount) &&
+    payload.expectedMediaCount >= 0 ? payload.expectedMediaCount : null;
+  const now = await dbAuthorityNow({ db, fallbackNow: new Date() });
+  let catalogProof, continuity = false;
   let seenByJob = 0;
   let exactPublication = false;
   let warning = payload.sourceIncomplete === true
@@ -862,13 +721,13 @@ async function applyVaultUnsortedCompletion({ db = prisma, job, userId, result }
     seenByJob = proof.count;
     if (!proof.valid)
       pagesAuthority.invalid("Saved staging does not match the final checkpoint", "VAULT_CATALOG_STAGING_INCOMPLETE");
-    exactPublication = expectedMediaCount > 0
-      && seenByJob >= expectedMediaCount
-      && payload.sourceIncomplete !== true;
+    exactPublication = expectedMediaCount !== null && ["total","types"].includes(payload.countBasis)
+      && seenByJob === expectedMediaCount && payload.confirmedEnd === true
+      && payload.sourceIncomplete === false;
 
     if (!exactPublication) {
       warning = clean(payload.incompleteReason, 2_000)
-        || (expectedMediaCount > 0
+        || (expectedMediaCount !== null
           ? `Messages catalog incomplete: expected ${expectedMediaCount}, received ${seenByJob}; previous catalog rows preserved`
           : `Messages catalog total is unavailable; merged ${seenByJob} observed media without removing previous catalog rows`);
     }
@@ -877,11 +736,26 @@ async function applyVaultUnsortedCompletion({ db = prisma, job, userId, result }
     // replacement. Merge every observed row into the canonical server catalog
     // and preserve all previously discovered ids and user-authored metadata.
     // The only supported destructive path is an explicit media deletion.
-    await publishFullGeneration(db, job);
+    const applied = await catalogItems.publish(db, job, now);
+    if (applied.count !== seenByJob) {
+      exactPublication = false;
+      warning = "Messages catalog changed after the scan started; removed or unverified rows excluded";
+    }
+  } else if (payload.sameSet && !warning) {
+    const area = { agencyId: job.agencyId, creatorId: job.creatorId };
+    const baseline = job.params.previousCatalog;
+    const revision = await require("./vault-deletion-authority").deletionRevision(db, area);
+    continuity = baseline?.generation && revision === job.params.deletionRevision &&
+      baseline.count === expectedMediaCount && baseline.messagesFolderId === payload.messagesFolderId;
   }
+  if (mode === "incremental" && !continuity && !warning) warning = "Catalog continuity unconfirmed; run a full scan";
 
   const nextCounts = await counts(db, job.agencyId, job.creatorId);
-  const completedAt = new Date().toISOString();
+  const completedAt = (await dbAuthorityNow({ db, fallbackNow: now })).toISOString();
+  if (exactPublication) catalogProof = {
+    version: 2, generation: job.params.catalogGeneration, jobId: job.id, sourceKind: "MESSAGES",
+    messagesFolderId: payload.messagesFolderId, count: seenByJob, verifiedAt: completedAt,
+  };
   const snapshot = await updateSnapshot(db, {
     agencyId: job.agencyId,
     creatorId: job.creatorId,
@@ -893,10 +767,11 @@ async function applyVaultUnsortedCompletion({ db = prisma, job, userId, result }
       pages: integer(payload.pages),
       scanned: integer(payload.scanned),
       knownStreak: integer(payload.knownStreak),
-      expectedCount: expectedMediaCount,
+      expectedCount: expectedMediaCount, countKnown: expectedMediaCount !== null,
       published: true,
       publicationMode: mode === "full" ? (exactPublication ? "exact" : "merge") : "merge",
-      ...(mode === "full" || warning ? { catalogVerified: exactPublication } : {}),
+      messagesFolderId: payload.messagesFolderId,
+      catalogProof, catalogVerified: exactPublication || continuity,
       warning,
       completedAt,
       lastFullScanAt: mode === "full" && exactPublication ? completedAt : undefined,
@@ -941,7 +816,8 @@ async function recordVaultUnsortedFailure({ job, error, terminal, db, preserveSt
       mode: job.params?.mode,
       jobId: job.id,
       lastError: clean(error, 2000) || "Vault Unsorted scan failed",
-      completedAt: terminal ? new Date().toISOString() : null,
+      catalogVerified: false,
+      completedAt: terminal ? (await dbAuthorityNow({ db, fallbackNow: new Date() })).toISOString() : null,
     },
   });
   return { type: "vault_unsorted_failure", snapshot: publicSnapshot(snapshot) };

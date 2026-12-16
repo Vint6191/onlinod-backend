@@ -3,8 +3,9 @@ const { mediaRevenueFields } = require("./media-coverage-service");
 const { readMediaSnapshot, exactMediaCount } = require("./media-read-page");
 
 const {
-  getNeverUsedPipelineState,
+  readPipelineInSnapshot,
 } = require("./vault-never-used-service");
+const { coverageFields, windowRows } = require("./vault-usage-coverage");
 const { cleanMediaIds } = require("./media-library-service");
 const { unresolvedPipelineSubmissionWhere } = require("./custom-content-pipeline-authority-service");
 const { resolveCustomMediaProvenance } = require("./custom-media-provenance-authority-service");
@@ -72,17 +73,28 @@ function analyticsBase(mediaId) {
   };
 }
 
-function assetAnalytics(asset, authoritative, rank = null, moneyState) {
+function assetAnalytics(asset, evidence, rank = null, moneyState) {
+  const { pipeline, windowIds } = evidence;
+  const authoritative = pipeline.authoritative;
+  const member = authoritative && asset.catalogGeneration === pipeline.messagesCatalog.catalogProof.generation;
   const mediaId = clean(asset.mediaId);
   const sentCount = integer(asset.sentCount);
   const active = asset.catalogActive === true;
-  const usageState = sentCount > 0
-    ? "USED"
-    : active
-      ? authoritative ? "NEVER_USED" : "PENDING"
-      : authoritative ? "NOT_APPLICABLE" : "UNKNOWN";
+  const inWindow = pipeline.boundary === "window";
+  const negative = member && active && (inWindow ? windowIds.has(mediaId) : sentCount === 0);
+  const usageState = negative
+    ? inWindow
+      ? "NOT_SENT_SINCE"
+      : "NEVER_USED"
+    : sentCount > 0
+      ? "USED"
+      : authoritative
+        ? "NOT_APPLICABLE"
+        : "UNKNOWN";
   return {
     ...analyticsBase(mediaId),
+    ...coverageFields(pipeline),
+    notSentSince: usageState === "NOT_SENT_SINCE",
     sentCount,
     soldCount: integer(asset.soldCount),
     notOpenedCount: integer(asset.notOpenedCount),
@@ -102,8 +114,8 @@ function assetAnalytics(asset, authoritative, rank = null, moneyState) {
   };
 }
 
-function topAsset(asset, authoritative, rank, moneyState) {
-  const analytics = assetAnalytics(asset, authoritative, rank, moneyState);
+function topAsset(asset, evidence, rank, moneyState) {
+  const analytics = assetAnalytics(asset, evidence, rank, moneyState);
   return {
     ...analytics,
     assetId: analytics.mediaId,
@@ -115,68 +127,108 @@ function topAsset(asset, authoritative, rank, moneyState) {
   };
 }
 
-async function getVaultDirectoryIntelligence({ agencyId, creatorId, mediaIds = [], includePipeline = true, moneyAllowed = true, db = null }) {
-  const client = db || require("../prisma");
+async function getVaultDirectoryIntelligence(input) {
+  return readMediaSnapshot(input.db || require("../prisma"), (tx) => readIntelligence({ ...input, tx }));
+}
+
+async function readIntelligence({
+  agencyId,
+  creatorId,
+  mediaIds = [],
+  includePipeline = true,
+  moneyAllowed = true,
+  tx,
+  coverageVersion = 2,
+  coverageRevision,
+}) {
   const cleanCreatorId = clean(creatorId, 100);
-  await requireCreator(client, agencyId, cleanCreatorId);
   const ids = cleanMediaIds(mediaIds, MAX_MEDIA_IDS);
   const activeWhere = { agencyId, creatorId: cleanCreatorId, catalogActive: true };
 
-  const [[catalogCount, usedCount, totals, soldAssets, topRows, assetRows, latestAsset, moneyState], pipelineResult] = await Promise.all([
-    readMediaSnapshot(client, tx => Promise.all([
-      tx.creatorMediaAsset.count({ where: activeWhere }),
-      tx.creatorMediaAsset.count({ where: { ...activeWhere, sentCount: { gt: 0 } } }),
-      tx.creatorMediaAsset.aggregate({
-        where: activeWhere,
-        _sum: { soldCount: true, revenueCents: true, revenueUnknownCount: true },
-        _max: { lastSoldAt: true },
-      }),
-      tx.creatorMediaAsset.count({ where: { ...activeWhere, soldCount: { gt: 0 } } }),
-      tx.creatorMediaAsset.findMany({
-        where: { ...activeWhere, soldCount: { gt: 0 } },
-        orderBy: [...(moneyAllowed ? [{ revenueCents: "desc" }] : []), { soldCount: "desc" }, { lastSoldAt: "desc" }, { mediaId: "asc" }],
-        take: TOP_ASSET_LIMIT,
-      }),
-      ids.length ? tx.creatorMediaAsset.findMany({
-        where: { ...activeWhere, mediaId: { in: ids } },
-        take: ids.length,
-      }) : Promise.resolve([]),
-      tx.creatorMediaAsset.findFirst({
-        where: activeWhere,
-        orderBy: { updatedAt: "desc" },
-        select: { updatedAt: true, usageUpdatedAt: true },
-      }),
-      require("./media-financial-projection-service").financialProjectionState(tx, cleanCreatorId),
-    ])),
-    includePipeline
-      ? getNeverUsedPipelineState({ agencyId, creatorId: cleanCreatorId, db: client })
-      : Promise.resolve({ pipeline: null }),
+  const { pipeline } = await readPipelineInSnapshot({ agencyId, creatorId: cleanCreatorId, db: tx, coverageVersion });
+  if (coverageRevision != null && coverageRevision !== pipeline.coverageRevision)
+    return {
+      ok: false,
+      creatorId: cleanCreatorId,
+      code: "VAULT_COVERAGE_CHANGED",
+      ...coverageFields(pipeline),
+      analytics: [],
+      topAssets: [],
+      pipeline: includePipeline ? pipeline : null,
+    };
+  const [catalogCount, usedCount, totals, soldAssets, topRows, assetRows, latestAsset, moneyState] = await Promise.all([
+    tx.creatorMediaAsset.count({ where: activeWhere }),
+    tx.creatorMediaAsset.count({ where: { ...activeWhere, sentCount: { gt: 0 } } }),
+    tx.creatorMediaAsset.aggregate({
+      where: activeWhere,
+      _sum: { soldCount: true, revenueCents: true, revenueUnknownCount: true },
+      _max: { lastSoldAt: true },
+    }),
+    tx.creatorMediaAsset.count({ where: { ...activeWhere, soldCount: { gt: 0 } } }),
+    tx.creatorMediaAsset.findMany({
+      where: { ...activeWhere, soldCount: { gt: 0 } },
+      orderBy: [
+        ...(moneyAllowed ? [{ revenueCents: "desc" }] : []),
+        { soldCount: "desc" },
+        { lastSoldAt: "desc" },
+        { mediaId: "asc" },
+      ],
+      take: TOP_ASSET_LIMIT,
+    }),
+    ids.length
+      ? tx.creatorMediaAsset.findMany({
+          where: { ...activeWhere, mediaId: { in: ids } },
+          take: ids.length,
+        })
+      : Promise.resolve([]),
+    tx.creatorMediaAsset.findFirst({
+      where: activeWhere,
+      orderBy: { updatedAt: "desc" },
+      select: { updatedAt: true, usageUpdatedAt: true },
+    }),
+    require("./media-financial-projection-service").financialProjectionState(tx, cleanCreatorId),
   ]);
-
-  const pipeline = pipelineResult.pipeline;
-  const authoritative = pipeline?.authoritative === true;
+  const authoritative = pipeline.authoritative;
+  const batchIds = [...new Set([...ids, ...topRows.map((row) => row.mediaId)])];
+  const windowIds = new Set(
+    authoritative && pipeline.boundary === "window" && batchIds.length
+      ? (await windowRows(tx, agencyId, cleanCreatorId, pipeline, { ids: batchIds })).map((r) => r.mediaId)
+      : []
+  );
+  const evidence = { pipeline, windowIds };
   const rankById = new Map(topRows.map((asset, index) => [String(asset.mediaId), index + 1]));
   const assetById = new Map(assetRows.map((asset) => [String(asset.mediaId), asset]));
   const analytics = ids.map((mediaId) => {
     const asset = assetById.get(mediaId);
-    if (asset) return assetAnalytics(asset, authoritative, rankById.get(mediaId) || null, moneyState);
+    if (asset) return assetAnalytics(asset, evidence, rankById.get(mediaId) || null, moneyState);
     return {
       ...analyticsBase(mediaId),
+      ...coverageFields(pipeline),
       usageState: authoritative ? "NOT_APPLICABLE" : "UNKNOWN",
       chatEligibility: authoritative ? "NOT_ELIGIBLE" : "UNKNOWN",
       authoritative,
     };
   });
-  const topAssets = topRows.map((asset, index) => topAsset(asset, authoritative, index + 1, moneyState));
-  const freshnessCandidates = [latestAsset?.updatedAt, latestAsset?.usageUpdatedAt, pipeline?.updatedAt, totals?._max?.lastSoldAt]
-    .map((value) => value ? new Date(value).getTime() : Number.NaN)
+  const topAssets = topRows.map((asset, index) => topAsset(asset, evidence, index + 1, moneyState));
+  const freshnessCandidates = [
+    latestAsset?.updatedAt,
+    latestAsset?.usageUpdatedAt,
+    pipeline?.updatedAt,
+    totals?._max?.lastSoldAt,
+  ]
+    .map((value) => (value ? new Date(value).getTime() : Number.NaN))
     .filter(Number.isFinite);
 
   return {
     ok: true,
     creatorId: cleanCreatorId,
+    ...coverageFields(pipeline),
     summary: {
-      usedMediaCount: usedCount,
+      ...coverageFields(pipeline),
+      usedMediaCount: authoritative ? pipeline.projection.usedCreatorMedia : usedCount,
+      unknownMediaCount: pipeline.projection.unknown,
+      neverUsedCount: authoritative && pipeline.boundary === "end" ? pipeline.projection.neverUsed : null,
+      notSentSinceCount: authoritative && pipeline.boundary === "window" ? pipeline.projection.neverUsed : null,
       protectedMediaCount: catalogCount,
       soldAssets,
       totalSales: exactMediaCount(totals?._sum?.soldCount),
@@ -185,7 +237,7 @@ async function getVaultDirectoryIntelligence({ agencyId, creatorId, mediaIds = [
     },
     analytics,
     topAssets,
-    pipeline,
+    pipeline: includePipeline ? pipeline : null,
     freshness: freshnessCandidates.length ? new Date(Math.max(...freshnessCandidates)).toISOString() : null,
   };
 }

@@ -198,6 +198,12 @@ async function executeManagementCommand({ db, agencyId, userId, actorMember, dev
   // analytics refresh. It can meet a refreshed generation after waiting on
   // that shared fence and must re-evaluate its original revision in a new
   // Serializable attempt, rather than leak a raw write conflict to the UI.
+  // Media commands mutate assets under the catalog lock, never the creator.
+  // The normal live-creator SHARE fence still blocks lifecycle changes. A
+  // stronger lock here would invert the catalog -> asset FK order. Retry
+  // the whole database-only command on a stale scope fence, receipt and
+  // authorization included.
+  const mediaControl = !cancel && ["media.delete", "media.folder", "media.metadata"].includes(c.action);
   const replayablePlanningControl = collectorPlanningControl || (!cancel && c.action === "operation.control"
     && c.payload.family === "subscriber");
   if (
@@ -227,7 +233,7 @@ async function executeManagementCommand({ db, agencyId, userId, actorMember, dev
         throw fail("MANAGEMENT_COMMAND_CONFLICT", "Command ID belongs to a different intent");
       const creatorIds = cancel ? [] : await creatorScope(tx, agencyId, c, prior?.reference);
       if(!cancel) await human.lockPrefix(tx,agencyId,c);
-      if(!cancel && human.has(c) && !collectorPlanningControl) for(const creatorId of creatorIds) await tx.$queryRawUnsafe('SELECT "id" FROM "CreatorAccount" WHERE "id"=$1 AND "agencyId"=$2 FOR UPDATE',creatorId,agencyId);
+      if(!cancel && human.has(c) && !collectorPlanningControl && !mediaControl) for(const creatorId of creatorIds) await tx.$queryRawUnsafe('SELECT "id" FROM "CreatorAccount" WHERE "id"=$1 AND "agencyId"=$2 FOR UPDATE',creatorId,agencyId);
       // Match account setters' User-lock order, including across agencies. No User
       // FOR SHARE -> advisory-lock inversion when the existing setter joins.
       if (!cancel && (c.action === "account.profile" || c.action === "account.avatar")) await lockEligibleAccountUser(tx, userId);
@@ -370,7 +376,7 @@ async function executeManagementCommand({ db, agencyId, userId, actorMember, dev
     // refresh writer fence rejects a stale Serializable snapshot, rerun the
     // complete command, including the original expectedUpdatedAt, permissions,
     // lifecycle checks, audit and receipt. Hints wait for a successful commit.
-    { profile: "SECRET_WRITE", authority: { kind: "MANAGEMENT_COMMAND", agencyId, userId }, maxAttempts: replayablePlanningControl || (!cancel && c.action === "creator.retire") ? 3 : 1 }
+    { profile: "SECRET_WRITE", authority: { kind: "MANAGEMENT_COMMAND", agencyId, userId }, maxAttempts: replayablePlanningControl || mediaControl || (!cancel && c.action === "creator.retire") ? 3 : 1 }
   );
 }
 module.exports = { executeManagementCommand };

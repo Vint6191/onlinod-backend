@@ -699,6 +699,10 @@ async function expireObservedLease(db, candidate, { background = false } = {}) {
     const job = locked;
     if (job.jobKey === "vault_unsorted_scan" && !await vaultOwner.ownsCatalog(tx, job))
       return retireForeignVaultJob(tx, job, currentNow);
+    if (job.jobKey === "vault_unsorted_scan" && !verifiedVaultTraversal(job)) {
+      await require("./vault-page-authority").failStaging(tx, job, currentNow);
+      return true;
+    }
     if (job.jobKey === "fetch_campaigns") await enterCampaignBoundedExecution({ db: tx });
     const completionAccepted = leaseDriverContinuation(job.continuation).driverPhase === "complete";
     // Accepted work no longer consumes provider execution attempts. Its next
@@ -733,7 +737,7 @@ async function claimJob({ userId, deviceId, leaseMs, jobKeys, excludedCreatorIds
   const creatorIds = await scopedCreatorIds({ device, member, now });
   if (!creatorIds.length) return { job: null, reason: "no-creators-visible" };
   let allowedJobKeys = filterClaimableDesktopJobKeys(jobKeys);
-  if (capabilities?.vaultTraversalAuthorityV1 !== true)
+  if (capabilities?.vaultTraversalAuthorityV2 !== true)
     allowedJobKeys = allowedJobKeys.filter(key => key !== "vault_unsorted_scan");
   // Campaign causal-v1 is an explicit wire capability. A Desktop that does not
   // advertise it must never receive fetch_campaigns from a bridge-capable Backend.
@@ -867,9 +871,6 @@ async function claimJob({ userId, deviceId, leaseMs, jobKeys, excludedCreatorIds
           ...(String(candidate.jobKey || "") === "fetch_campaigns" ? { campaignResumablePaginationVersion: 1, campaignFreshnessCoverageVersion: 1, campaignOrderIndependentTraversalVersion: 1, campaignSegmentedFairTraversalVersion: 1, campaignFrontierSchedulingVersion: 1, campaignDirectoryReuseVersion: 1 } : {}),
         },
       } : {}),
-      ...(candidate.jobKey === "vault_unsorted_scan" ? {
-        params: { ...object(candidate.params), vaultTraversalAuthorityVersion: 1 },
-      } : {}),
       ...(reuseContinuation ? { continuation: reuseContinuation } : {}),
     };
     const claimWork = async (db) => {
@@ -910,15 +911,10 @@ async function claimJob({ userId, deviceId, leaseMs, jobKeys, excludedCreatorIds
         await retireForeignVaultJob(db, candidate, claimNow);
         return { __vaultOwnerConflict: true };
       }
-      if (candidate.jobKey === "vault_unsorted_scan" && candidate.params?.mode === "full"
-          && !candidate.params.catalogGeneration && candidate.continuation) {
-        // A pre-upgrade job has no stagedCount. Do not ask a device to
-        // continue a truncated full scan, especially a publication-only lease.
-        const pages = require("./vault-page-authority");
-        if (!(await pages.verifyStaging(db, candidate)).valid) {
-          await pages.failStaging(db, candidate, claimNow);
-          return { __vaultStagingIncomplete: true };
-        }
+      // Never promote staged v1 data by stamping a version at claim time.
+      if (candidate.jobKey === "vault_unsorted_scan" && !verifiedVaultTraversal(candidate)) {
+        await require("./vault-page-authority").failStaging(db, candidate, claimNow);
+        return { __vaultStagingIncomplete: true };
       }
       if (INITIAL_ORDERED_JOB_KEYS.has(candidate.jobKey)) {
         const fresh = await loadInitialCollectionAdmission({ db, creatorIds: [candidate.creatorId], now: claimNow });
@@ -1320,7 +1316,13 @@ async function issueFanObservationToken({ jobId, userId, deviceId, leaseToken, l
   });
 }
 
-async function renewLease({ jobId, userId, deviceId, leaseToken, leaseRevision, leaseMs, workId, progress, continuation, vaultTraversalAuthorityV1 }) {
+function verifiedVaultTraversal(job) {
+  const params = job.params;
+  return params?.vaultTraversalAuthorityVersion === 2 && Boolean(params.catalogGeneration)
+    && typeof params.deletionRevision === "string" && /^(0|[1-9][0-9]*)$/.test(params.deletionRevision);
+}
+
+async function renewLease({ jobId, userId, deviceId, leaseToken, leaseRevision, leaseMs, workId, progress, continuation, vaultTraversalAuthorityV2 }) {
   const outcome = await leaseCommit({ jobId, userId, deviceId, leaseToken, leaseRevision }, async (tx, { job, now }) => {
   if (job.jobKey === "fetch_campaigns") await enterCampaignBoundedExecution({ db: tx });
   const completionAccepted = leaseDriverContinuation(job.continuation).driverPhase === "complete";
@@ -1359,19 +1361,15 @@ async function renewLease({ jobId, userId, deviceId, leaseToken, leaseRevision, 
   if (job.jobKey === "vault_unsorted_scan") {
     progress = undefined;
     continuation = undefined;
-    if (job.params?.vaultTraversalAuthorityVersion !== 1) {
-      // A pre-upgrade lease can outlive the deployment. An old worker would
-      // otherwise renew forever without being able to submit a fenced page.
-      if (vaultTraversalAuthorityV1 !== true) {
-        const released = await tx.jobInstance.updateMany({
-          where: { id: job.id, status: "CLAIMED", claimedByDeviceId: deviceId, leaseTokenHash: tokenHash, leaseRevision },
-          data: { status: "SCHEDULED", nextRunAt: now, claimedAt: null, claimedByDeviceId: null, leaseUntil: null,
-            leaseTokenHash: null, leaseRevision: { increment: 1 }, workId: null },
-        });
-        if (!released.count) throw new JobLeaseError("JOB_LEASE_STALE", "Vault lease already changed");
-        return { vaultUpgradeRequired: true };
-      }
-      data.params = { ...object(job.params), vaultTraversalAuthorityVersion: 1 };
+    if (!verifiedVaultTraversal(job)) return require("./vault-page-authority").failStaging(tx, job, now);
+    if (vaultTraversalAuthorityV2 !== true) {
+      const released = await tx.jobInstance.updateMany({
+        where: { id: job.id, status: "CLAIMED", claimedByDeviceId: deviceId, leaseTokenHash: tokenHash, leaseRevision },
+        data: { status: "SCHEDULED", nextRunAt: now, claimedAt: null, claimedByDeviceId: null, leaseUntil: null,
+          leaseTokenHash: null, leaseRevision: { increment: 1 }, workId: null },
+      });
+      if (!released.count) throw new JobLeaseError("JOB_LEASE_STALE", "Vault lease already changed");
+      return { vaultUpgradeRequired: true };
     }
     const source = leaseDriverContinuation(job.continuation);
     const cursor = source.driverPhase === "complete" ? source.result : source.jobContinuation;
@@ -1431,7 +1429,7 @@ async function renewLease({ jobId, userId, deviceId, leaseToken, leaseRevision, 
   const updated = outcome.updated;
   return {
     ...(updated.jobKey === "vault_unsorted_scan" ? {
-      vaultTraversalAuthorityVersion: 1,
+      vaultTraversalAuthorityVersion: 2,
       retryAfterMs: require("./vault-page-authority").remaining(updated.continuation, outcome.now),
     } : {}),
     id: updated.id,
@@ -1463,6 +1461,7 @@ async function progressJob({ jobId, userId, deviceId, leaseToken, leaseRevision,
     }
 
     if (job.jobKey === "vault_unsorted_scan") {
+      if (!verifiedVaultTraversal(job)) throw new JobLeaseError("VAULT_V2_REQUIRED", "Restart the catalog scan", 409);
       if (expectedContinuation === undefined)
         throw new JobLeaseError("VAULT_CHECKPOINT_REQUIRED", "Vault progress requires the source position", 409);
       const delay = require("./vault-page-authority").remaining(job.continuation, now);
@@ -2067,6 +2066,7 @@ async function completeJob({ jobId, userId, deviceId, leaseToken, leaseRevision,
 
   if (job.jobKey === "vault_unsorted_scan") {
     const completed = await phaseCommit(async (tx) => {
+      if (!verifiedVaultTraversal(job)) return require("./vault-page-authority").failStaging(tx, job, now);
       const descriptor = leaseDriverContinuation(job.continuation);
       if (descriptor.driverPhase !== "complete" || !descriptor.result)
         throw new JobLeaseError("VAULT_COMPLETION_REQUIRED", "Vault must reach the final committed page first", 409);
@@ -2142,7 +2142,7 @@ async function failJob({ jobId, userId, deviceId, leaseToken, leaseRevision, wor
     return { staleFailure: true, completionRequired: true, id: job.id, status: job.status,
       continuation: job.continuation, progress: job.progress };
   }
-  if ((job.jobKey === "vault_unsorted_scan" && job.params?.vaultTraversalAuthorityVersion === 1 && expectedContinuation === undefined)
+  if ((job.jobKey === "vault_unsorted_scan" && job.params?.vaultTraversalAuthorityVersion === 2 && expectedContinuation === undefined)
       || (expectedContinuation !== undefined && !isDeepStrictEqual(leaseDriverContinuation(job.continuation), leaseDriverContinuation(expectedContinuation)))) {
     return { staleFailure: true, id: job.id, status: job.status, continuation: job.continuation };
   }

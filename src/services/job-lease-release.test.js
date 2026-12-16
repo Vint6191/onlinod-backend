@@ -452,7 +452,7 @@ function vaultOwnershipFixture(job) {
       if (sql.includes('FROM "VaultCatalogOwner"')) {
         assert.equal(locked, true);
         assert.deepEqual([agencyId, creatorId], [job.agencyId, job.creatorId]);
-        return [{ generation: "legacy:" + job.id, jobId: job.id, decisionRevision: "1", status: "ACTIVE" }];
+        return [{ generation: "g1", jobId: job.id, decisionRevision: "1", status: "ACTIVE" }];
       }
       if (sql.includes("clock_timestamp")) return [{authorityNow:new Date()}];
       throw new Error("Unexpected Vault fixture query: " + sql);
@@ -464,6 +464,7 @@ test("progress checkpoint uses bounded transaction options and reuses update res
   const token = "lease-token";
   const now = new Date();
   const job = {
+    params: { mode: "full", vaultTraversalAuthorityVersion: 2, catalogGeneration: "g1", deletionRevision: "0" },
     id: "job-progress", agencyId: "agency-1", creatorId: "creator-1", jobKey: "vault_unsorted_scan",
     status: "CLAIMED", claimedByDeviceId: "device-1", leaseTokenHash: tokenHash(token), leaseRevision: 4,
     leaseUntil: new Date(now.getTime() + 60_000), attempts: 0, progress: { current: 40 },
@@ -584,6 +585,7 @@ test("vault completion keeps publication fenced with a longer bounded transactio
   const token = "lease-token";
   const now = new Date();
   const job = {
+    params: { mode: "full", vaultTraversalAuthorityVersion: 2, catalogGeneration: "g1", deletionRevision: "0" },
     id: "job-complete", agencyId: "agency-1", creatorId: "creator-1", jobKey: "vault_unsorted_scan",
     status: "CLAIMED", claimedByDeviceId: "device-1", leaseTokenHash: tokenHash(token), leaseRevision: 5,
     leaseUntil: new Date(now.getTime() + 60_000), attempts: 0, progress: { current: 800 },
@@ -592,6 +594,7 @@ test("vault completion keeps publication fenced with a longer bounded transactio
   let transactionOptions = null;
   let appliedInsideTransaction = false;
   const db = {
+    mediaLibraryScanItem: { count: async ({where}) => { assert.equal(where.jobId, job.id); return 800; } },
     ...vaultOwnershipFixture(job),
     workerDevice: { findUnique: async () => ({ id: "device-1", userId: "user-1", agencyId: "agency-1" }) },
     agencyMember: { findFirst: async () => ({ id: "member-1" }) },
@@ -604,7 +607,7 @@ test("vault completion keeps publication fenced with a longer bounded transactio
       return callback(db);
     },
   };
-  const acceptedResult = { mode: "full", scanned: 800 };
+  const acceptedResult = { mode: "full", scanned: 800, stagedCount: 800 };
   job.continuation.result = acceptedResult;
   const { completeJob } = loadService({
     db,
@@ -644,7 +647,7 @@ test("daily catalog completion does not auto-start dialog discovery", async () =
     leaseRevision: 6,
     leaseUntil: new Date(now.getTime() + 60_000),
     attempts: 0,
-    params: { mode: "full", source: "daily_vault_intelligence" },
+    params: { mode: "full", source: "daily_vault_intelligence", vaultTraversalAuthorityVersion: 2, catalogGeneration: "g1", deletionRevision: "0" },
     progress: { current: 2_017 },
     continuation: { driverPhase: "complete" },
     workId: "daily-work",

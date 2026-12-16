@@ -26,6 +26,8 @@ function database({
 } = {}) {
   const payload = catalogAt ? {
     lastFullScanAt: catalogAt.toISOString(),
+    catalogProof:{version:2,sourceKind:"MESSAGES",generation:"cat",jobId:"job",messagesFolderId:"messages",
+      count:2,verifiedAt:catalogAt.toISOString()},
     scan: { status: catalogStatus, completedAt: catalogAt.toISOString() },
   } : {};
   const latestCompletedDiscovery = completedDiscoveryAt ? {
@@ -277,4 +279,13 @@ test("an active dialog phase postpones the catalog traversal instead of competin
   assert.equal(result.dialogs, null);
   assert.equal(rec.calls.catalog.length, 0);
   assert.equal(rec.calls.dialogs.length, 0);
+});
+
+test("VS-05: old completion and a recent merge do not establish a daily baseline", async () => {
+  const db=database();
+  const row=await db.vaultUnsortedSnapshot.findUnique();
+  delete row.payload.catalogProof;
+  row.payload.lastMergeScanAt=NOW.toISOString();
+  const result=await ensureDailyVaultIntelligenceCycle({agencyId:"a",creatorId:"c",db,now:NOW,...recorder()});
+  assert.equal(result.reason,"baseline_missing");
 });

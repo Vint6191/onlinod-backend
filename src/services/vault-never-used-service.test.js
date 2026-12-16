@@ -88,6 +88,7 @@ function dbFixture({
     },
     async $queryRawUnsafe(sql, ...params) {
       if (sql === 'SELECT clock_timestamp() AS "authorityNow"') return [{ authorityNow: date() }];
+      if (sql.includes("vault_usage_coverage_v2")) return [{reason:null,fromAt:null}];
       if (sql.includes('FROM "VaultCatalogOwner"')) {
         assert.match(sql, /WHERE "agencyId"=\$1 AND "creatorId"=\$2/);
         assert.deepEqual(params, ["agency-1", "creator-1"]);
@@ -101,7 +102,8 @@ function dbFixture({
         const rows = all.filter(r => selection === 'all' || selection === 'generation' && Number(r.generation || 0) === generation || selection === 'since' && new Date(r.updatedAt) >= startedAt);
         const count = predicate => BigInt(rows.filter(predicate).length);
         const mostRecent = values => values.filter(Boolean).sort((a,b)=>Number(new Date(b))-Number(new Date(a)))[0] || null;
-        return [{ discovered: BigInt(rows.length), initialComplete: count(r=>r.initialScanComplete===true),
+        return [{ discovered: BigInt(rows.length), initialComplete: count(r=>r.initialScanComplete===true && r.status!=="UNAVAILABLE"),
+          FAN_DELETED: count(r=>r.status==="UNAVAILABLE" && r.dialogRetryState?.terminal==="FAN_DELETED" && r.lastError==="DIALOG_TERMINAL:FAN_DELETED"),
           completed: count(r=>['READY','COMPLETED'].includes(String(r.status).trim().toUpperCase())),
           pausedCount: count(r=>r.status==='PAUSED'), failed: count(r=>r.status==='FAILED'), unavailable: count(r=>r.status==='UNAVAILABLE'),
           planned: count(r=>r.status==='PLANNED'), queuedStates: count(r=>r.status==='QUEUED'), runningStates: count(r=>r.status==='RUNNING'),
@@ -111,7 +113,7 @@ function dbFixture({
       }
 
       assert.match(sql, /GROUP BY "mediaType"/);
-      assert.deepEqual(params, ["agency-1", "creator-1"]);
+      assert.deepEqual(params, sql.includes('"catalogGeneration"') ? ["agency-1","creator-1","cat"] : ["agency-1", "creator-1"]);
       const byType = new Map();
       for (const row of visibleCatalog) {
         if (!String(row.mediaId || '').trim()) continue;
@@ -133,7 +135,9 @@ function dbFixture({
           payload: {
             schema: 3, kind: "vault_unsorted_snapshot", messagesFolderId: "messages",
             lastFullScanAt: date().toISOString(), lastIncrementalScanAt: null,
-            scan: { status: "COMPLETED", mode: "full", jobId: "messages-job", pages: 4, scanned: visibleCatalog.length, knownStreak: 0, startedAt: date().toISOString(), completedAt: date().toISOString(), lastError: null },
+            catalogProof:{version:2,sourceKind:"MESSAGES",generation:"cat",jobId:"messages-job",messagesFolderId:"messages",
+              count:visibleCatalog.length,verifiedAt:date().toISOString()},
+            scan: { catalogVerified:true, status: "COMPLETED", mode: "full", jobId: "messages-job", pages: 4, scanned: visibleCatalog.length, knownStreak: 0, startedAt: date().toISOString(), completedAt: date().toISOString(), lastError: null },
           },
         };
       },
@@ -207,7 +211,7 @@ test("zero committed pages cannot be reported as ready", async () => {
   assert.equal(result.pipeline.authoritative, false);
   assert.equal(result.pipeline.stage, "NOT_SCANNED");
   assert.equal(result.pipeline.projection.complete, false);
-  assert.match(result.pipeline.provisionalReason, /Messages catalog initial scan is incomplete/i);
+  assert.match(result.pipeline.provisionalReason, /каталог Messages/i);
 });
 
 test("Messages full catalog plus initial dialog history makes the result authoritative", async () => {
@@ -221,7 +225,7 @@ test("Messages full catalog plus initial dialog history makes the result authori
   assert.equal(result.pipeline.projection.neverUsed, 2);
 });
 
-test("inaccessible dialogs drain the queue and do not block the projection", async () => {
+test("provider-confirmed unavailable dialogs produce a qualified projection", async () => {
   const dialogStates = [
     {
       dialogId: "dialog-ready", scanMode: "initial", initialScanComplete: true, status: "READY",
@@ -231,7 +235,7 @@ test("inaccessible dialogs drain the queue and do not block the projection", asy
     {
       dialogId: "dialog-blocked", scanMode: "initial", initialScanComplete: false, status: "UNAVAILABLE",
       activeRunId: null, activeJobId: null, pagesProcessed: 0, messagesProcessed: 0,
-      lastError: "DIALOG_UNAVAILABLE: HTTP 403", lastFullScanAt: null, lastIncrementalScanAt: null, updatedAt: date(),
+      dialogRetryState:{terminal:"FAN_DELETED"}, lastError:"DIALOG_TERMINAL:FAN_DELETED", lastFullScanAt: null, lastIncrementalScanAt: null, updatedAt: date(),
     },
   ];
   const result = await getNeverUsedPipelineState({
@@ -246,10 +250,12 @@ test("inaccessible dialogs drain the queue and do not block the projection", asy
   assert.equal(result.pipeline.dialogs.unavailable, 1);
   assert.equal(result.pipeline.dialogs.queue.unavailable, 1);
   assert.equal(result.pipeline.provisionalReason, null);
+  assert.equal(result.pipeline.terminalUnavailable,1);
+  assert.deepEqual(result.pipeline.terminalReasons,{FAN_DELETED:1});
   assert.equal(result.pipeline.projection.complete, true);
 });
 
-test("legacy terminal phantom failures are normalized to unavailable and finish successfully", async () => {
+test("legacy terminal phantom failures are normalized to unavailable and remain unproven", async () => {
   const dialogStates = [
     {
       dialogId: "dialog-ready", scanMode: "initial", initialScanComplete: true, status: "READY",
@@ -272,8 +278,8 @@ test("legacy terminal phantom failures are normalized to unavailable and finish 
   });
 
   assert.equal(dialogStates[1].status, "UNAVAILABLE");
-  assert.equal(result.pipeline.stage, "UP_TO_DATE");
-  assert.equal(result.pipeline.authoritative, true);
+  assert.equal(result.pipeline.stage, "PARTIAL");
+  assert.equal(result.pipeline.authoritative, false);
   assert.equal(result.pipeline.dialogs.failed, 0);
   assert.equal(result.pipeline.dialogs.unavailable, 1);
   assert.equal(result.pipeline.dialogs.pending, 0);
@@ -305,8 +311,8 @@ test("legacy OF User not found failure is normalized to unavailable", async () =
   assert.equal(dialogStates[1].status, "UNAVAILABLE");
   assert.equal(dialogStates[1].activeRunId, null);
   assert.equal(dialogStates[1].activeJobId, null);
-  assert.equal(result.pipeline.stage, "UP_TO_DATE");
-  assert.equal(result.pipeline.authoritative, true);
+  assert.equal(result.pipeline.stage, "PARTIAL");
+  assert.equal(result.pipeline.authoritative, false);
   assert.equal(result.pipeline.dialogs.failed, 0);
   assert.equal(result.pipeline.dialogs.unavailable, 1);
 });
@@ -336,8 +342,8 @@ test("legacy terminal phantom failure is repaired even with stale ownership poin
   assert.equal(dialogStates[1].status, "UNAVAILABLE");
   assert.equal(dialogStates[1].activeRunId, null);
   assert.equal(dialogStates[1].activeJobId, null);
-  assert.equal(result.pipeline.stage, "UP_TO_DATE");
-  assert.equal(result.pipeline.authoritative, true);
+  assert.equal(result.pipeline.stage, "PARTIAL");
+  assert.equal(result.pipeline.authoritative, false);
   assert.equal(result.pipeline.dialogs.failed, 0);
   assert.equal(result.pipeline.dialogs.unavailable, 1);
 });
@@ -414,7 +420,7 @@ test("the default freshness window is one day and never triggers a three-hour re
   assert.equal(stale.pipeline.stage, "STALE");
 });
 
-test("a recent non-destructive daily catalog merge refreshes freshness without erasing the verified baseline", async () => {
+test("VS-06: a recent non-destructive daily catalog merge does not extend the proven baseline", async () => {
   const refreshedAt = date(25 * 60 * 60 * 1000);
   const db = dbFixture({
     complete: true,
@@ -444,8 +450,8 @@ test("a recent non-destructive daily catalog merge refreshes freshness without e
     db,
     now: date(26 * 60 * 60 * 1000),
   });
-  assert.equal(result.pipeline.stage, "UP_TO_DATE");
-  assert.equal(result.pipeline.freshness.messagesAt, refreshedAt.toISOString());
+  assert.equal(result.pipeline.stage, "STALE");
+  assert.equal(result.pipeline.freshness.messagesAt, date().toISOString());
 });
 
 test("a frozen PLANNED backlog is waiting for a batch worker, not a recovery failure", async () => {
@@ -746,4 +752,44 @@ test("a saturated activity sample cannot prove that all history workers have dra
   });
   assert.equal(result.pipeline.authoritative, false);
   assert.equal(result.pipeline.projection.complete, false);
+});
+
+test("VS-01: a completed legacy scan has no evidence of a complete catalog", async () => {
+  const db = dbFixture({complete:true});
+  const original = db.vaultUnsortedSnapshot.findUnique;
+  db.vaultUnsortedSnapshot.findUnique = async (...args)=>{
+    const row=await original(...args);
+    delete row.payload.catalogProof;
+    return row;
+  };
+  const {pipeline} = await getNeverUsedPipelineState({agencyId:"agency-1",creatorId:"creator-1",db,now:date(1000)});
+  assert.equal(pipeline.authoritative,false);
+  assert.equal(pipeline.nextStep,"CATALOG");
+});
+test("VS-06: expired evidence withdraws negative conclusions", async()=>{
+  const {pipeline} = await getNeverUsedPipelineState({agencyId:"agency-1",creatorId:"creator-1",db:dbFixture({complete:true}),now:date(86400000)});
+  assert.equal(pipeline.authoritative,false);
+  assert.equal(pipeline.projection.neverUsed,0);
+});
+
+test("VS-06: exact lasts through day minus 1 ms, partial timestamps and future proof have no authority", async () => {
+  const db=dbFixture({complete:true});
+  const load=db.vaultUnsortedSnapshot.findUnique;
+  const scope={agencyId:"agency-1",creatorId:"creator-1",db};
+  let future=false;
+  db.vaultUnsortedSnapshot.findUnique=async (...args)=>{
+    const row=await load(...args);
+    row.payload.lastIncrementalScanAt=date(-5*86400000).toISOString();
+    if (future) row.payload.lastFullScanAt=row.payload.catalogProof.verifiedAt=date(86400000).toISOString();
+    return row;
+  };
+  const {pipeline}=await getNeverUsedPipelineState({...scope,now:date(86400000-1)});
+  assert.equal(pipeline.authoritative,true);
+  assert.equal(pipeline.validForMs,1);
+  future=true;
+  const next=await getNeverUsedPipelineState({...scope,now:date(86400000-1)});
+  assert.equal(next.pipeline.authoritative,false);
+  assert.equal(next.pipeline.projection.usedCreatorMedia,1);
+  assert.equal(next.pipeline.projection.unknown,2);
+  assert.equal(next.pipeline.validForMs,0);
 });

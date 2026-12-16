@@ -36,6 +36,8 @@ const unsortedListSchema = z.object({
   type: z.enum(["photo", "video", "audio", "gif", "unknown"]).optional().nullable(),
 });
 const neverUsedListSchema = z.object({
+  coverageVersion: z.union([z.literal(1),z.literal(2)]).default(1),
+  coverageRevision: z.string().min(1).max(128).optional(),
   offset: z.number().int().min(0).max(MAX_MEDIA_OFFSET).optional(),
   limit: z.number().int().min(1).max(100).optional(),
   type: z.enum(["photo", "video", "audio", "gif", "unknown"]).optional().nullable(),
@@ -127,7 +129,7 @@ router.get("/:creatorId/never-used", async (req, res) => {
   try {
     const scope = { agencyId: req.auth.agencyId, creatorId: req.params.creatorId };
     return res.json(await require("../services/operational-command-service").withOperationView(
-      require("../prisma"), scope.agencyId, scope.creatorId, ["vault", "dialog"], () => getNeverUsedPipelineState(scope)));
+      require("../prisma"), scope.agencyId, scope.creatorId, ["vault", "dialog"], () => getNeverUsedPipelineState({ ...scope, coverageVersion: req.query?.coverageVersion === "2" ? 2 : 1 })));
   }
   catch (error) { return sendError(res, error, "VAULT_NEVER_USED_PIPELINE_FAILED"); }
 });
@@ -154,6 +156,8 @@ router.post("/:creatorId/intelligence", async (req, res) => {
       db, moneyAllowed, agencyId: creator.agencyId, creatorId: creator.id,
       mediaIds: req.body?.mediaIds || [],
       includePipeline: req.body?.includePipeline !== false,
+      coverageVersion: req.body?.coverageVersion === 2 ? 2 : 1,
+      coverageRevision: req.body?.coverageRevision,
     }));
     return res.json(result);
   } catch (error) {

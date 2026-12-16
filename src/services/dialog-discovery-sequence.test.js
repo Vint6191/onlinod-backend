@@ -900,3 +900,22 @@ test("an unchanged unavailable dialog stays terminal during daily maintenance", 
   assert.equal(state.status, "UNAVAILABLE");
   assert.equal(state.generation, 123);
 });
+
+test("VS-04 a new plan rechecks a previous generation's terminal exception even with the same head", async () => {
+  resetDb();
+  const { job } = seedDiscovery(124, "incremental");
+  const dialogId = "dialog-closed";
+  db._states.set("creator-1:" + dialogId, {
+    agencyId: "agency-1", creatorId: "creator-1", dialogId, generation: 123,
+    status: "UNAVAILABLE", initialScanComplete: false, newestMessageId: "91",
+    lastError: "DIALOG_TERMINAL:FAN_BLOCKED",
+    dialogRetryState: { generation: 123, attempts: 1, terminal: "FAN_BLOCKED", knownCount: 0, nextAtMs: 0 },
+  });
+  const result = await applyDialogIntelligenceChunk({
+    db: commitDatabaseFixture(db), job, deviceId: "device-1",
+    chunkResult: { kind: "dialog_discovery_page", runId: "discovery-run", chunkKey: "recheck",
+      page: 0, childMode: "incremental", hasMore: false, dialogs: [{ dialogId, latestMessageId: "91" }] },
+  });
+  assert.equal(result.planned, 1);
+  assert.equal(db._states.get("creator-1:" + dialogId).status, "PLANNED");
+});

@@ -1,5 +1,5 @@
 {
-  "version": "nod_current_v63_session_creator_scope",
+  "version": "nod_current_v65_vault_catalog_fence",
   "migrations": [
     {
       "migration": "20261014000000_notification_source_ledger",
@@ -288,6 +288,14 @@
     {
       "migration": "20261215060000_creator_null_scope",
       "checksum": "d111b0dc9e549eaf81e26ecfe6e66c4085c832fe69de46327f7b23bb37a7ef69"
+    },
+    {
+      "migration": "20261216000000_vault_catalog_deletion",
+      "checksum": "5fce7321ea194f890f941a0f932950c6df8767f2b247151ffcc157279d41a5f7"
+    },
+    {
+      "migration": "20261216010000_vault_catalog_commit_fence",
+      "checksum": "d0b518ed4c913ce3dc2ec73fcb71324eb9feb1d070c8a49bc458d8dc6e36826f"
     }
   ],
   "extension": {
@@ -574,6 +582,14 @@
       },
       {
         "name": "FanFieldReceipt",
+        "persistence": "p"
+      },
+      {
+        "name": "VaultAssetDeletion",
+        "persistence": "p"
+      },
+      {
+        "name": "VaultCatalogCommitFence",
         "persistence": "p"
       }
     ],
@@ -6425,6 +6441,102 @@
         "udt_name": "text",
         "is_nullable": "YES",
         "column_default": null
+      },
+      {
+        "table": "CreatorMediaAsset",
+        "name": "catalogGeneration",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "YES",
+        "column_default": null
+      },
+      {
+        "table": "CreatorMediaAsset",
+        "name": "folderMembershipKnown",
+        "data_type": "boolean",
+        "udt_name": "bool",
+        "is_nullable": "YES",
+        "column_default": null
+      },
+      {
+        "table": "DialogScanState",
+        "name": "dialogRetryState",
+        "data_type": "jsonb",
+        "udt_name": "jsonb",
+        "is_nullable": "YES",
+        "column_default": null
+      },
+      {
+        "table": "MediaLibraryScanItem",
+        "name": "presentFields",
+        "data_type": "jsonb",
+        "udt_name": "jsonb",
+        "is_nullable": "YES",
+        "column_default": null
+      },
+      {
+        "table": "VaultAssetDeletion",
+        "name": "agencyId",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "VaultAssetDeletion",
+        "name": "creatorId",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "VaultAssetDeletion",
+        "name": "mediaId",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "VaultAssetDeletion",
+        "name": "revision",
+        "data_type": "bigint",
+        "udt_name": "int8",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "VaultAssetDeletion",
+        "name": "deletedAt",
+        "data_type": "timestamp without time zone",
+        "udt_name": "timestamp",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "VaultCatalogCommitFence",
+        "name": "agencyId",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "VaultCatalogCommitFence",
+        "name": "creatorId",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "VaultCatalogCommitFence",
+        "name": "revision",
+        "data_type": "bigint",
+        "udt_name": "int8",
+        "is_nullable": "NO",
+        "column_default": "1"
       }
     ],
     "enums": [],
@@ -9217,6 +9329,46 @@
         "deferrable": false,
         "deferred": false,
         "definition": "PRIMARY KEY (\"batchId\")"
+      },
+      {
+        "table": "VaultAssetDeletion",
+        "name": "VaultAssetDeletion_agencyId_creatorId_fkey",
+        "type": "f",
+        "deferrable": false,
+        "deferred": false,
+        "definition": "FOREIGN KEY (\"agencyId\", \"creatorId\") REFERENCES \"CreatorAccount\"(\"agencyId\", id) ON UPDATE CASCADE ON DELETE CASCADE"
+      },
+      {
+        "table": "VaultAssetDeletion",
+        "name": "VaultAssetDeletion_pkey",
+        "type": "p",
+        "deferrable": false,
+        "deferred": false,
+        "definition": "PRIMARY KEY (\"agencyId\", \"creatorId\", \"mediaId\")"
+      },
+      {
+        "table": "VaultAssetDeletion",
+        "name": "VaultAssetDeletion_revision_check",
+        "type": "c",
+        "deferrable": false,
+        "deferred": false,
+        "definition": "CHECK ((revision > 0))"
+      },
+      {
+        "table": "VaultCatalogCommitFence",
+        "name": "VaultCatalogCommitFence_agencyId_creatorId_fkey",
+        "type": "f",
+        "deferrable": false,
+        "deferred": false,
+        "definition": "FOREIGN KEY (\"agencyId\", \"creatorId\") REFERENCES \"CreatorAccount\"(\"agencyId\", id) ON UPDATE CASCADE ON DELETE CASCADE"
+      },
+      {
+        "table": "VaultCatalogCommitFence",
+        "name": "VaultCatalogCommitFence_pkey",
+        "type": "p",
+        "deferrable": false,
+        "deferred": false,
+        "definition": "PRIMARY KEY (\"agencyId\", \"creatorId\")"
       }
     ],
     "indexes": [
@@ -11179,6 +11331,33 @@
         "unique": false,
         "keys": "4 2 28 1",
         "options": "0 0 3 3",
+        "expressions": null,
+        "predicate": null
+      },
+      {
+        "table": "VaultAssetDeletion",
+        "name": "VaultAssetDeletion_pkey",
+        "unique": true,
+        "keys": "1 2 3",
+        "options": "0 0 0",
+        "expressions": null,
+        "predicate": null
+      },
+      {
+        "table": "VaultAssetDeletion",
+        "name": "VaultAssetDeletion_revision_idx",
+        "unique": false,
+        "keys": "1 2 4",
+        "options": "0 0 3",
+        "expressions": null,
+        "predicate": null
+      },
+      {
+        "table": "VaultCatalogCommitFence",
+        "name": "VaultCatalogCommitFence_pkey",
+        "unique": true,
+        "keys": "1 2",
+        "options": "0 0",
         "expressions": null,
         "predicate": null
       }

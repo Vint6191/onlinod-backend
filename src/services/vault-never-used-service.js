@@ -4,7 +4,10 @@ const { mediaOffset, exactMediaCount, readMediaPage, readMediaSnapshot } = requi
 const prisma = require("../prisma");
 const { dbAuthorityNow } = require("./db-time-authority-service");
 const { deriveJobPhase } = require("./job-phase");
-const { getVaultUnsortedState } = require("./vault-unsorted-service");
+const { publicSnapshot, getVaultUnsortedState } = require("./vault-unsorted-service");
+const { currentProof } = require("./vault-catalog-authority");
+const { readUsageDelivery, terminalSql, terminalReasons, coverageFields, windowNegative, windowRows } = require("./vault-usage-coverage");
+const { createHash } = require("node:crypto");
 const {
   DIALOG_INTELLIGENCE_JOB_KEY,
   autoRecoverDialogDiscoveryTx,
@@ -132,15 +135,18 @@ async function resolveLegacyTerminalDialogFailures(db, agencyId, creatorId) {
 async function readDialogPlanStats(db, agencyId, creatorId, selection, generation, startedAt) {
   const [row] = await db.$queryRawUnsafe(`
     WITH plan AS NOT MATERIALIZED (
-      SELECT "dialogId", status, "initialScanComplete", "pagesProcessed", "messagesProcessed",
+      SELECT "dialogId", status, ${terminalSql} AS terminal, "initialScanComplete", "pagesProcessed", "messagesProcessed",
         "lastIncrementalScanAt", "lastFullScanAt", "lastError", "updatedAt"
       FROM "DialogScanState"
-      WHERE "agencyId"=$1 AND "creatorId"=$2 AND "dialogId" <> '__dialog_discovery__'
+      WHERE "agencyId"=$1 AND "creatorId"=$2 AND "dialogId" NOT IN ('__dialog_discovery__','__dialog_history_batch__')
         AND ($3::text='all' OR ($3::text='generation' AND generation=$4::integer)
           OR ($3::text='since' AND "updatedAt">=$5::timestamp))
     )
     SELECT COUNT(*) AS discovered,
-      COUNT(*) FILTER (WHERE "initialScanComplete") AS "initialComplete",
+      COUNT(*) FILTER (WHERE terminal='FAN_DELETED') AS "FAN_DELETED",
+      COUNT(*) FILTER (WHERE terminal='FAN_BLOCKED') AS "FAN_BLOCKED",
+      COUNT(*) FILTER (WHERE terminal='ACCESS_CLOSED') AS "ACCESS_CLOSED",
+      COUNT(*) FILTER (WHERE "initialScanComplete" AND status IN ('READY','COMPLETED')) AS "initialComplete",
       COUNT(*) FILTER (WHERE UPPER(BTRIM(status)) IN ('READY','COMPLETED')) AS completed,
       COUNT(*) FILTER (WHERE status='PAUSED') AS "pausedCount",
       COUNT(*) FILTER (WHERE status='FAILED') AS failed,
@@ -151,7 +157,7 @@ async function readDialogPlanStats(db, agencyId, creatorId, selection, generatio
       COALESCE(SUM("pagesProcessed"),0) AS "pagesCommitted",
       COALESCE(SUM("messagesProcessed"),0) AS "messagesCommitted",
       MAX("updatedAt") AS "lastUpdatedAt",
-      MAX(COALESCE("lastIncrementalScanAt","lastFullScanAt"))
+      MAX(GREATEST("lastIncrementalScanAt","lastFullScanAt"))
         FILTER (WHERE "initialScanComplete") AS "lastSuccessfulScanAt",
       -- Prisma's timestamp columns store UTC. JSON must carry an explicit zone
       -- too, rather than being parsed as the Node host's local wall-clock time.
@@ -174,7 +180,7 @@ async function readDialogPipelineState(db, agencyId, creatorId, now) {
   const [discoveryRuns, activeRuns, activeJobs, latestRun] = await Promise.all([
     db.dialogScanRun.findMany({
       where: { agencyId, creatorId, dialogId: "__dialog_discovery__" },
-      orderBy: { createdAt: "desc" },
+      orderBy: [{createdAt:"desc"}, {id:"desc"}],
       take: 20,
       select: {
         id: true,
@@ -466,8 +472,11 @@ async function readDialogPipelineState(db, agencyId, creatorId, now) {
 
   return {
     discovered,
+    terminalReasons: terminalReasons(stats),
+    discoveryCompletedAt: iso(latestInitialDiscoveryRun?.completedAt),
     initialComplete,
     activitySampleComplete,
+    hasCurrentWork: activePlanRuns.length>0 || Boolean(activeDiscoveryJob),
     active: historyActiveJobs.length + activeBatchRuns.length + (discoveryActive ? 1 : 0) + pausedCount,
     paused: pausedCount > 0 || discoveryPaused || historyControlState === "PAUSED",
     failed,
@@ -599,22 +608,6 @@ function emptyByType() {
   return { all: 0, photo: 0, video: 0, audio: 0, gif: 0, unknown: 0 };
 }
 
-function emptyProjection(snapshot = null, { deferred = false } = {}) {
-  const catalogMedia = number(snapshot?.itemsCount);
-  return {
-    catalogMedia,
-    eligibleCreatorMedia: catalogMedia,
-    usedCreatorMedia: 0,
-    neverUsed: 0,
-    notApplicable: 0,
-    unknown: 0,
-    byType: emptyByType(),
-    rebuiltAt: null,
-    complete: false,
-    deferred,
-  };
-}
-
 async function usedMediaIdsForBatch(db, agencyId, creatorId, ids) {
   if (!ids.length) return { ids: new Set(), updatedAt: null };
   const rows = await db.creatorMediaAsset.findMany({
@@ -639,28 +632,35 @@ async function usedMediaIdsForBatch(db, agencyId, creatorId, ids) {
   };
 }
 
-async function projectionCounts(db, agencyId, creatorId) {
+async function projectionCounts(db, agencyId, creatorId, generation = null, fromAt = null) {
   const byType = emptyByType();
   const neverUsedByType = emptyByType();
   let catalogMedia = 0;
-  let usedCreatorMedia = 0;
+  let usedCreatorMedia = 0, knownUsed = 0;
   let newestEvidenceAt = Number.NEGATIVE_INFINITY;
   // One database aggregate replaces a full catalog walk across unrelated
   // snapshots. No asset IDs need to leave the database to count media.
   const rows = await db.$queryRawUnsafe(`
     SELECT "mediaType", COUNT(*) AS total,
-      COUNT(*) FILTER (WHERE "sentCount" > 0) AS used,
+      COUNT(*) FILTER (WHERE "wasUsed") AS used,
+      COUNT(*) FILTER (WHERE "sentCount">0) AS "knownUsed",
+      SUM(hashtextextended(ROW("mediaId","sentCount","lastSeenAt","updatedAt","wasUsed")::text,0))::text AS revision,
       MAX("updatedAt") AS "updatedAt", MAX("usageUpdatedAt") AS "usageUpdatedAt"
-    FROM "CreatorMediaAsset"
-    WHERE "agencyId" = $1 AND "creatorId" = $2 AND "catalogActive" = true
+    FROM (SELECT "mediaType","mediaId","sentCount","lastSeenAt","updatedAt","usageUpdatedAt",
+      ${fromAt ? `NOT (${windowNegative})` : '"sentCount" > 0'} AS "wasUsed"
+      FROM "CreatorMediaAsset" a
+      WHERE "agencyId" = $1 AND "creatorId" = $2 AND "catalogActive" = true
       AND BTRIM("mediaId") <> ''
-    GROUP BY "mediaType"
-  `, agencyId, creatorId);
+      ${generation ? 'AND "catalogGeneration" = $3' : ''}
+      OFFSET 0
+    ) classified GROUP BY "mediaType" ORDER BY "mediaType"
+  `, agencyId, creatorId, ...(generation ? [generation] : []), ...(fromAt ? [fromAt] : []));
   for (const row of rows) {
     const type = normalizeMediaType(row.mediaType);
     const total = exactMediaCount(row.total), used = exactMediaCount(row.used);
     catalogMedia = exactMediaCount(catalogMedia + total);
     usedCreatorMedia = exactMediaCount(usedCreatorMedia + used);
+    knownUsed = exactMediaCount(knownUsed + exactMediaCount(row.knownUsed ?? row.used));
     byType.all = exactMediaCount(byType.all + total);
     byType[type] = exactMediaCount(byType[type] + total);
     neverUsedByType.all = exactMediaCount(neverUsedByType.all + total - used);
@@ -675,6 +675,7 @@ async function projectionCounts(db, agencyId, creatorId) {
     catalogMedia,
     eligibleCreatorMedia: catalogMedia,
     usedCreatorMedia,
+    knownUsed,
     neverUsed: Math.max(0, catalogMedia - usedCreatorMedia),
     notApplicable: 0,
     unknown: 0,
@@ -682,7 +683,8 @@ async function projectionCounts(db, agencyId, creatorId) {
     catalogByType: byType,
     rebuiltAt: Number.isFinite(newestEvidenceAt)
       ? new Date(newestEvidenceAt).toISOString()
-      : new Date().toISOString(),
+      : null,
+    revision: rows.map(r => r.revision),
     complete: true,
     deferred: false,
   };
@@ -746,24 +748,24 @@ function stageFrom({ messages, dialogs, authoritative, stale }) {
   if (dialogs.queue.planned > 0 && dialogs.active === 0) return "WAITING_FOR_WORKER";
   if (scanStatus === "FAILED" || (dialogs.failed > 0 && dialogs.pending === 0 && dialogs.active === 0)) return "FAILED";
   if (scanStatus === "CANCELLED") return "CANCELLED";
-  if (authoritative && stale) return "STALE";
+  if (stale) return "STALE";
   if (authoritative) return "UP_TO_DATE";
   if (dialogs.pending > 0) return "WAITING_FOR_WORKER";
   return "NOT_SCANNED";
 }
 
-async function loadPipelineSources({ agencyId, creatorId, db, now }) {
-  await requireCreator(db, agencyId, creatorId);
-  const [messages, dialogs, salesAt] = await Promise.all([
-    getVaultUnsortedState({ agencyId, creatorId, db }),
-    dialogPipelineState(db, agencyId, creatorId, now),
-    latestSalesUpdatedAt(db, agencyId, creatorId),
-  ]);
-  return { messages, dialogs, salesAt };
+async function getNeverUsedPipelineState(input) {
+  const { db = prisma } = input;
+  await recoverBeforeRead({ ...input, db });
+  return readMediaSnapshot(db, (tx) => readPipelineInSnapshot({ ...input, db: tx }));
 }
 
-async function getNeverUsedPipelineState({ agencyId, creatorId, db = prisma, now = null, staleAfter = null }) {
-  if (!now) now = await dbAuthorityNow({ db, fallbackNow: new Date() });
+// Repairs may take ownership locks and write. They must precede the
+// RepeatableRead snapshot, and are never called from an intelligence batch.
+async function recoverBeforeRead({ agencyId, creatorId, db, now }) {
+  await requireCreator(db, agencyId, creatorId);
+  if (!now) now = await dbAuthorityNow({ db });
+  await getVaultUnsortedState({ agencyId, creatorId, db });
   // Recoverable OF discovery anomalies are internal continuation states. Status
   // polling revives the preserved durable checkpoint automatically; operators
   // never need to restart or rebuild thousands of already discovered dialogs.
@@ -789,64 +791,142 @@ async function getNeverUsedPipelineState({ agencyId, creatorId, db = prisma, now
   } catch {
     // Status remains readable even if best-effort recovery cannot be scheduled.
   }
-  const { messages, dialogs, salesAt } = await loadPipelineSources({ agencyId, creatorId, db, now });
-  const messagesComplete = Boolean(messages.snapshot?.lastFullScanAt && messages.snapshot?.scan?.status === "COMPLETED");
-  const dialogsDrained = Boolean(
-    dialogs.discoveryCompleted
-      && dialogs.activitySampleComplete
-      && dialogs.active === 0
-      && dialogs.failed === 0
-      && dialogs.pending === 0,
-  );
-  const dialogsComplete = Boolean(
-    dialogsDrained
-      && dialogs.initialComplete + dialogs.unavailable === dialogs.discovered,
-  );
-  const authoritative = messagesComplete && dialogsComplete;
-  const reasons = [];
-  if (!messagesComplete) reasons.push("Messages catalog initial scan is incomplete");
-  if (!dialogsDrained) reasons.push("dialog history initial scan is incomplete");
+}
 
-  const messagesAt = messages.snapshot?.lastIncrementalScanAt || messages.snapshot?.lastMergeScanAt || messages.snapshot?.lastFullScanAt || null;
-  const dialogsAt = dialogs.lastSuccessfulScanAt || null;
-  const sourceOldestAt = authoritative ? oldest([messagesAt, dialogsAt]) : null;
-  const thresholdMs = staleAfterMs(staleAfter);
+async function readPipelineInSnapshot({ agencyId, creatorId, db, now, staleAfter, coverageVersion = 2 }) {
+  await requireCreator(db, agencyId, creatorId);
+  now ??= await dbAuthorityNow({ db });
+  const [snapshot, job, dialogs, salesAt] = await Promise.all([
+    db.vaultUnsortedSnapshot.findUnique({ where: { agencyId_creatorId: { agencyId, creatorId } } }),
+    db.jobInstance.findFirst({
+      where: { agencyId, creatorId, jobKey: "vault_unsorted_scan", status: { in: ["SCHEDULED", "CLAIMED"] } },
+    }),
+    readDialogPipelineState(db, agencyId, creatorId, now),
+    latestSalesUpdatedAt(db, agencyId, creatorId),
+  ]);
+  const proof = currentProof(snapshot);
+  const view = publicSnapshot(snapshot);
+  const messages = { snapshot: view, activeJob: job ? { ...job, ...deriveJobPhase(job, now) } : null };
+  const terminalUnavailable = Object.values(dialogs.terminalReasons).reduce((n, v) => n + v, 0);
+  const temporaryUnavailable = dialogs.unavailable - terminalUnavailable;
+  const dialogsComplete =
+    dialogs.discoveryCompleted &&
+    dialogs.activitySampleComplete &&
+    !dialogs.hasCurrentWork &&
+    !dialogs.paused &&
+    !dialogs.active &&
+    !dialogs.failed &&
+    !dialogs.pending &&
+    !temporaryUnavailable &&
+    !["CANCELLED", "CANCELED", "PAUSED"].includes(dialogs.discovery.control?.kind) &&
+    dialogs.initialComplete + terminalUnavailable === dialogs.discovered;
+  const delivery = proof && dialogsComplete ? await readUsageDelivery(db, agencyId, creatorId, now) : null;
+  const messagesAt = proof?.verifiedAt || null;
+  const dialogsAt = delivery?.completedAt || dialogs.discoveryCompletedAt;
+  const sourceOldestAt = oldest([messagesAt, dialogsAt]);
+  const thresholdMs = Math.min(DEFAULT_STALE_AFTER_MS, staleAfterMs(staleAfter ?? undefined));
   const nowMs = timestamp(now);
-  const oldestMs = timestamp(sourceOldestAt);
-  const stale = authoritative && (!Number.isFinite(oldestMs) || (Number.isFinite(nowMs) && nowMs - oldestMs >= thresholdMs));
+  const validTime = (value) => timestamp(value) > 0 && timestamp(value) <= nowMs;
   const staleSources = [];
-  if (stale) {
-    for (const [name, value] of [["Messages catalog", messagesAt], ["dialog history", dialogsAt]]) {
-      const valueMs = timestamp(value);
-      if (!Number.isFinite(valueMs) || nowMs - valueMs >= thresholdMs) staleSources.push(name);
-    }
+  if (validTime(messagesAt) && nowMs - timestamp(messagesAt) >= thresholdMs) staleSources.push("Messages catalog");
+  if (validTime(dialogsAt) && nowMs - timestamp(dialogsAt) >= thresholdMs) staleSources.push("dialog history");
+  const stale = staleSources.length > 0;
+  const collectionFromAt = delivery && !delivery.reason ? delivery.fromAt || null : null;
+  const boundary = delivery && !delivery.reason ? (collectionFromAt ? "window" : "end") : null;
+  const projection = await projectionCounts(db, agencyId, creatorId, proof?.generation, collectionFromAt);
+  const messagesComplete = !!proof && proof.count === projection.catalogMedia && !job && validTime(messagesAt);
+  const reasons = [];
+  let reasonCode = null,
+    nextStep = null;
+  function block(code, stage, detail) {
+    reasonCode ??= code;
+    nextStep ??= stage;
+    reasons.push(detail);
   }
-
-  const stage = stageFrom({ messages, dialogs, authoritative, stale });
-  const workActive = [
-    "UPDATING_MESSAGES_CATALOG",
-    "DISCOVERING_DIALOGS",
-    "SCANNING_DIALOG_HISTORY",
-    "WAITING_FOR_WORKER",
-    "WAITING_FOR_CREATOR_CONTEXT",
-    "RETRYING",
-    "STALLED",
-  ].includes(stage);
-  const projection = authoritative && !workActive
-    ? await projectionCounts(db, agencyId, creatorId)
-    : emptyProjection(messages.snapshot, { deferred: workActive || !authoritative });
+  if (!messagesComplete) block("CATALOG_INCOMPLETE", "CATALOG", "Не подтверждён полный каталог Messages");
+  else if (staleSources.includes("Messages catalog"))
+    block("CATALOG_EXPIRED", "CATALOG", "Полная проверка каталога Messages устарела");
+  if (dialogs.lastError?.includes("DIALOG_TEMPORARY_EXHAUSTED"))
+    block("DIALOG_TEMPORARY_EXHAUSTED", "DIALOGS", "Временная недоступность диалогов. Попытки исчерпаны");
+  else if (temporaryUnavailable)
+    block("DIALOG_TEMPORARY_UNAVAILABLE", "DIALOGS", "Временная недоступность диалогов. Требуется повторная проверка");
+  else if (!dialogsComplete || !validTime(dialogsAt) || delivery?.reason?.startsWith("DIALOG_"))
+    block(delivery?.reason || "DIALOG_HISTORY_INCOMPLETE", "DIALOGS", "Не подтверждён полный проход диалогов");
+  else if (staleSources.includes("dialog history"))
+    block("HISTORY_EXPIRED", "DIALOGS", "Проверка истории диалогов устарела");
+  else if (proof && (!delivery || delivery.reason))
+    block(
+      delivery?.reason || "MEDIA_SOURCE_MISSING",
+      "USAGE",
+      "Не подтверждена доставка всех фактов отправки и вложений"
+    );
+  if (coverageVersion !== 2 && (terminalUnavailable || collectionFromAt))
+    block("COVERAGE_CLIENT_UPDATE", null, "Для просмотра ограниченной истории обновите Desktop");
+  const authoritative = reasons.length === 0;
+  let stage = stageFrom({ messages, dialogs, authoritative, stale });
+  if (stage === "NOT_SCANNED" && (proof || dialogs.discoveryCompleted) && coverageVersion === 2) stage = "PARTIAL";
+  const coverageLabel = !authoritative
+    ? "Неизвестно"
+    : collectionFromAt
+      ? "Не отправлялось с " + collectionFromAt
+      : "Never Used";
+  const coverageCaveat =
+    authoritative && terminalUnavailable > 0
+      ? `${coverageLabel} с оговоркой: ${terminalUnavailable} недоступных диалогов не проверены`
+      : null;
+  const validForMs = authoritative ? thresholdMs - (nowMs - timestamp(sourceOldestAt)) : 0;
+  const coverageRevision = createHash("sha256")
+    .update(
+      JSON.stringify([
+        agencyId,
+        creatorId,
+        proof,
+        delivery,
+        dialogs.terminalReasons,
+        dialogs.lastUpdatedAt,
+        projection.revision,
+        projection.byType,
+        projection.catalogByType,
+        reasonCode,
+        stage,
+      ])
+    )
+    .digest("hex");
+  delete projection.revision;
+  projection.catalogComplete = messagesComplete && !staleSources.includes("Messages catalog");
+  if (!authoritative) {
+    projection.complete = false;
+    projection.deferred = true;
+    projection.usedCreatorMedia = projection.knownUsed;
+    projection.unknown = projection.catalogMedia - projection.knownUsed;
+    projection.neverUsed = 0;
+    projection.byType = emptyByType();
+  }
 
   let progressPercent = 0;
   let progressIndeterminate = false;
   if (messagesComplete) progressPercent += 35;
-  else if (["UPDATING_MESSAGES_CATALOG", "WAITING_FOR_WORKER", "WAITING_FOR_CREATOR_CONTEXT", "RETRYING", "STALLED"].includes(stage)) {
+  else if (
+    ["UPDATING_MESSAGES_CATALOG", "WAITING_FOR_WORKER", "WAITING_FOR_CREATOR_CONTEXT", "RETRYING", "STALLED"].includes(
+      stage
+    )
+  ) {
     progressPercent = 5;
     progressIndeterminate = true;
   }
   if (messagesComplete && dialogs.discoveryCompleted) progressPercent = Math.max(progressPercent, 40);
   if (dialogs.discovered > 0) {
-    progressPercent = Math.max(progressPercent, 40 + Math.round(((dialogs.queue.completed + dialogs.queue.unavailable) / dialogs.discovered) * 55));
-  } else if (messagesComplete && ["DISCOVERING_DIALOGS", "WAITING_FOR_WORKER", "WAITING_FOR_CREATOR_CONTEXT", "STALLED"].includes(stage)) {
+    progressPercent = Math.max(
+      progressPercent,
+      40 +
+        Math.round(
+          (Math.min(dialogs.discovered, dialogs.queue.completed + dialogs.queue.unavailable) / dialogs.discovered) * 55
+        )
+    );
+  } else if (
+    messagesComplete &&
+    ["DISCOVERING_DIALOGS", "WAITING_FOR_WORKER", "WAITING_FOR_CREATOR_CONTEXT", "STALLED"].includes(stage)
+  ) {
     progressIndeterminate = true;
   }
   if (authoritative) progressPercent = 100;
@@ -862,7 +942,18 @@ async function getNeverUsedPipelineState({ agencyId, creatorId, db = prisma, now
       creatorId,
       stage,
       authoritative,
-      provisionalReason: authoritative ? null : reasons.join("; "),
+      coverageVersion: 2,
+      coverageRevision,
+      boundary,
+      collectionFromAt,
+      validForMs,
+      coverageLabel,
+      coverageCaveat,
+      terminalUnavailable,
+      terminalReasons: dialogs.terminalReasons,
+      reasonCode,
+      nextStep,
+      provisionalReason: authoritative ? null : reasons.join(". "),
       stale,
       staleReason: stale ? `${staleSources.join(", ")} older than ${Math.round(thresholdMs / 3_600_000)}h` : null,
       progressPercent: Math.max(0, Math.min(100, progressPercent)),
@@ -876,6 +967,7 @@ async function getNeverUsedPipelineState({ agencyId, creatorId, db = prisma, now
         paused: dialogs.paused,
         failed: dialogs.failed,
         unavailable: dialogs.unavailable,
+        temporaryUnavailable,
         pending: dialogs.pending,
         pagesCommitted: dialogs.pagesCommitted,
         messagesCommitted: dialogs.messagesCommitted,
@@ -921,12 +1013,28 @@ function rowToMedia(row) {
   };
 }
 
-async function listVaultNeverUsedMedia({ agencyId, creatorId, offset = 0, limit = 40, type = null, db = prisma }) {
-  const pipelineResult = await getNeverUsedPipelineState({ agencyId, creatorId, db });
-  const pipeline = pipelineResult.pipeline;
-  if (!pipeline?.authoritative) {
+async function listVaultNeverUsedMedia(input) {
+  const db = input.db || prisma;
+  await recoverBeforeRead({ ...input, db });
+  return readMediaSnapshot(db, (tx) => listInSnapshot({ ...input, db: tx }));
+}
+
+async function listInSnapshot({
+  agencyId,
+  creatorId,
+  offset = 0,
+  limit = 40,
+  type = null,
+  db,
+  coverageVersion = 2,
+  coverageRevision,
+}) {
+  const { pipeline } = await readPipelineInSnapshot({ agencyId, creatorId, db, coverageVersion });
+  const changed = coverageRevision != null && coverageRevision !== pipeline.coverageRevision;
+  if (!pipeline.authoritative || changed) {
     return {
       ok: false,
+      ...coverageFields(pipeline),
       creatorId,
       media: [],
       total: 0,
@@ -934,8 +1042,8 @@ async function listVaultNeverUsedMedia({ agencyId, creatorId, offset = 0, limit 
       nextOffset: integer(offset),
       hasMore: false,
       pipeline,
-      code: "VAULT_NEVER_USED_NOT_AUTHORITATIVE",
-      error: pipeline?.provisionalReason || "Initial Messages and dialog scans are incomplete",
+      code: changed ? "VAULT_COVERAGE_CHANGED" : "VAULT_NEVER_USED_NOT_AUTHORITATIVE",
+      error: changed ? "Покрытие изменилось. Обновите список." : pipeline.provisionalReason,
     };
   }
 
@@ -946,17 +1054,38 @@ async function listVaultNeverUsedMedia({ agencyId, creatorId, offset = 0, limit 
     agencyId,
     creatorId,
     catalogActive: true,
+    catalogGeneration: pipeline.messagesCatalog.catalogProof.generation,
     sentCount: 0,
     ...(mediaType ? { mediaType } : {}),
   };
-  const { rows, count: total } = await readMediaPage(db, {
-    where, orderBy: [{ lastSeenAt: "desc" }, { mediaId: "desc" }], offset: safeOffset, limit: safeLimit,
-  });
-  const media = rows.map(rowToMedia);
+  const { rows, count: total } =
+    pipeline.boundary === "window"
+      ? {
+          rows: await windowRows(db, agencyId, creatorId, pipeline, {
+            offset: safeOffset,
+            limit: safeLimit,
+            type: mediaType,
+          }),
+          count: pipeline.projection.byType[mediaType || "all"],
+        }
+      : await readMediaPage(db, {
+          where,
+          orderBy: [{ lastSeenAt: "desc" }, { mediaId: "desc" }],
+          offset: safeOffset,
+          limit: safeLimit,
+        });
+  const media = rows.map((row) => ({
+    ...rowToMedia(row),
+    boundary: pipeline.boundary,
+    collectionFromAt: pipeline.collectionFromAt,
+    coverageRevision: pipeline.coverageRevision,
+    usageState: pipeline.boundary === "window" ? "NOT_SENT_SINCE" : "NEVER_USED",
+  }));
   const nextOffset = safeOffset + media.length;
   return {
     ok: true,
     creatorId,
+    ...coverageFields(pipeline),
     media,
     total,
     offset: safeOffset,
@@ -972,6 +1101,7 @@ module.exports = {
   DEFAULT_STALE_AFTER_MS,
   PROJECTION_CACHE_LIMIT,
   getNeverUsedPipelineState,
+  readPipelineInSnapshot,
   listVaultNeverUsedMedia,
   dialogPipelineState,
   projectionCounts,

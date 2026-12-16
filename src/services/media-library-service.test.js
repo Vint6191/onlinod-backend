@@ -37,6 +37,19 @@ const CREATOR_ID = "creator-1";
 function metadataDb(seed = []) {
   const assets = new Map(seed.map((asset) => [asset.mediaId, { ...asset }]));
   const db = {
+    async $executeRawUnsafe(sql, key) {
+      if (sql === "SET CONSTRAINTS ALL IMMEDIATE") return 0;
+      if (sql.includes('INSERT INTO "VaultCatalogCommitFence"')) { assert.equal(key, AGENCY_ID); return 1; }
+      assert.equal(sql, "SELECT pg_advisory_xact_lock(hashtext($1))");
+      assert.equal(key, JSON.stringify(["vault-catalog-v1", AGENCY_ID, CREATOR_ID]));
+      return 1;
+    },
+    async $queryRawUnsafe(sql, agency, creator) {
+      assert.match(sql, /FROM "VaultAssetDeletion"/);
+      assert.equal(agency, AGENCY_ID);
+      assert.equal(creator, CREATOR_ID);
+      return [{ now: new Date(), blocked: false }];
+    },
     creatorAccount: {
       async findFirst() { return { id: CREATOR_ID }; },
     },
@@ -272,7 +285,9 @@ test("folder membership mutation rejects removing live CUSTOM media from its pin
     // by a244-vault-legacy-fence / a244-vault-pair-sql integration tests.
     $executeRawUnsafe: async (sql, key) => {
       if (sql === "SET CONSTRAINTS ALL IMMEDIATE") { assert.equal(key, undefined); return 0; }
+      if (sql.includes('INSERT INTO "VaultCatalogCommitFence"')) { assert.equal(key, AGENCY_ID); return 1; }
       assert.equal(sql, "SELECT pg_advisory_xact_lock(hashtext($1))");
+      if (key === JSON.stringify(["vault-catalog-v1", AGENCY_ID, CREATOR_ID])) return 1;
       assert.equal(key, JSON.stringify(["vault-folder", "agency-1", "creator-1", "9001", "other"]));
       return 1;
     },

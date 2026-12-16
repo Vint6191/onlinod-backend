@@ -192,8 +192,11 @@ async function syncRows(db, input) {
   // A slow finalizer may have observed an old price before the newer source
   // revision was published *and consumed*. Hold the price row while projecting.
   // Asset CAS alone would otherwise re-read the asset and write the old price.
-  if (!input.order || typeof db.$queryRawUnsafe !== "function") return writeRows(db, input);
+  if (typeof db.$queryRawUnsafe !== "function") return writeRows(db, input);
   return require("./db-transaction-service").runDbTransaction(db, async tx => {
+    await require("./vault-catalog-authority").lockCatalog(tx, input);
+    await require("./vault-deletion-authority").requireCurrentSubmission(tx, input);
+    if (!input.order) return writeRows(tx, input);
     const [order] = await tx.$queryRawUnsafe(
       'SELECT "priceCents" FROM "CustomOrder" WHERE "agencyId"=$1 AND "creatorId"=$2 AND "id"=$3 FOR SHARE',
       input.agencyId, input.creatorId, input.order.id);
@@ -228,7 +231,8 @@ async function writeRows(db, { agencyId, creatorId, submissionId, mediaIds, fold
         customSubmissionId: submissionId || null,
         customFullPriceCents: priceCents,
         catalogActive: true,
-        sortingStatus: folderId ? "SORTED" : "UNSORTED",
+        sortingStatus: folderId ? "SORTED" : "UNKNOWN",
+        folderMembershipKnown: Boolean(folderId),
         folderIds: folderId ? [folderId] : [],
         description: autoDescription,
         accessType: order && priceCents === 0 ? "free" : "paid",
@@ -278,7 +282,7 @@ async function writeRows(db, { agencyId, creatorId, submissionId, mediaIds, fold
         catalogActive: true,
         lastSeenAt: now,
         folderIds: [...folders],
-        ...(folderId ? { sortingStatus: "SORTED" } : {}),
+        ...(folderId ? { sortingStatus: "SORTED", folderMembershipKnown: true } : {}),
         ...desiredAutoMetadata(asset, order),
         ...previewSeed(asset, previewHint),
       };

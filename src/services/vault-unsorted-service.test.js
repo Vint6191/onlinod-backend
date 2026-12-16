@@ -88,7 +88,7 @@ function fixture(existingIds = []) {
     },
     mediaLibraryScanItem: {
       count: async ({ where }) => [...stage.values()].filter((row) => row.jobId === where.jobId).length,
-      findMany: async ({ where }) => [...stage.values()].filter((row) => row.jobId === where.jobId).map((row) => ({ ...row })),
+      findMany: async ({ where }) => [...stage.values()].filter((row) => row.jobId === where.jobId && (!where.mediaId?.in || where.mediaId.in.includes(row.mediaId))).map((row) => ({ ...row })),
       upsert: async ({ where, create, update }) => {
         const mediaId = where.jobId_mediaId.mediaId;
         stage.set(mediaId, stage.has(mediaId) ? { ...stage.get(mediaId), ...update } : { id: `stage-${mediaId}`, ...create });
@@ -124,7 +124,7 @@ const job = {
   id: "job-1",
   agencyId: "agency-1",
   creatorId: "creator-1",
-  params: { mode: "incremental", knownStreakLimit: 3, maxPages: 100 },
+  params: { catalogGeneration: "g", vaultTraversalAuthorityVersion: 2, deletionRevision: "0", mode: "incremental", knownStreakLimit: 3, maxPages: 100 },
 };
 
 test("incremental Unsorted scan stops after the configured consecutive known-media threshold", async () => {
@@ -132,10 +132,10 @@ test("incremental Unsorted scan stops after the configured consecutive known-med
   const result = await applyVaultUnsortedChunk({
     db: fx.db,
     job: { ...job, params: { ...job.params, mode: "incremental" },
-      continuation: { phase: "media", mode: "incremental", messagesFolderId: "messages", offset: 0, pages: 0, scanned: 0, knownStreak: 0, stagedCount: 0 } },
+      continuation: { customFolderIds: ["custom"], phase: "media", mode: "incremental", messagesFolderId: "messages", offset: 0, pages: 0, scanned: 0, knownStreak: 0, stagedCount: 0 } },
     chunkResult: {
-      kind: "vault_unsorted_media_page", sourceOffset: 0, sourceRevision: 0, messagesFolderId: "messages",
-      items: ["m1", "m2", "m3"].map((mediaId) => ({ mediaId, status: "UNSORTED", folderIds: [] })),
+      ...evidence, source: "MESSAGES", rawCount: 3, kind: "vault_unsorted_media_page", sourceOffset: 0, sourceRevision: 0, messagesFolderId: "messages",
+      items: ["m1", "m2", "m3"].map((mediaId) => ({ mediaId, presentFields: ["folderIds"], folderIds: [] })),
       hasMore: true,
       nextOffset: 3,
     },
@@ -155,9 +155,7 @@ test("full scan keeps the last complete generation visible until fenced completi
     db: fx.db,
     job: fullJob,
     chunkResult: {
-      kind: "vault_unsorted_lists_page", sourceOffset: 0, sourceRevision: 0, rawCount: 2, hasMore: false,
-      folders: [{ id: "messages", score: 20, expectedCount: 2 },
-        { id: "custom-1", score: -999, isCustom: true, expectedCount: 1 }],
+      ...listsPage([system, { ...customFolder, id: "custom-1", expectedCount: 1 }]),
     },
   });
   assert.equal(fx.calls.assetDeleteMany.length, 0);
@@ -174,11 +172,11 @@ test("verified full completion refreshes observed rows without shrinking the can
   fx.assets.get("stale").description = "keep me";
   fx.stage.set("fresh", {
     id: "stage-fresh", agencyId: "agency-1", creatorId: "creator-1", jobId: "job-1", mediaId: "fresh",
-    sortingStatus: "SORTED", mediaType: "video", durationSec: 2, thumbUrl: null, previewUrl: null, fullUrl: null,
+    presentFields: ["folderIds","mediaType","duration"], sortingStatus: "SORTED", mediaType: "video", durationSec: 2, thumbUrl: null, previewUrl: null, fullUrl: null,
     folderIds: ["custom"], seenAt: new Date(), createdAt: new Date(), updatedAt: new Date(),
   });
   const fullJob = { ...job, params: { ...job.params, mode: "full" } };
-  const result = await applyVaultUnsortedCompletion({ db: fx.db, job: fullJob, result: { mode: "full", stagedCount: 1, pages: 2, scanned: 1, expectedMediaCount: 1, knownStreak: 0 } });
+  const result = await applyVaultUnsortedCompletion({ db: fx.db, job: fullJob, result: { ...terminal, mode: "full", stagedCount: 1, pages: 2, scanned: 1, expectedMediaCount: 1, knownStreak: 0 } });
   assert.equal(fx.calls.assetDeleteMany.length, 0);
   assert.equal(fx.assets.get("fresh").catalogActive, true);
   assert.equal(fx.assets.get("stale").catalogActive, true);
@@ -194,7 +192,7 @@ test("incomplete full completion merges observed rows and preserves the previous
   for (const mediaId of ["fresh-1", "fresh-2"]) {
     fx.stage.set(mediaId, {
       id: `stage-${mediaId}`, agencyId: "agency-1", creatorId: "creator-1", jobId: "job-1", mediaId,
-      sortingStatus: "UNSORTED", mediaType: "photo", durationSec: 0, thumbUrl: null, previewUrl: null, fullUrl: null,
+      presentFields: ["folderIds","mediaType"], sortingStatus: "UNSORTED", mediaType: "photo", durationSec: 0, thumbUrl: null, previewUrl: null, fullUrl: null,
       folderIds: [], seenAt: new Date(), createdAt: new Date(), updatedAt: new Date(),
     });
   }
@@ -202,7 +200,7 @@ test("incomplete full completion merges observed rows and preserves the previous
   const result = await applyVaultUnsortedCompletion({
     db: fx.db,
     job: fullJob,
-    result: { mode: "full", stagedCount: 2, pages: 45, scanned: 1777, expectedMediaCount: 2104, knownStreak: 0, sourceIncomplete: true },
+    result: { ...terminal, mode: "full", stagedCount: 2, pages: 45, scanned: 1777, expectedMediaCount: 2104, knownStreak: 0, sourceIncomplete: true },
   });
   assert.equal(fx.calls.assetDeleteMany.length, 0);
   assert.equal([...fx.assets.values()].filter((row) => row.catalogActive).length, 3);
@@ -220,14 +218,14 @@ test("unknown source total is merge-only and can never shrink an existing catalo
   const fx = fixture(["old-1", "old-2"]);
   fx.stage.set("new-1", {
     id: "stage-new-1", agencyId: "agency-1", creatorId: "creator-1", jobId: "job-1", mediaId: "new-1",
-    sortingStatus: "UNSORTED", mediaType: "photo", durationSec: 0, thumbUrl: null, previewUrl: null, fullUrl: null,
+    presentFields: ["folderIds","mediaType"], sortingStatus: "UNSORTED", mediaType: "photo", durationSec: 0, thumbUrl: null, previewUrl: null, fullUrl: null,
     folderIds: [], seenAt: new Date(), createdAt: new Date(), updatedAt: new Date(),
   });
   const fullJob = { ...job, params: { ...job.params, mode: "full" } };
   const result = await applyVaultUnsortedCompletion({
     db: fx.db,
     job: fullJob,
-    result: { mode: "full", stagedCount: 1, pages: 18, scanned: 1, expectedMediaCount: 0, knownStreak: 0 },
+    result: { ...terminal, mode: "full", stagedCount: 1, pages: 18, scanned: 1, expectedMediaCount: null, countKnown: false, countBasis: "unknown", knownStreak: 0 },
   });
   assert.equal([...fx.assets.values()].filter((row) => row.catalogActive).length, 3);
   assert.equal(result.publicationMode, "merge");
@@ -254,10 +252,10 @@ test("full Messages page uses one staging UPSERT plus one lightweight snapshot U
   await applyVaultUnsortedChunk({
     db: fx.db,
     job: { ...job, params: { ...job.params, mode: "full" },
-      continuation: { phase: "media", mode: "full", messagesFolderId: "messages", offset: 0, pages: 0, scanned: 0, knownStreak: 0, stagedCount: 0 } },
+      continuation: { customFolderIds: ["custom"], phase: "media", mode: "full", messagesFolderId: "messages", offset: 0, pages: 0, scanned: 0, knownStreak: 0, stagedCount: 0 } },
     chunkResult: {
-      kind: "vault_unsorted_media_page", sourceOffset: 0, sourceRevision: 0, messagesFolderId: "messages",
-      items: ["m1", "m2", "m3"].map((mediaId) => ({ mediaId, status: "UNSORTED", mediaType: "photo", folderIds: [] })),
+      ...evidence, source: "MESSAGES", rawCount: 3, kind: "vault_unsorted_media_page", sourceOffset: 0, sourceRevision: 0, messagesFolderId: "messages",
+      items: ["m1", "m2", "m3"].map((mediaId) => ({ mediaId, presentFields: ["folderIds","mediaType"], mediaType: "photo", folderIds: [] })),
       hasMore: true,
       nextOffset: 3,
     },
@@ -268,7 +266,7 @@ test("full Messages page uses one staging UPSERT plus one lightweight snapshot U
   assert.equal(fx.calls.assetCounts, 0, "full pages must not recount the published catalog");
   assert.match(rawCalls[0].sql, /INSERT INTO "MediaLibraryScanItem"/);
   assert.match(rawCalls[0].sql, /ON CONFLICT \("jobId", "mediaId"\) DO UPDATE/);
-  assert.equal(rawCalls[0].params.length, 3 * 15);
+  assert.equal(rawCalls[0].params.length, 3 * 16);
   assert.match(rawCalls[1].sql, /UPDATE "VaultUnsortedSnapshot"/);
   assert.match(rawCalls[1].sql, /jsonb_build_object/);
   assert.doesNotMatch(rawCalls[1].sql, /catalog_counts/);
@@ -285,12 +283,12 @@ test("incremental page refreshes exact published counts in the snapshot UPDATE",
   await applyVaultUnsortedChunk({
     db: fx.db,
     job: { ...job, params: { ...job.params, mode: "incremental" },
-      continuation: { phase: "media", mode: "incremental", messagesFolderId: "messages", offset: 0, pages: 0, scanned: 0, knownStreak: 0, stagedCount: 0 } },
+      continuation: { customFolderIds: ["custom"], phase: "media", mode: "incremental", messagesFolderId: "messages", offset: 0, pages: 0, scanned: 0, knownStreak: 0, stagedCount: 0 } },
     chunkResult: {
-      kind: "vault_unsorted_media_page", sourceOffset: 0, sourceRevision: 0, messagesFolderId: "messages",
+      ...evidence, source: "MESSAGES", rawCount: 2, kind: "vault_unsorted_media_page", sourceOffset: 0, sourceRevision: 0, messagesFolderId: "messages",
       items: [
-        { mediaId: "known-unsorted", status: "SORTED", folderIds: ["custom"] },
-        { mediaId: "new-sorted", status: "SORTED", folderIds: ["custom"] },
+        { mediaId: "known-unsorted", presentFields: ["folderIds"], folderIds: ["custom"] },
+        { mediaId: "new-sorted", presentFields: ["folderIds"], folderIds: ["custom"] },
       ],
       hasMore: true,
       nextOffset: 2,
@@ -302,7 +300,7 @@ test("incremental page refreshes exact published counts in the snapshot UPDATE",
   const snapshotCall = rawCalls.find((entry) => /UPDATE "VaultUnsortedSnapshot"/.test(entry.sql));
   assert.ok(snapshotCall);
   assert.match(snapshotCall.sql, /WITH catalog_counts AS/);
-  assert.match(snapshotCall.sql, /COUNT\(\*\) FILTER \(WHERE "sortingStatus" = 'UNSORTED'\)/);
+  assert.match(snapshotCall.sql, /COUNT\(\*\) FILTER \(WHERE "sortingStatus" = 'UNSORTED' AND "folderMembershipKnown" IS DISTINCT FROM false\)/);
   assert.match(snapshotCall.sql, /"itemsCount" = catalog_counts\."itemsCount"/);
   assert.equal(snapshotCall.params.length, 11);
 });
@@ -334,7 +332,10 @@ test("orphaned RUNNING Messages snapshot is reconciled from its terminal job", a
   assert.equal(state.snapshot.scan.status, "COMPLETED");
   assert.equal(state.snapshot.scan.pages, 12);
   assert.equal(state.snapshot.scan.scanned, 480);
-  assert.equal(state.snapshot.lastFullScanAt, "2026-07-18T10:15:00.000Z");
+  // VS-05: DONE on an old protocol is useful for progress, never proof.
+  assert.equal(state.snapshot.lastFullScanAt, null);
+  assert.equal(state.snapshot.scan.catalogVerified, false);
+  assert.equal(state.snapshot.lastMergeScanAt, "2026-07-18T10:15:00.000Z");
 });
 
 test("orphan reconciliation never upgrades a merge-only full scan to verified", async () => {
@@ -372,23 +373,20 @@ test("orphan reconciliation never upgrades a merge-only full scan to verified", 
   assert.equal(state.snapshot.scan.warning, "source incomplete");
 });
 
-test("Vault selects by score, count, preferred id and does not finish prematurely", async () => {
+test("VC-01 | Vault rejects score and preferred-id guesses and does not finish prematurely", async () => {
   const fx = fixture();
   const full = { ...job, params: { ...job.params, mode: "full", preferredMessagesFolderId: "preferred" } };
-  const lists = expectedCount => applyVaultUnsortedChunk({ db: fx.db, job: full, chunkResult: {
-    kind: "vault_unsorted_lists_page", sourceOffset: 0, sourceRevision: 0, rawCount: 3, hasMore: false,
-    folders: [{ id: "a", score: 20, expectedCount: 80 }, { id: "unrelated", score: 5, expectedCount: 5000 },
-      { id: "preferred", score: 20, expectedCount }],
-  } });
-  assert.equal((await lists(1)).jobContinuationOverride.messagesFolderId, "a");
-  const begin = (await lists(80)).jobContinuationOverride;
+  const lists = folders => applyVaultUnsortedChunk({ db: fx.db, job: full, chunkResult: listsPage(folders) });
+  const preferred = { ...system, id: "preferred", expectedCount: 80 };
+  await assert.rejects(lists([system, preferred]), { code: "VAULT_SOURCE_FOLDER_AMBIGUOUS" });
+  const begin = (await lists([preferred])).jobContinuationOverride;
   assert.equal(begin.messagesFolderId, "preferred");
   assert.equal(begin.expectedCount, 80);
   const media = (continuation, items) => applyVaultUnsortedChunk({ db: fx.db, job: { ...full, continuation }, chunkResult: {
-    kind: "vault_unsorted_media_page", sourceOffset: continuation.offset, sourceRevision: continuation.pageRevision,
-    messagesFolderId: "preferred", items, hasMore: false,
+    ...evidence, source: "MESSAGES", kind: "vault_unsorted_media_page", sourceOffset: continuation.offset, sourceRevision: continuation.pageRevision,
+    messagesFolderId: "preferred", items, rawCount: items.length, hasMore: false,
   } });
-  let cursor = (await media(begin, [{ mediaId: "fresh" }])).jobContinuationOverride;
+  let cursor = (await media(begin, [photo("fresh")])).jobContinuationOverride;
   assert.equal(cursor.offset, 1);
   for (let i = 1; i <= 3; i++) {
     const retry = await media(cursor, []);
@@ -400,4 +398,172 @@ test("Vault selects by score, count, preferred id and does not finish prematurel
   const final = await media(cursor, []);
   assert.equal(final.completionResult.sourceIncomplete, true);
   assert.match(final.completionResult.incompleteReason, /previous catalog rows preserved/);
+});
+
+const evidence = { traversalVersion: 2, catalogGeneration: "g" };
+const terminal = { ...evidence, sourceKind: "MESSAGES", messagesFolderId: "messages", countKnown: true,
+  countBasis: "total", confirmedEnd: true, sourceIncomplete: false };
+const options = { ...job.params, catalogGeneration: "g", vaultTraversalAuthorityVersion: 2, deletionRevision: "0" };
+const system = { id: "messages", name: "Messages", type: "system", source: "MESSAGES", score: 20, isCustom: false,
+  canDelete: false, canUpdate: false, countKnown: true, expectedCount: 2, countBasis: "total", typeCounts: {} };
+const customFolder = { ...system, source: "CUSTOM", type: "custom", isCustom: true, id: "100", name: "Client" };
+const catalogJob = { ...job, params: { ...options, mode: "full" } };
+const listsPage = (folders, patch = {}) => ({ ...evidence, kind: "vault_unsorted_lists_page", source: "VAULT",
+  sourceRevision: 0, sourceOffset: 0, folders, rawCount: folders.length, hasMore: false, ...patch });
+function scan(fx, instance = catalogJob) {
+  let point = null;
+  async function step(chunkResult) {
+    const t = await applyVaultUnsortedChunk({ db: fx.db, job: { ...instance, continuation: point }, chunkResult });
+    point = t.jobContinuationOverride || t.completionResult;
+    return t;
+  }
+  return {
+    lists: (folders, patch) => step(listsPage(folders, { sourceRevision: point?.pageRevision ?? 0, sourceOffset: point?.offset ?? 0, ...patch })),
+    page: (items, patch) => step({ ...evidence, source: "MESSAGES", kind: "vault_unsorted_media_page", sourceOffset: point.offset,
+      sourceRevision: point.pageRevision, messagesFolderId: point.messagesFolderId, items, rawCount: items.length, hasMore: false, ...patch }),
+    done: () => applyVaultUnsortedCompletion({ db: fx.db, job: instance, result: point }),
+  };
+}
+const photo = mediaId => ({ mediaId, mediaType: "photo", presentFields: ["mediaType"] });
+test("VC-01 | single nonempty Posts, conflicting system evidence and ambiguous pages cannot select Messages", async () => {
+  const run = scan(fixture());
+  const posts = { ...system, source: "POSTS", id: "posts", name: "Posts", score: 1 };
+  await assert.rejects(run.lists([posts]), { code: "VAULT_SOURCE_FOLDER_MISSING" });
+  await assert.rejects(run.lists([{ ...posts, source: "MESSAGES" }]), { code: "VAULT_SOURCE_PAGE_INVALID" });
+  await run.lists([system], { hasMore: true });
+  await assert.rejects(run.lists([{ ...system, id: "second" }]), { code: "VAULT_SOURCE_FOLDER_AMBIGUOUS" });
+});
+test("VC-01 VC-06 | a page from the wrong generation/source or with gaps cannot advance the checkpoint", async () => {
+  for (const patch of [{ catalogGeneration: "other" }, { source: "POSTS" }, { nextOffset: 4 }, { rawCount: 2 }]) {
+    const fx = fixture(), run = scan(fx);
+    await run.lists([system]);
+    await assert.rejects(run.page([photo("41")], patch), { code: "VAULT_SOURCE_PAGE_INVALID" });
+    assert.equal(fx.stage.size, 0);
+  }
+});
+test("VC-06 | a missing folder row or unproven terminal marker is never a complete list", async () => {
+  await assert.rejects(scan(fixture()).lists([system], { rawCount: 2 }), { code: "VAULT_SOURCE_PAGE_INVALID" });
+  await assert.rejects(scan(fixture()).lists([system], { hasMore: null }), { code: "VAULT_SOURCE_PAGE_INVALID" });
+});
+test("VC-02 | confirmed empty set differs from an unknown count and retained historical rows", async () => {
+  const fx = fixture(["old"]), run = scan(fx);
+  await run.lists([{ ...system, expectedCount: 0 }]);
+  await run.page([]);
+  const result = await run.done();
+  assert.equal(result.snapshot.scan.catalogVerified, true);
+  assert.equal(result.snapshot.catalogProof.count, 0);
+  assert.equal(fx.assets.get("old").catalogActive, true);
+  assert.notEqual(fx.assets.get("old").catalogGeneration, "g");
+});
+test("VC-02 | surplus, incomplete type totals and absent media end cannot certify a catalog", async () => {
+  for (const [folder, patch] of [
+    [{ expectedCount: 1 }, {}], [{ expectedCount: 2, typeCounts: { video: 1 } }, {}],
+    [{ expectedCount: null, countKnown: false, countBasis: "unknown", typeCounts: { photo: 2 } }, {}],
+    [{ expectedCount: 2 }, { hasMore: null }],
+  ]) {
+    const fx = fixture(), run = scan(fx);
+    await run.lists([{ ...system, ...folder }]);
+    await run.page([photo("41"), photo("42")], patch);
+    const saved = await run.done();
+    assert.equal(saved.snapshot.scan.catalogVerified, false);
+    assert.equal(saved.publicationMode, "merge");
+  }
+});
+test("VC-05 | sparse duplicates preserve folder, video, duration and source URL across stage and publication", async () => {
+  const fx = fixture(["42"]), run = scan(fx);
+  const video = { mediaId: "42", mediaType: "video", duration: 88, fullUrl: "https://fixture.invalid/a", folderIds: ["100"],
+    sorted: true, presentFields: ["mediaType", "duration", "fullUrl", "folderIds"] };
+  const sparse = { mediaId: "42", presentFields: [] };
+  await run.lists([system, customFolder]);
+  await run.page([video, sparse], { hasMore: true });
+  assert.equal(fx.stage.get("42").durationSec, 88);
+  await run.page([sparse, photo("41")]);
+  const result = await run.done();
+  const a = fx.assets.get("42");
+  assert.deepEqual([a.mediaType, a.durationSec, a.fullUrl, a.folderIds, a.sortingStatus], ["video", 88, video.fullUrl, ["100"], "SORTED"]);
+  assert.equal(result.snapshot.scan.catalogVerified, true);
+  assert.equal(fx.assets.get("41").folderMembershipKnown, false);
+  assert.equal(a.catalogGeneration, result.snapshot.catalogProof.generation);
+});
+test("VS-05 | dates and legacy verified flags cannot stand in for catalog source proof", () => {
+  const payload = snapshotPayload({ payload: { lastFullScanAt: "2026-11-01T20:00:00.000Z", scan: { status: "COMPLETED", catalogVerified: true } } });
+  assert.equal(payload.scan.catalogVerified, false);
+});
+
+test("VC-02 | four complete type counters establish a total but conflicting totals do not", async () => {
+  for (const [expectedCount, exact] of [[2,true],[3,false]]) {
+    const fx = fixture(), run = scan(fx);
+    await run.lists([{ ...system, countBasis:"types", expectedCount, typeCounts:{ photo:2,video:0,audio:0,gif:0 } }]);
+    await run.page([photo("41"),photo("42")]);
+    if (!exact) for (let i=0;i<4;i++) await run.page([]);
+    const result = await run.done();
+    assert.equal(result.snapshot.scan.catalogVerified, exact);
+  }
+});
+
+test("VC-06 | empty list retries are finite, DB-clocked and do not consume the cursor", async () => {
+  const now = new Date("2026-10-12T13:15:00Z");
+  const run = scan(fixture(), {...catalogJob,vaultPageNow:now});
+  for (let i=0;i<3;i++) {
+    const point = (await run.lists([], {hasMore:true})).jobContinuationOverride;
+    assert.equal(point.pageRevision, i+1);
+    assert.equal(point.offset, 0);
+    assert.equal(Date.parse(point.retryAt)-Number(now), 1500);
+  }
+  await assert.rejects(run.lists([], {hasMore:true}), {code:"VAULT_FOLDER_RETRIES_EXHAUSTED"});
+});
+
+test("VC-05 | competing unordered types cannot replace a known value or certify a generation", async () => {
+  const fx = fixture(["41"]);
+  fx.assets.get("41").mediaType = "audio";
+  const run = scan(fx);
+  await run.lists([{ ...system, expectedCount:1 }]);
+  await run.page([photo("41"),{ ...photo("41"),mediaType:"video" }], {hasMore:true});
+  await run.page([photo("41")]);
+  const result = await run.done();
+  assert.equal(fx.assets.get("41").mediaType,"audio");
+  assert.equal(result.snapshot.scan.catalogVerified,false);
+});
+
+test("VC-03 | publication validates staged size before excluding deletions", async () => {
+  const fx = fixture(), run = scan(fx);
+  await run.lists([system]);
+  await run.page([photo("41"),photo("42")]);
+  fx.db.vaultAssetDeletion = { findMany: async ({where}) => {
+    assert.equal(where.revision.gt, 0n);
+    return [{mediaId:"42"}];
+  } };
+  const result = await run.done();
+  assert.equal(result.seenByJob,2);
+  assert.equal(result.snapshot.scan.catalogVerified,false);
+  assert.deepEqual([...fx.assets.keys()],["41"]);
+  assert.equal(fx.stage.size,0);
+});
+
+test("VC-05 | late publication keeps properties changed at or after admission", async () => {
+  const fx = fixture(["41"]);
+  const catalogStartedAt = "2026-11-01T00:00:00Z";
+  const run = scan(fx, {...catalogJob,params:{...catalogJob.params,catalogStartedAt}});
+  await run.lists([{...system,expectedCount:1}]);
+  await run.page([{...photo("41"),presentFields:["mediaType","folderIds"],folderIds:[]}]);
+  Object.assign(fx.assets.get("41"),{mediaType:"video",updatedAt:new Date(catalogStartedAt),folderIds:["high"],sortingStatus:"SORTED"});
+  await run.done();
+  assert.equal(fx.assets.get("41").mediaType,"video");
+  assert.deepEqual(fx.assets.get("41").folderIds,["high"]);
+});
+
+test("VC-01 | conflicting directory identities on distinct pages are rejected even for auxiliary folders", async () => {
+  const run = scan(fixture());
+  await run.lists([system,customFolder],{hasMore:true});
+  await assert.rejects(run.lists([{ ...customFolder,name:"renamed" }]),{code:"VAULT_SOURCE_FOLDER_AMBIGUOUS"});
+});
+
+test("VC-02 | observations beyond a contradictory end remain merge-only", async () => {
+  const run = scan(fixture());
+  await run.lists([system]);
+  await run.page([photo("41")]);
+  await run.page([photo("42")]);
+  const saved = await run.done();
+  assert.equal(saved.seenByJob,2);
+  assert.equal(saved.snapshot.scan.catalogVerified,false);
 });

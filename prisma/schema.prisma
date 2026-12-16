@@ -4210,6 +4210,8 @@ enum CreatorMediaAssetSource {
 }
 
 model CreatorMediaAsset {
+  catalogGeneration     String?
+  folderMembershipKnown Boolean?
   id                   String                  @id @default(cuid())
   agencyId             String
   creatorId            String
@@ -4417,6 +4419,7 @@ model CreatorMediaFinancialAdoptionState {
 }
 
 model MediaLibraryScanItem {
+  presentFields Json?
   id            String   @id @default(cuid())
   agencyId      String
   creatorId     String
@@ -5150,6 +5153,7 @@ model HiddenOnlineUser {
 }
 
 model DialogScanState {
+  dialogRetryState            Json?
   id                          String    @id @default(cuid())
   agencyId                    String
   creatorId                   String
