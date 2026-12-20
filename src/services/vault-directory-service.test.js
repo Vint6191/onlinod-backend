@@ -29,7 +29,7 @@ function matchesWhere(row, where = {}) {
 function fakeDb(moneyState = { available: true, pending: false }) {
   const catalog = [
     {
-      id: "c1", mediaId: "m1", mediaType: "video", catalogGeneration:"cat", catalogActive: true,
+      id: "c1", mediaId: "m1", mediaType: "video", catalogActive: true,
       sortingStatus: "SORTED", sentCount: 3, soldCount: 2, notOpenedCount: 1,
       freeCount: 0, revenueCents: 5000, averagePriceCents: 2500,
       uniqueBuyers: 2, lastSoldAt: date(), thumbUrl: "https://cdn/x.jpg",
@@ -37,7 +37,7 @@ function fakeDb(moneyState = { available: true, pending: false }) {
       updatedAt: date(), usageUpdatedAt: date(), lastSeenAt: date(),
     },
     {
-      id: "c3", mediaId: "m3", mediaType: "photo", catalogGeneration:"cat", catalogActive: true,
+      id: "c3", mediaId: "m3", mediaType: "photo", catalogActive: true,
       sortingStatus: "UNSORTED", sentCount: 0, soldCount: 0, notOpenedCount: 0,
       freeCount: 0, revenueCents: 0, averagePriceCents: 0, uniqueBuyers: 0,
       lastSoldAt: null, thumbUrl: null, previewUrl: null, fullUrl: null,
@@ -61,9 +61,8 @@ function fakeDb(moneyState = { available: true, pending: false }) {
     async $queryRawUnsafe(sql, ...params) {
       if (sql === 'SELECT clock_timestamp() AS "authorityNow"') {
         assert.equal(params.length, 0);
-        return [{ authorityNow: date() }];
+        return [{ authorityNow: new Date("2026-12-13T12:00:00Z") }];
       }
-      if (sql.includes("vault_usage_coverage_v2")) return [{reason:null,fromAt:null}];
       if (sql.includes('FROM "VaultCatalogOwner"')) {
         assert.match(sql, /WHERE "agencyId"=\$1 AND "creatorId"=\$2/);
         assert.deepEqual(params, ["agency-1", "creator-1"]);
@@ -94,7 +93,7 @@ function fakeDb(moneyState = { available: true, pending: false }) {
       }
 
       assert.match(sql, /GROUP BY "mediaType"/);
-      assert.deepEqual(params, sql.includes('"catalogGeneration"') ? ["agency-1","creator-1","cat"] : ["agency-1", "creator-1"]);
+      assert.deepEqual(params, ["agency-1", "creator-1"]);
       const byType = new Map();
       for (const row of catalog) {
         if (!String(row.mediaId || '').trim()) continue;
@@ -132,9 +131,7 @@ function fakeDb(moneyState = { available: true, pending: false }) {
           payload: {
             schema: 3, kind: "vault_unsorted_snapshot", messagesFolderId: "messages",
             lastFullScanAt: date().toISOString(), lastIncrementalScanAt: null,
-            catalogProof:{version:2,sourceKind:"MESSAGES",generation:"cat",jobId:"messages-job",messagesFolderId:"messages",
-              count:catalog.length,verifiedAt:date().toISOString()},
-            scan: { catalogVerified:true, status: "COMPLETED", mode: "full", jobId: "messages-job", pages: 4, scanned: 120, knownStreak: 0, startedAt: date().toISOString(), completedAt: date().toISOString(), lastError: null },
+            scan: { status: "COMPLETED", mode: "full", jobId: "messages-job", pages: 4, scanned: 120, knownStreak: 0, startedAt: date().toISOString(), completedAt: date().toISOString(), lastError: null },
           },
         };
       },
@@ -143,7 +140,7 @@ function fakeDb(moneyState = { available: true, pending: false }) {
       async findMany() { return [{ initialScanComplete: true, status: "COMPLETED", pagesProcessed: 3, messagesProcessed: 90, lastError: null, lastFullScanAt: date(), lastIncrementalScanAt: null, updatedAt: date() }]; },
     },
     dialogScanRun: {
-      async findMany(args) { if (args.where.status) return []; return [{ id: "discovery-run", jobId: "discovery-job", status: "COMPLETED", pagesProcessed: 1, purchaseSignals: 1, completedAt: date(), updatedAt: date() }]; },
+      async findMany() { return [{ id: "discovery-run", jobId: "discovery-job", status: "COMPLETED", pagesProcessed: 1, purchaseSignals: 1, completedAt: date(), updatedAt: date() }]; },
       async findFirst() { return { updatedAt: date(), completedAt: date(), lastError: null }; },
     },
     jobInstance: {
@@ -174,14 +171,13 @@ test("Media Library membership is protection while usage stays independently agg
   assert.equal(result.summary.protectedMediaCount, 2);
 });
 
-test("VS-01: omitting pipeline does not bypass evaluation of coverage", async () => {
+test("catalog media stays pending until initial Messages and dialog scans are authoritative", async () => {
   const result = await getVaultDirectoryIntelligence({
     agencyId: "agency-1", creatorId: "creator-1", mediaIds: ["m3"], includePipeline: false, db: fakeDb(),
   });
   assert.equal(result.pipeline, null);
-  assert.equal(result.analytics[0].usageState, "NEVER_USED");
-  assert.equal(result.analytics[0].neverUsed, true);
-  assert.equal(result.analytics[0].coverageRevision,result.coverageRevision);
+  assert.equal(result.analytics[0].usageState, "PENDING");
+  assert.equal(result.analytics[0].neverUsed, false);
 });
 
 test("pending ownership evidence suppresses saved revenue availability throughout Vault Directory", async () => {

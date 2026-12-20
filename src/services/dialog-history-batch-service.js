@@ -85,20 +85,6 @@ function isTerminalDialogAbsence(value) {
   return isTerminalDialogOutcome(value);
 }
 
-// A 404, stale address or free-form error is not proof of permanent closure.
-// Keep the retry budget on the frozen dialog, across devices and lease changes.
-function terminalReason(value) {
-  if (value.unavailable !== true || !Number.isSafeInteger(value.localMessageCount) || value.localMessageCount < 0 || value.retryable !== false || ![200, 400, 403, 404, 410, 422].includes(value.status)) return null;
-  return /^DIALOG_UNAVAILABLE_(FAN_DELETED|FAN_BLOCKED|ACCESS_CLOSED)$/.exec(value.code)?.[1] || null;
-}
-function retryReady(generation, now) {
-  return [
-    { dialogRetryState: { equals: require("@prisma/client").Prisma.DbNull } },
-    { dialogRetryState: { path: ["generation"], not: generation } },
-    { dialogRetryState: { path: ["nextAtMs"], lte: now.getTime() } },
-  ];
-}
-
 function compactResult(raw) {
   const value = object(raw);
   return {
@@ -123,7 +109,6 @@ function compactResult(raw) {
     error: clean(value.error, 2_000),
     code: clean(value.code, 120),
     status: value.status == null ? null : integer(value.status, 0, 0, 599),
-    terminal: terminalReason(value),
     unavailable: isTerminalDialogAbsence(value),
     reusedLocal: value.reusedLocal === true,
   };
@@ -511,7 +496,6 @@ async function claimDialogHistoryBatchTx(db, input) {
   // enumerating dialogs.
   let first = null;
   let completedDiscovery = null;
-  const eligibleAt = await dbAuthorityNow({ db, fallbackNow: new Date() });
   const controlledCreators = new Map();
   const settledCreators = [];
   for (const candidateCreatorId of allowedCreatorIds) {
@@ -533,7 +517,6 @@ async function claimDialogHistoryBatchTx(db, input) {
         generation: integer(latestDiscovery.generation, 0),
         dialogId: { notIn: ["__dialog_discovery__", DIALOG_HISTORY_BATCH_DIALOG_ID] },
         status: "PLANNED",
-        OR: retryReady(integer(latestDiscovery.generation, 0), eligibleAt),
       },
       orderBy: [{ updatedAt: "asc" }, { dialogId: "asc" }],
     });
@@ -615,7 +598,6 @@ async function claimDialogHistoryBatchTx(db, input) {
       generation,
       dialogId: { notIn: ["__dialog_discovery__", DIALOG_HISTORY_BATCH_DIALOG_ID] },
       status: "PLANNED",
-      OR: retryReady(generation, eligibleAt),
     },
     orderBy: [{ updatedAt: "asc" }, { dialogId: "asc" }],
     take: wanted * 3,
@@ -913,10 +895,6 @@ async function completeDialogHistoryBatchTx(tx, input) {
     let duplicates = 0;
     let skippedHistory = 0;
 
-    const prior = new Map((await tx.dialogScanState.findMany({
-      where: { agencyId: run.agencyId, creatorId: run.creatorId, activeRunId: run.id, dialogId: { in: claimedDialogs } },
-      select: { dialogId: true, dialogRetryState: true },
-    })).map(row => [row.dialogId, row.dialogRetryState]));
     const expectedSources = [];
     for (const dialogId of claimedDialogs) {
       const result = results.get(dialogId) || {
@@ -948,7 +926,6 @@ async function completeDialogHistoryBatchTx(tx, input) {
           where: { agencyId: run.agencyId, creatorId: run.creatorId, dialogId, activeRunId: run.id },
           data: {
             status: "READY",
-            dialogRetryState: { generation: run.generation, attempts: 0, nextAtMs: 0 },
             ...(itemMode === "initial"
               ? { initialScanComplete: true, lastFullScanAt: now }
               : { lastIncrementalScanAt: now }),
@@ -977,37 +954,45 @@ async function completeDialogHistoryBatchTx(tx, input) {
             generation: run.generation, forceFull: continuation.forceChildFull === true,
             usageEpoch: result.usageEpoch, usageRevision: result.usageRevision, usageDialogId: result.usageDialogId});
         }
-      } else {
-        const previous = prior.get(dialogId);
-        const attempts = (previous?.generation === run.generation ? integer(previous.attempts, 0, 0, 3) : 0) + 1;
-        const terminal = result.terminal;
-        const retryable = result.retryable !== false || result.unavailable || result.status === 429
-          || result.status === 0 || result.status >= 500 || result.status === 408;
-        const delay = retryable && !terminal ? [30000, 120000][attempts - 1] : 0;
-        const status = terminal ? "UNAVAILABLE" : delay ? "PLANNED" : "FAILED";
-        const code = result.status ? "HTTP_" + result.status : "UNCONFIRMED";
-        const lastError = terminal ? "DIALOG_TERMINAL:" + terminal
-          : delay ? "DIALOG_TEMPORARY:" + code
-          : retryable ? "DIALOG_TEMPORARY_EXHAUSTED:" + code : result.error || "Dialog batch item failed";
-        const changed = await tx.dialogScanState.updateMany({
+      } else if (result.unavailable === true) {
+        unavailable += 1;
+        const reason = [result.code || "DIALOG_UNAVAILABLE", result.status ? `HTTP ${result.status}` : null, result.error]
+          .filter(Boolean)
+          .join(": ")
+          .slice(0, 2_000);
+        await tx.dialogScanState.updateMany({
           where: { agencyId: run.agencyId, creatorId: run.creatorId, dialogId, activeRunId: run.id },
           data: {
-            status, activeRunId: null, activeJobId: null, lastError,
-            dialogRetryState: { generation: run.generation, attempts, terminal: terminal || null,
-              ...(terminal ? { knownCount: result.localMessageCount, usageDialogId: result.usageDialogId || dialogId,
-                usageEpoch: result.usageEpoch || null, usageRevision: result.usageRevision || null } : {}),
-              nextAtMs: delay ? now.getTime() + delay : 0 },
+            // Terminal only for this discovery generation. A later discovery
+            // can plan the dialog again if the block/geo restriction changes.
+            status: "UNAVAILABLE",
+            activeRunId: null,
+            activeJobId: null,
+            lastError: reason || "DIALOG_UNAVAILABLE",
           },
         });
-        if (terminal) {
-          unavailable += 1;
-          if (changed.count === 1 && result.localMessageCount > 0) {
-            expectedSources.push({dialogId, fanId: claimedItems.find(item => item.dialogId === dialogId)?.fanId,
-              generation: run.generation, forceFull: false, usageEpoch: result.usageEpoch,
-              usageRevision: result.usageRevision, usageDialogId: result.usageDialogId});
-          }
-        } else if (delay) replanned += 1;
-        else failed += 1;
+      } else if (result.retryable !== false) {
+        replanned += 1;
+        await tx.dialogScanState.updateMany({
+          where: { agencyId: run.agencyId, creatorId: run.creatorId, dialogId, activeRunId: run.id },
+          data: {
+            status: "PLANNED",
+            activeRunId: null,
+            activeJobId: null,
+            lastError: result.error || "Dialog batch item will be retried",
+          },
+        });
+      } else {
+        failed += 1;
+        await tx.dialogScanState.updateMany({
+          where: { agencyId: run.agencyId, creatorId: run.creatorId, dialogId, activeRunId: run.id },
+          data: {
+            status: "FAILED",
+            activeRunId: null,
+            activeJobId: null,
+            lastError: result.error || "Dialog batch item failed",
+          },
+        });
       }
     }
 

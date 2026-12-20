@@ -63,28 +63,9 @@ async function expectUsageSources(tx, { agencyId, creatorId }, items) {
 // A new incremental discovery can legitimately skip an unchanged dialog.
 // Its previously committed expectation remains valid unless the plan forced
 // a fresh full scan. A new initial/changed dialog starts a new expectation.
-const sourceOutdated = `expected->>'epoch' IS NULL OR latest->>'epoch' IS DISTINCT FROM expected->>'epoch'
-        OR (forced AND expected->>'generation' IS DISTINCT FROM generation::text)
-        OR ((forced OR expected->>'forceFull'='true') AND latest->>'generation' IS DISTINCT FROM expected->>'generation')
-        OR CASE WHEN latest->>'revision' ~ '^[0-9]{1,20}$' AND expected->>'revision' ~ '^[0-9]{1,20}$'
-           THEN (latest->>'revision')::numeric < (expected->>'revision')::numeric ELSE true END`;
-const attachmentCases = `    -- Paid MESSAGE sales without a message/fan link have no message
-    -- projection row yet. Their absence cannot prove a zero either.
-    WHEN EXISTS(SELECT 1 FROM "CreatorSale" s
-      WHERE s."creatorId"=$1 AND s."saleType"='MESSAGE'
-        AND lower(btrim(COALESCE(s."transactionStatus",'')))=ANY($3::text[])
-        AND NOT EXISTS(SELECT 1 FROM "CreatorMediaSaleLink" l
-          WHERE l."saleId"=s.id AND l."creatorId"=s."creatorId" AND l."agencyId"=s."agencyId"
-            AND l."proofActive" AND l."sourceKey" IS NOT NULL AND l."messageId" IS NOT NULL))
-      THEN 'MEDIA_ATTACHMENTS_PENDING'
-    WHEN EXISTS(SELECT 1 FROM "CreatorMediaMessageFinancialState" f
-      WHERE f."creatorId"=$1 AND f."proofActive" AND NOT EXISTS (
-        SELECT 1 FROM "CreatorMediaMessageEvidence" e
-        WHERE e."creatorId"=$1 AND e."sourceKey"=f."sourceKey" AND e."messageId"=f."messageId"))
-      THEN 'MEDIA_ATTACHMENTS_PENDING'
-`;
-const planCtes = `  discovery AS (
-    SELECT r."agencyId",r.id,r."completedAt",r.status,r.generation,r.progress,r."pagesProcessed",
+const coverageCtes = `
+  discovery AS (
+    SELECT r."agencyId",r.status,r.generation,r.progress,r."pagesProcessed",
       COALESCE((r.continuation->'forceChildFull')='true'::jsonb,
         (j.params->'forceChildFull')='true'::jsonb,false) AS forced
     FROM "DialogScanRun" r LEFT JOIN "JobInstance" j ON j.id=r."jobId"
@@ -92,8 +73,7 @@ const planCtes = `  discovery AS (
     ORDER BY r."createdAt" DESC,r.id DESC LIMIT 1
   ),
   manifest AS MATERIALIZED (
-    SELECT s."sourceKey",s."agencyId",s."updatedAt",s.coverage->>'version' AS version,
-      s.coverage->>'awaitingCompleteReason' AS awaiting,s."factProtocol",s.coverage->'expected' AS expected,
+    SELECT s."sourceKey",s."agencyId",s."factProtocol",s.coverage->'expected' AS expected,
       s.coverage->'latest' AS latest,s.coverage->>'completedAt' AS completed,
       s.coverage->>'unknownReason' AS reason,
       CASE WHEN s.coverage->>'unknownMessageCount' ~ '^[0-9]{1,12}$'
@@ -102,7 +82,7 @@ const planCtes = `  discovery AS (
   ),
   checked AS (
     SELECT st."dialogId",st."initialScanComplete",st.status,st."incrementalGapOpen",st.generation,
-      m.*,d.forced,st."lastError",st."dialogRetryState"
+      m.*,d.forced
     FROM discovery d
     JOIN "DialogScanState" st ON st."agencyId"=d."agencyId" AND st."creatorId"=$1
       AND st.generation=d.generation AND st."dialogId" NOT IN ('__dialog_discovery__','__dialog_history_batch__')
@@ -110,13 +90,15 @@ const planCtes = `  discovery AS (
       'local-snapshot:' || encode(sha256(convert_to(st."creatorId",'UTF8') ||
         decode('00','hex') || convert_to(st."dialogId",'UTF8')),'hex')
   ),
-`;
-const coverageCtes = `
-${planCtes}  history AS (
+  history AS (
     SELECT COUNT(DISTINCT "dialogId") AS dialogs,
       BOOL_OR(NOT "initialScanComplete" OR "incrementalGapOpen" OR status NOT IN ('READY','COMPLETED')) AS withheld,
       BOOL_OR("sourceKey" IS NULL) AS missing,
-      BOOL_OR(${sourceOutdated}) AS outdated
+      BOOL_OR(expected->>'epoch' IS NULL OR latest->>'epoch' IS DISTINCT FROM expected->>'epoch'
+        OR (forced AND expected->>'generation' IS DISTINCT FROM generation::text)
+        OR ((forced OR expected->>'forceFull'='true') AND latest->>'generation' IS DISTINCT FROM expected->>'generation')
+        OR CASE WHEN latest->>'revision' ~ '^[0-9]{1,20}$' AND expected->>'revision' ~ '^[0-9]{1,20}$'
+           THEN (latest->>'revision')::numeric < (expected->>'revision')::numeric ELSE true END) AS outdated
     FROM checked
   ),
   coverage AS (
@@ -150,7 +132,21 @@ const coverageColumns = `
       AND v."agencyId"=d."agencyId" AND v.payload->>'lastFullScanAt' IS NOT NULL
       AND v.payload->'scan'->>'status'='COMPLETED' AND v.payload->'scan'->'catalogVerified'='true'::jsonb)
       THEN 'VAULT_CATALOG_INCOMPLETE'
-${attachmentCases}    WHEN EXISTS(SELECT 1 FROM "CreatorMediaAsset" WHERE "creatorId"=$1 AND "catalogActive"
+    -- Paid MESSAGE sales without a message/fan link have no message
+    -- projection row yet. Their absence cannot prove a zero either.
+    WHEN EXISTS(SELECT 1 FROM "CreatorSale" s
+      WHERE s."creatorId"=$1 AND s."saleType"='MESSAGE'
+        AND lower(btrim(COALESCE(s."transactionStatus",'')))=ANY($3::text[])
+        AND NOT EXISTS(SELECT 1 FROM "CreatorMediaSaleLink" l
+          WHERE l."saleId"=s.id AND l."creatorId"=s."creatorId" AND l."agencyId"=s."agencyId"
+            AND l."proofActive" AND l."sourceKey" IS NOT NULL AND l."messageId" IS NOT NULL))
+      THEN 'MEDIA_ATTACHMENTS_PENDING'
+    WHEN EXISTS(SELECT 1 FROM "CreatorMediaMessageFinancialState" f
+      WHERE f."creatorId"=$1 AND f."proofActive" AND NOT EXISTS (
+        SELECT 1 FROM "CreatorMediaMessageEvidence" e
+        WHERE e."creatorId"=$1 AND e."sourceKey"=f."sourceKey" AND e."messageId"=f."messageId"))
+      THEN 'MEDIA_ATTACHMENTS_PENDING'
+    WHEN EXISTS(SELECT 1 FROM "CreatorMediaAsset" WHERE "creatorId"=$1 AND "catalogActive"
       AND "revenueUnknownCount">0) THEN 'NET_UNKNOWN'
     ELSE NULL END AS "coverageReason"`;
 const coverageJoins = "CROSS JOIN coverage c CROSS JOIN history h LEFT JOIN discovery d ON true";
@@ -171,4 +167,4 @@ function mediaRevenueFields(row, state, key = "revenueCents") {
   };
 }
 
-module.exports = { planCtes, sourceOutdated, attachmentCases, expectUsageSources, coverageCtes, coverageColumns, coverageJoins, mediaRevenueFields };
+module.exports = { expectUsageSources, coverageCtes, coverageColumns, coverageJoins, mediaRevenueFields };

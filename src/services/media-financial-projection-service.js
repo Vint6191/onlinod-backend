@@ -393,5 +393,3 @@ async function runSweep({ db = require("../prisma"), limit = 4, maxRuntimeMs = 4
 
 module.exports = { WORK_CLASS, ADOPTION_KEY, SEMANTICS_VERSION, PAGE, COUNTS, sourceKey, lock, counts, verifiedLegacyRows, publishCanonicalMediaSales, withdrawCanonicalMediaSales,
   effectiveFact, statesForFacts, publishMessageStates, financialProjectionState, financialProjectionReady, applyContributionDeltas, projectFactPage, enumerateAdoption, processPage, runSweep };
-
-module.exports.paidStatuses = Object.freeze([...paid]);
