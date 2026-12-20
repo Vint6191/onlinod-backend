@@ -14,6 +14,7 @@ const { isMass, lockMassDeliveryScope, assertMassCreateAdmission } = require("./
 const { dbAuthorityNow } = require("./db-time-authority-service");
 const { EXACT_OF_RECEIPT_PROTOCOL, EXACT_RECEIPT_KINDS, exactReceiptDigest, sameExactReceiptBinding, validateExactReceipt } = require("./exact-of-receipt-contract");
 const customAttempts = require("./custom-manual-attempt-service");
+const relayPages = require("./relay-page-proof");
 
 const ACTIVE_LEASE_STATUSES = new Set(["CLAIMED", "RUNNING", "COMMITTING", "RECONCILE_REQUIRED"]);
 const TERMINAL_STATUSES = new Set(["COMPLETED", "FAILED", "SKIPPED", "CANCELED"]);
@@ -219,7 +220,7 @@ function publicDelivery(delivery) {
     writeCommitAt: delivery.writeCommitAt || null,
     failureCode: delivery.failureCode || null,
     failureCategory: delivery.failureCategory || null,
-    result: object(delivery.result),
+    result: relayPages.relayKind(storedProgrammaticKind(delivery)) ? relayPages.visibleResult(delivery) : object(delivery.result),
     messageId: delivery.messageId || null,
     intentAcknowledgedAt: delivery.intentAcknowledgedAt || null,
     remoteLifecycleState: delivery.remoteLifecycleState || null,
@@ -339,8 +340,8 @@ const CLIENT_RESULT_FIELDS = Object.freeze({
   MASS_NATIVE_QUEUE_CREATE: Object.freeze({ checkpoint: [], complete: [], reconcile: [] }),
   MASS_NATIVE_QUEUE_CANCEL: Object.freeze({ checkpoint: [], complete: [], reconcile: [] }),
   VAULT_CREATE_LIST: Object.freeze({ checkpoint: ["vaultListPreflight"], complete: ["list", "folderId", "vaultListPreflight", "clientRequestId"], reconcile: ["list", "folderId", "vaultListPreflight", "clientRequestId", "vaultListProofKind", "vaultListCandidates", "vaultListReason", "vaultListCandidateIds", "vaultListNewIds", "reconciliationEvidenceInsufficient", "negativeObservationIsNotProof"] }),
-  VAULT_RELAY_SEND: Object.freeze({ checkpoint: ["relayPreflight"], complete: ["mediaId", "mediaType", "mediaIsReady", "messageId", "relayPreflight"], reconcile: ["mediaId", "mediaType", "mediaIsReady", "messageId", "relayPreflight", "relayReconcileReason", "relayReadbackError", "relayReadbackCovered", "relayCandidateCount", "relayUncertainCandidateCount", "relayApproximateMatchIsNotProof", "negativeObservationIsNotProof"] }),
-  CUSTOM_RELAY_SEND: Object.freeze({ checkpoint: ["relayPreflight"], complete: ["mediaId", "mediaType", "mediaIsReady", "messageId", "relayPreflight"], reconcile: ["mediaId", "mediaType", "mediaIsReady", "messageId", "relayPreflight", "relayReconcileReason", "relayReadbackError", "relayReadbackCovered", "relayCandidateCount", "relayUncertainCandidateCount", "relayApproximateMatchIsNotProof", "negativeObservationIsNotProof"] }),
+  VAULT_RELAY_SEND: Object.freeze({ checkpoint: ["relayPreflight"], complete: ["mediaId", "mediaType", "mediaIsReady", "messageId"], reconcile: ["mediaId", "mediaType", "mediaIsReady", "messageId"] }),
+  CUSTOM_RELAY_SEND: Object.freeze({ checkpoint: ["relayPreflight"], complete: ["mediaId", "mediaType", "mediaIsReady", "messageId"], reconcile: ["mediaId", "mediaType", "mediaIsReady", "messageId"] }),
   CUSTOM_MANUAL_SEND: Object.freeze({ checkpoint: [], complete: [], reconcile: [] }),
 });
 function storedProgrammaticKind(delivery) { return clean(object(delivery?.result).programmaticWriteKind, 80)?.toUpperCase() || null; }
@@ -364,7 +365,11 @@ async function sweepExpiredProgrammaticWriteLeases({ db = prisma, agencyId, crea
   const scopedCreatorIds = Array.isArray(creatorIds) ? [...new Set(creatorIds.map(String).filter(Boolean))] : null;
   const creatorWhere = creatorId ? { creatorId } : (scopedCreatorIds ? { creatorId: { in: scopedCreatorIds.length ? scopedCreatorIds : ["__none__"] } } : {});
   const scopeWhere = { ...(agencyId ? { agencyId } : {}), originKind: { not: "AUTOMATION" }, ...creatorWhere };
-  let changed = 0;
+  // PW-02. An unarmed grant has a shorter bound than its provider lease.
+  // The same bounded cleanup runs for maintenance and inline lane admission.
+  let changed = db.customManualWriteAttempt
+    ? await require("./custom-manual-permission-lifecycle-service").expireHolds(db, agencyId, creatorId, scopedCreatorIds, now)
+    : 0;
   const scanPage = async ({ where, select }, visit) => {
     const page = await db.automationDelivery.findMany({ where, select, orderBy: [{ claimUntil: "asc" }, { id: "asc" }], take: 100 });
     for (const row of page) await visit(row);
@@ -1274,6 +1279,7 @@ async function reserveProgrammaticWrite(input, { db = prisma } = {}) {
       throw new ProgrammaticOfWriteAuthorityError("MASS_LOGICAL_INTENT_RESERVATION_REQUIRED", "Reserve the server-canonical MASS logical intent before claiming its external write", 409);
     }
 
+    if (relayPages.relayKind(kind) && delivery?.status !== "RECONCILE_REQUIRED") assertRelayAdmission();
     const minted = mintLease(now, leaseMs);
     const leaseToken = minted.token;
     const claimUntil = delivery?.status === "RECONCILE_REQUIRED" ? boundedUntil(delivery, now, minted.until) : minted.until;
@@ -1415,8 +1421,8 @@ async function requireProgrammaticLease(input, { db = prisma, allowTerminal = fa
   return delivery;
 }
 
-async function startProgrammaticWrite(input) {
-  return runDbTransaction(prisma, async (tx) => {
+async function startProgrammaticWrite(input, { db = prisma } = {}) {
+  return runDbTransaction(db, async (tx) => {
     await lockBillingWriteAdmission({ db: tx, agencyId: input.agencyId });
     const delivery = await requireProgrammaticLease(input, { db: tx, lock: true });
     if (delivery.status === "RECONCILE_REQUIRED") return { ok: true, reconciliationRequired: true, delivery: publicDelivery(delivery) };
@@ -1438,6 +1444,42 @@ async function startProgrammaticWrite(input) {
 }
 
 
+function assertRelayAdmission() {
+  if (process.env.NOD_PAGE_WRITE_PAUSED === "1") {
+    throw new ProgrammaticOfWriteAuthorityError("NOD_PAGE_WRITE_PAUSED", "Новые отправки relay приостановлены. Сверка доступна.", 409);
+  }
+}
+// A legacy checkpoint or a stopped admission must not occupy the creator lane.
+// Persist the denial in the locked transaction, then return its error after
+// commit. An already-issued revision must never enter the retryable state.
+async function relayAdmission(tx, delivery, proof) {
+  const verified = relayPages.preflight(delivery, proof, delivery.leaseRevision);
+  const paused = process.env.NOD_PAGE_WRITE_PAUSED === "1";
+  if (verified && !paused && delivery.status === "RUNNING" && !delivery.writeCommitAt) return { verified };
+  const relayDenial = paused
+    ? { code:"NOD_PAGE_WRITE_PAUSED", message:"Новые отправки relay приостановлены. Сверка доступна." }
+    : { code:"RELAY_PAGE_PROOF_REQUIRED", message:"Не подтверждена исходная страница диалога. Обновите Desktop." };
+  if (["CLAIMED","RUNNING"].includes(delivery.status) && !delivery.writeCommitAt) {
+    const now = await writeClock(tx);
+    const released = await tx.automationDelivery.updateMany({
+      where: { id: delivery.id, status: delivery.status, writeCommitAt: null,
+        writeCommitRevision: delivery.writeCommitRevision, leaseRevision: delivery.leaseRevision,
+        claimedByDeviceId: delivery.claimedByDeviceId, leaseTokenHash: delivery.leaseTokenHash },
+      data: { status: "RETRY_SCHEDULED", notBefore: now, failureCode: relayDenial.code,
+        failureCategory: FAILURE_CATEGORIES.DEFINITE_NO_WRITE_RETRYABLE, lastError: relayDenial.message,
+        claimUntil: null, claimedByDeviceId: null, claimedAt: null, leaseTokenHash: null,
+        lastCheckedAt: now, leaseRevision: { increment: 1 } },
+    });
+    if (!released.count) throw new ProgrammaticOfWriteAuthorityError("PROGRAMMATIC_WRITE_CHECKPOINT_RACE", "Relay changed before release", 409);
+  }
+  return { relayDenial };
+}
+
+function finishRelayAdmission(result) {
+  if (result.relayDenial) throw new ProgrammaticOfWriteAuthorityError(result.relayDenial.code, result.relayDenial.message, 409);
+  return result;
+}
+
 async function checkpointProgrammaticWrite(input) {
   return runDbTransaction(prisma, async (tx) => {
     const delivery = await requireProgrammaticLease(input, { db: tx, lock: true });
@@ -1445,18 +1487,25 @@ async function checkpointProgrammaticWrite(input) {
       throw new ProgrammaticOfWriteAuthorityError("PROGRAMMATIC_WRITE_CHECKPOINT_FORBIDDEN", `Programmatic write status is ${delivery.status}`, 409);
     }
     const patch = sanitizeClientResult(delivery, object(input.result), "checkpoint");
+    const relay = relayPages.relayKind(storedProgrammaticKind(delivery));
+    if (relay) {
+      const check = await relayAdmission(tx, delivery, patch.relayPreflight);
+      if (check.relayDenial) return check;
+      patch.relayPreflight = check.verified;
+    }
+    const previous = relay ? relayPages.withoutReadback(delivery.result) : object(delivery.result);
     const now = await writeClock(tx);
     const changed = await tx.automationDelivery.updateMany({
       where: { id: delivery.id, status: delivery.status, leaseRevision: delivery.leaseRevision, claimedByDeviceId: input.deviceId, claimUntil: { gt: now } },
-      data: { result: { ...object(delivery.result), ...patch, checkpointedAt: now.toISOString() }, lastCheckedAt: now },
+      data: { result: { ...previous, ...patch, checkpointedAt: now.toISOString() }, lastCheckedAt: now },
     });
     if (!changed.count) throw new ProgrammaticOfWriteAuthorityError("PROGRAMMATIC_WRITE_CHECKPOINT_RACE", "Programmatic write changed before checkpoint", 409);
-    return { ok: true, reconciliationRequired: delivery.status === "RECONCILE_REQUIRED", delivery: publicDelivery(await tx.automationDelivery.findUnique({ where: { id: delivery.id } })) };
-  }, { timeout: 30_000 });
+    return { ok: true, ...(relay ? { relayProofVersion: 1 } : {}), reconciliationRequired: delivery.status === "RECONCILE_REQUIRED", delivery: publicDelivery(await tx.automationDelivery.findUnique({ where: { id: delivery.id } })) };
+  }, { timeout: 30_000 }).then(finishRelayAdmission);
 }
 
-async function prepareProgrammaticWrite(input) {
-  return runDbTransaction(prisma, async (tx) => {
+async function prepareProgrammaticWrite(input, { db = prisma } = {}) {
+  return runDbTransaction(db, async (tx) => {
     await lockBillingWriteAdmission({ db: tx, agencyId: input.agencyId });
     let delivery = await requireProgrammaticLease(input, { db: tx, lock: true });
     if (storedProgrammaticKind(delivery) === "VAULT_CREATE_LIST" && object(delivery.payload).customDestination && delivery.status === "RUNNING") {
@@ -1482,6 +1531,10 @@ async function prepareProgrammaticWrite(input) {
     }
     if (delivery.status === "RECONCILE_REQUIRED") throw new ProgrammaticOfWriteAuthorityError("PROGRAMMATIC_WRITE_RECONCILIATION_REQUIRED", "Previous external write outcome must be reconciled before another commit permit", 409);
     if (delivery.status !== "RUNNING") throw new ProgrammaticOfWriteAuthorityError("PROGRAMMATIC_WRITE_NOT_RUNNING", `Programmatic write status is ${delivery.status}`, 409);
+    if (relayPages.relayKind(storedProgrammaticKind(delivery))) {
+      const check = await relayAdmission(tx, delivery, exactReceipt && input.relayProofVersion === 1 ? delivery.result.relayPreflight : null);
+      if (check.relayDenial) return check;
+    }
     if (storedProgrammaticKind(delivery) === "CUSTOM_MANUAL_SEND") {
       const { assertCustomManualDeliveryCommitCurrent } = require("./custom-manual-delivery-authority-service");
       await assertCustomManualDeliveryCommitCurrent({ db: tx, delivery });
@@ -1525,7 +1578,7 @@ async function prepareProgrammaticWrite(input) {
       if (!attempt) throw new ProgrammaticOfWriteAuthorityError("CUSTOM_MANUAL_ATTEMPT_HISTORY_REQUIRED", "Custom physical grant requires an immutable attempt record", 409);
     }
     return { ok: true, duplicate: false, writeCommitRevision: delivery.writeCommitRevision, writeCommitAt: delivery.writeCommitAt, delivery: publicDelivery(delivery), ...(customSettlement ? { settlementToken: customSettlement.token } : massSettlement ? { settlementToken: massSettlement.token } : {}), ...(receiptBinding ? { protocol: EXACT_OF_RECEIPT_PROTOCOL, receiptBinding } : {}) };
-  }, { timeout: 30_000 });
+  }, { timeout: 30_000 }).then(finishRelayAdmission);
 }
 
 async function prepareExactProgrammaticWrite(input) {
@@ -1886,7 +1939,9 @@ async function reconcileProgrammaticWrite(input) {
     }
     if (outcome === "WAIT_FOR_READBACK") {
       const now = await writeClock(tx);
-      const storedResult = object(delivery.result);
+      const readback = relayPages.relayKind(reconciliationKind)
+        ? relayPages.replaceReadback(delivery, object(input.result))
+        : { ...object(delivery.result), ...sanitizeClientResult(delivery, object(input.result), "reconcile") };
       const startedAt = verificationStart(delivery, now);
       if (Number.isFinite(startedAt.getTime()) && now.getTime() - startedAt.getTime() >= MAX_RECONCILIATION_WAIT_MS) {
         const closed = await tx.automationDelivery.updateMany({
@@ -1895,7 +1950,7 @@ async function reconcileProgrammaticWrite(input) {
             status: "FAILED", failureCode: "outcome_unresolved_do_not_retry", failureCategory: FAILURE_CATEGORIES.TERMINAL,
             ...(isMassQueueCreateKind(storedProgrammaticKind(delivery)) ? { remoteLifecycleState: "UNKNOWN", remoteLifecycleObservedAt: now, remoteSettledAt: null } : {}),
             lastError: "Reconciliation evidence remained insufficient beyond the bounded verification window; logical commit closed permanently without retry",
-            result: { ...storedResult, ...sanitizeClientResult(delivery, object(input.result), "reconcile"), outcomeState: "UNRESOLVED_DO_NOT_RETRY", unresolvedClosedAt: now.toISOString(), unresolvedCloseReason: "RECONCILIATION_WINDOW_EXPIRED" },
+            result: { ...readback, outcomeState: "UNRESOLVED_DO_NOT_RETRY", unresolvedClosedAt: now.toISOString(), unresolvedCloseReason: "RECONCILIATION_WINDOW_EXPIRED" },
             finishedAt: now, claimUntil: null, leaseTokenHash: null, lastCheckedAt: now,
           },
         });
@@ -1912,7 +1967,7 @@ async function reconcileProgrammaticWrite(input) {
         data: {
           claimUntil: renewedUntil,
           lastCheckedAt: now,
-          result: { ...object(delivery.result), ...sanitizeClientResult(delivery, object(input.result), "reconcile"), outcomeState: "RECONCILE_REQUIRED", reconciliationStartedAt: startedAt.toISOString(), lastReadbackAt: now.toISOString() },
+          result: { ...readback, outcomeState: "RECONCILE_REQUIRED", reconciliationStartedAt: startedAt.toISOString(), lastReadbackAt: now.toISOString() },
         },
       });
       if (!renewed.count) throw new ProgrammaticOfWriteAuthorityError("PROGRAMMATIC_WRITE_RECONCILE_RACE", "Programmatic write changed while renewing reconciliation lease", 409);

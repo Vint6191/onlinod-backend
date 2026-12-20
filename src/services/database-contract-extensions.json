@@ -1,5 +1,5 @@
 {
-  "version": "nod_current_v66_vault_folder_revision",
+  "version": "nod_current_v67_custom_permission_lifecycle",
   "migrations": [
     {
       "migration": "20261014000000_notification_source_ledger",
@@ -300,6 +300,10 @@
     {
       "migration": "20261220000000_vault_folder_revision",
       "checksum": "5a456571f7b3b29bfc6140c0e825d622a73f1ea320093f94cc626215574c780c"
+    },
+    {
+      "migration": "20261220153000_custom_permission_lifecycle",
+      "checksum": "dd66bf0f39e7ad497af08af4dc842b6c509001fa33d0952265aaba525d3cba35"
     }
   ],
   "extension": {
@@ -602,6 +606,10 @@
       },
       {
         "name": "VaultFolderRevision",
+        "persistence": "p"
+      },
+      {
+        "name": "CustomManualPermissionLifecycle",
         "persistence": "p"
       }
     ],
@@ -6653,6 +6661,134 @@
         "udt_name": "timestamp",
         "is_nullable": "NO",
         "column_default": "(clock_timestamp() AT TIME ZONE 'UTC'::text)"
+      },
+      {
+        "table": "CustomManualPermissionLifecycle",
+        "name": "agencyId",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "CustomManualPermissionLifecycle",
+        "name": "deviceId",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "CustomManualPermissionLifecycle",
+        "name": "permissionRequestId",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "CustomManualPermissionLifecycle",
+        "name": "creatorId",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "CustomManualPermissionLifecycle",
+        "name": "actorUserId",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "CustomManualPermissionLifecycle",
+        "name": "actorMemberId",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "CustomManualPermissionLifecycle",
+        "name": "accessEpoch",
+        "data_type": "integer",
+        "udt_name": "int4",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "CustomManualPermissionLifecycle",
+        "name": "requestDigest",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "CustomManualPermissionLifecycle",
+        "name": "stage",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "CustomManualPermissionLifecycle",
+        "name": "reason",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "YES",
+        "column_default": null
+      },
+      {
+        "table": "CustomManualPermissionLifecycle",
+        "name": "acceptUntil",
+        "data_type": "timestamp without time zone",
+        "udt_name": "timestamp",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "CustomManualPermissionLifecycle",
+        "name": "heldUntil",
+        "data_type": "timestamp without time zone",
+        "udt_name": "timestamp",
+        "is_nullable": "YES",
+        "column_default": null
+      },
+      {
+        "table": "CustomManualPermissionLifecycle",
+        "name": "releasedAt",
+        "data_type": "timestamp without time zone",
+        "udt_name": "timestamp",
+        "is_nullable": "YES",
+        "column_default": null
+      },
+      {
+        "table": "CustomManualPermissionLifecycle",
+        "name": "closedAt",
+        "data_type": "timestamp without time zone",
+        "udt_name": "timestamp",
+        "is_nullable": "YES",
+        "column_default": null
+      },
+      {
+        "table": "CustomManualPermissionLifecycle",
+        "name": "writeId",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "YES",
+        "column_default": null
+      },
+      {
+        "table": "CustomManualPermissionLifecycle",
+        "name": "writeCommitRevision",
+        "data_type": "integer",
+        "udt_name": "int4",
+        "is_nullable": "YES",
+        "column_default": null
       }
     ],
     "enums": [],
@@ -9593,6 +9729,46 @@
         "deferrable": false,
         "deferred": false,
         "definition": "CHECK ((revision >= 0))"
+      },
+      {
+        "table": "CustomManualPermissionLifecycle",
+        "name": "CustomManualPermissionLifecycle_agencyId_fkey",
+        "type": "f",
+        "deferrable": false,
+        "deferred": false,
+        "definition": "FOREIGN KEY (\"agencyId\") REFERENCES \"Agency\"(id) ON UPDATE CASCADE ON DELETE CASCADE"
+      },
+      {
+        "table": "CustomManualPermissionLifecycle",
+        "name": "CustomManualPermissionLifecycle_attempt_key",
+        "type": "u",
+        "deferrable": false,
+        "deferred": false,
+        "definition": "UNIQUE (\"writeId\", \"writeCommitRevision\")"
+      },
+      {
+        "table": "CustomManualPermissionLifecycle",
+        "name": "CustomManualPermissionLifecycle_outcome",
+        "type": "c",
+        "deferrable": false,
+        "deferred": false,
+        "definition": "CHECK (((stage = ANY (ARRAY['DENIED'::text, 'CANCELED'::text])) = ((\"closedAt\" IS NOT NULL) AND (reason IS NOT NULL))))"
+      },
+      {
+        "table": "CustomManualPermissionLifecycle",
+        "name": "CustomManualPermissionLifecycle_pkey",
+        "type": "p",
+        "deferrable": false,
+        "deferred": false,
+        "definition": "PRIMARY KEY (\"agencyId\", \"deviceId\", \"permissionRequestId\")"
+      },
+      {
+        "table": "CustomManualPermissionLifecycle",
+        "name": "CustomManualPermissionLifecycle_state",
+        "type": "c",
+        "deferrable": false,
+        "deferred": false,
+        "definition": "CHECK ((((stage = ANY (ARRAY['INTENT'::text, 'DENIED'::text])) AND (\"writeId\" IS NULL) AND (\"writeCommitRevision\" IS NULL) AND (\"heldUntil\" IS NULL) AND (\"releasedAt\" IS NULL)) OR ((stage = ANY (ARRAY['HELD'::text, 'RELEASED'::text, 'CANCELED'::text])) AND (\"writeId\" IS NOT NULL) AND (\"writeCommitRevision\" IS NOT NULL) AND (\"writeCommitRevision\" > 0) AND (\"heldUntil\" IS NOT NULL) AND (((stage = 'HELD'::text) AND (\"releasedAt\" IS NULL)) OR ((stage = 'RELEASED'::text) AND (\"releasedAt\" IS NOT NULL)) OR (stage = 'CANCELED'::text)))))"
       }
     ],
     "indexes": [
@@ -11597,6 +11773,33 @@
       {
         "table": "VaultFolderRevision",
         "name": "VaultFolderRevision_pkey",
+        "unique": true,
+        "keys": "1 2 3",
+        "options": "0 0 0",
+        "expressions": null,
+        "predicate": null
+      },
+      {
+        "table": "CustomManualPermissionLifecycle",
+        "name": "CustomManualPermissionLifecycle_attempt_key",
+        "unique": true,
+        "keys": "15 16",
+        "options": "0 0",
+        "expressions": null,
+        "predicate": null
+      },
+      {
+        "table": "CustomManualPermissionLifecycle",
+        "name": "CustomManualPermissionLifecycle_due",
+        "unique": false,
+        "keys": "12 1 4",
+        "options": "0 0 0",
+        "expressions": null,
+        "predicate": "(stage = 'HELD'::text)"
+      },
+      {
+        "table": "CustomManualPermissionLifecycle",
+        "name": "CustomManualPermissionLifecycle_pkey",
         "unique": true,
         "keys": "1 2 3",
         "options": "0 0 0",

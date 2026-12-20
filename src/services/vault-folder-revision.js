@@ -129,7 +129,7 @@ async function checkBeforeReserve(db, binding, proof) {
   checkState(proof, await readFolderState(db, {...proof,agencyId:binding.agencyId}));
 }
 
-async function assertFolderAtCommit(db, delivery, row) {
+async function assertFolderAtCommit(db, delivery, row, { recheck = false } = {}) {
   const p = delivery.payload;
   const context = { creatorId: p.creatorId, dialogId: p.dialogId, customOrderId:p.customOrderId,
     submissionId:p.submissionId, vaultFolderId:row.executionVaultFolderId };
@@ -137,8 +137,9 @@ async function assertFolderAtCommit(db, delivery, row) {
   const input = { ...proof, agencyId: delivery.agencyId };
   await lockCatalog(db, input);
   checkState(proof, await readFolderState(db, input, true));
+  if (recheck) return; // Existing grant, releasing the same immutable revision.
   const denial = await decide(db, { ...p, agencyId:delivery.agencyId,deviceId:delivery.sourceDeviceId }, null);
   if (denial) throw conflict(denial);
 }
 
-module.exports = { readFolderState, validateProof, denyBeforeGrant, checkBeforeReserve, assertFolderAtCommit };
+module.exports = { recordDecision: decide, readFolderState, validateProof, denyBeforeGrant, checkBeforeReserve, assertFolderAtCommit };

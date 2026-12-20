@@ -296,7 +296,11 @@ test("Audit17 durable success requires the remote identity canonical for each pr
       const input = { ...base, kind: item.kind, idempotencyKey: item.idempotencyKey };
       const reserved = await authority.reserveProgrammaticWrite(input);
       await authority.startProgrammaticWrite({ ...input, writeId: reserved.delivery.id, leaseToken: reserved.lease.token, leaseRevision: reserved.lease.revision });
-      await authority.prepareProgrammaticWrite({ ...input, writeId: reserved.delivery.id, leaseToken: reserved.lease.token, leaseRevision: reserved.lease.revision });
+      const permit = { ...input, writeId: reserved.delivery.id, leaseToken: reserved.lease.token, leaseRevision: reserved.lease.revision };
+      if (item.kind.endsWith("_RELAY_SEND")) {
+        await authority.checkpointProgrammaticWrite({ ...permit, result: { relayPreflight: relayProof(permit) } });
+        await authority.prepareExactProgrammaticWrite({ ...permit, protocol: "EXACT_OF_RECEIPT_V1", relayProofVersion: 1 });
+      } else await authority.prepareProgrammaticWrite(permit);
       await assert.rejects(
         () => authority.completeProgrammaticWrite({ ...input, writeId: reserved.delivery.id, leaseToken: reserved.lease.token, leaseRevision: reserved.lease.revision, result: item.result }),
         (error) => error?.code === "PROGRAMMATIC_WRITE_COMPLETION_EVIDENCE_REQUIRED",
@@ -1005,3 +1009,76 @@ test("Phase4 billing does not authorize a new send from an unpaid reconciliation
     assert.equal(getRow().writeCommitRevision, 1);
   });
 });
+
+function relayProof(input) {
+  return {version:1,writeId:input.writeId,leaseRevision:input.leaseRevision,recipientId:"90",creatorRemoteId:"8",limit:40,
+    observedAt:new Date().toISOString(),preflightEmpty:true,anchorMessageId:null,page:{hasMore:false,rows:[]}};
+}
+for (const kind of ["VAULT_RELAY_SEND","CUSTOM_RELAY_SEND"]) {
+  const exercise = run => withAuthority(async ({ authority, getRow }) => {
+    const operation={...base,kind,idempotencyKey:kind==="VAULT_RELAY_SEND"?"vault-relay:creator-a:relay-proof":"custom-relay:submission-proof:0",
+      payload:{recipientId:"90"}};
+    const reserved=await authority.reserveProgrammaticWrite(operation);
+    const input={...operation,writeId:reserved.delivery.id,leaseToken:reserved.lease.token,leaseRevision:reserved.lease.revision};
+    await authority.startProgrammaticWrite(input);
+    const checkpoint=relayPreflight=>authority.checkpointProgrammaticWrite({...input,result:{relayPreflight}});
+    const prepare=()=>authority.prepareExactProgrammaticWrite({...input,protocol:"EXACT_OF_RECEIPT_V1",relayProofVersion:1});
+    return run({authority,getRow,input,checkpoint,prepare});
+  });
+  test("PW-10 | "+kind+" | proof gate, mixed versions and emergency stop", async () => {
+    const released = getRow => {
+      assert.equal(getRow().status,"RETRY_SCHEDULED");
+      assert.equal(getRow().leaseTokenHash,null);
+      assert.equal(getRow().claimedByDeviceId,null);
+      assert.equal(getRow().writeCommitRevision,0);
+    };
+    await exercise(async({prepare,getRow}) => {
+      await assert.rejects(prepare,{code:"RELAY_PAGE_PROOF_REQUIRED"});
+      released(getRow);
+    });
+    for(const patch of [{version:undefined},{recipientId:"45"},{leaseRevision:0},{page:{rows:[],hasMore:true}},
+      {page:{rows:[],hasMore:null}},{anchorMessageId:"1"},{page:{rows:[["8",200],["7",201]],hasMore:false},preflightEmpty:false,anchorMessageId:"8"}]){
+      await exercise(async({checkpoint,input,getRow}) => {
+        await assert.rejects(()=>checkpoint({...relayProof(input),...patch}),{code:"RELAY_PAGE_PROOF_REQUIRED"});
+        released(getRow);
+      });
+    }
+    await exercise(async({authority,checkpoint,input,getRow})=>{
+      assert.equal((await checkpoint(relayProof(input))).relayProofVersion,1);
+      await assert.rejects(()=>authority.prepareProgrammaticWrite(input),{code:"RELAY_PAGE_PROOF_REQUIRED"});
+      released(getRow);
+    });
+    await exercise(async({checkpoint,prepare,input,getRow})=>{
+      await checkpoint(relayProof(input));
+      const prev=process.env.NOD_PAGE_WRITE_PAUSED;
+      try {
+        process.env.NOD_PAGE_WRITE_PAUSED="1";
+        await assert.rejects(prepare,{code:"NOD_PAGE_WRITE_PAUSED"});
+        released(getRow);
+      } finally { if(prev===undefined)delete process.env.NOD_PAGE_WRITE_PAUSED; else process.env.NOD_PAGE_WRITE_PAUSED=prev; }
+    });
+  });
+  test("PW-10 | "+kind+" | readback replaces stale counters even on expiry",()=>exercise(async({authority,getRow,input,checkpoint,prepare})=>{
+    await checkpoint(relayProof(input));await prepare();
+    const row=getRow();row.status="RECONCILE_REQUIRED";
+    const wait=async result=>(await authority.reconcileProgrammaticWrite({...input,outcome:"WAIT_FOR_READBACK",result})).delivery.result;
+    const good={relayReadbackCovered:true,relayCandidateCount:1,relayUncertainCandidateCount:0,
+      relayReadbackProof:{version:1,writeId:row.id,writeCommitRevision:row.writeCommitRevision,recipientId:"90",
+        page:{hasMore:false,rows:[["57",1766000000000]]}}};
+    assert.equal((await wait(good)).relayReadbackCovered,true);
+    for(const patch of [{relayReadbackError:"READ_FAILED"},{relayReadbackCovered:true},{...good,relayReadbackProof:{...good.relayReadbackProof,writeCommitRevision:11}},
+      {...good,relayReadbackProof:{...good.relayReadbackProof,page:{...good.relayReadbackProof.page,hasMore:true}}}]){
+      const next=await wait(patch);
+      assert.equal(next.relayReadbackCovered,false);
+      assert.ok(next.relayReconcileReason);
+      for(const key of ["relayCandidateCount","relayApproximateMatchIsNotProof","relayReadbackProof"])assert.equal(Object.hasOwn(next,key),false);
+      assert.equal((await wait(good)).relayCandidateCount,1);
+    }
+    await assert.rejects(()=>checkpoint(relayProof(input)),{code:"RELAY_PAGE_PROOF_REQUIRED"});
+    row.writeCommitAt=new Date(Date.now()-31*60_000);
+    const expired=await wait({relayReadbackError:"TRANSPORT"});
+    assert.equal(expired.outcomeState,"UNRESOLVED_DO_NOT_RETRY");
+    assert.equal(expired.relayReadbackCovered,false);
+    assert.equal(expired.relayCandidateCount,undefined);
+  }));
+}

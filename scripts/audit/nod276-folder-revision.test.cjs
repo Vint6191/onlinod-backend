@@ -161,10 +161,12 @@ test("VC-07 | HTTP old client classification, partial pinned set, lost grant res
     assert.equal(ordinary.matched,false,JSON.stringify(ordinary));
     const upgrade=await post("preflight",old);
     assert.equal(upgrade.code,"CUSTOM_DELIVERY_CLIENT_UPGRADE_REQUIRED",JSON.stringify(upgrade));
-    const fresh=await post("preflight",{...old,folderProofVersion:1});
+    const liveProtocol="CUSTOM_MANUAL_LIVE_V1";
+    assert.equal((await post("preflight",{...old,folderProofVersion:1})).code,"CUSTOM_DELIVERY_CLIENT_UPGRADE_REQUIRED");
+    const fresh=await post("preflight",{...old,folderProofVersion:1,liveProtocol});
     assert.equal(fresh.allow,true,JSON.stringify(fresh));
     const state=await read(own);
-    const request={...old,priceCents:1000,networkRequestId:randomUUID(),permissionRequestId:randomUUID(),folderProof:{
+    const request={...old,liveProtocol,priceCents:1000,networkRequestId:randomUUID(),permissionRequestId:randomUUID(),folderProof:{
       creatorId,folderId,customOrderId,submissionId,dialogId,mediaIds:old.mediaIds,version:1,signature:"a".repeat(64),
       revision:state.revision,generation:state.generation,multiPage:false,
     }};
@@ -172,21 +174,30 @@ test("VC-07 | HTTP old client classification, partial pinned set, lost grant res
     // stale operation, without consuming the phase or blocking a new identity.
     await edit(own,{folderIds:["200"]});
     await edit(own,{folderIds:["100"]});
-    const stale=await post("commit",request);
+    request.requestDigest=(await post("intent-live",request)).requestDigest;
+    const stale=await post("commit-live",request);
     assert.equal(stale.code,"CUSTOM_DELIVERY_FOLDER_CONFLICT",JSON.stringify(stale));
     assert.equal(stale.deniedBeforeGrant,true);
     assert.equal(stale.permissionRequestId,request.permissionRequestId);
-    assert.deepEqual(await post("commit",request),stale);
+    const rejected=await post("permission-status",request);
+    assert.equal(rejected.stage,"NOT_ISSUED");
+    assert.equal(rejected.reason,stale.reason);
+    assert.equal((await post("commit-live",request)).stage,"NOT_ISSUED");
+    delete request.requestDigest;
     request.permissionRequestId=randomUUID();
     request.networkRequestId=randomUUID();
     request.folderProof.revision=(await read(own)).revision;
-    const first=await post("commit",request);
-    assert.equal(first.allow,true,JSON.stringify(first));
+    request.requestDigest=(await post("intent-live",request)).requestDigest;
+    const first=await post("commit-live",request);
+    assert.equal(first.stage,"HELD",JSON.stringify(first));
+    assert.equal(first.allow,false);
     await edit(own,{folderIds:[]});
-    const replay=await post("commit",request);
+    const replay=await post("permission-status",request);
+    assert.equal(replay.allow,false);
+    assert.equal(replay.commit?.settlementToken,undefined);
     assert.equal(replay.commit?.writeId,first.commit.writeId,JSON.stringify(replay));
     assert.equal(replay.commit.writeCommitRevision,first.commit.writeCommitRevision);
-    const changed=await post("commit",{...request,folderProof:{...request.folderProof,revision:"123"}});
+    const changed=await post("permission-status",{...request,folderProof:{...request.folderProof,revision:"123"}});
     assert.equal(changed.code,"CUSTOM_DELIVERY_PERMISSION_REQUEST_CONFLICT");
     assert.equal(await db.automationDelivery.count({where:{...own,actionType:"CUSTOM_MANUAL_SEND"}}),1);
   } finally {server.close();}

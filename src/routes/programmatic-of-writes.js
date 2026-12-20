@@ -236,7 +236,8 @@ router.post("/:writeId/prepare-mass-write", async (req, res) => {
 
 router.post("/:writeId/prepare-exact-write", async (req, res) => {
   try {
-    const input = leaseSchema.extend({ protocol: z.literal(EXACT_OF_RECEIPT_PROTOCOL), creatorId: z.string().min(1).max(180), kind: z.enum(EXACT_RECEIPT_KINDS) }).strict().parse(req.body || {});
+    const input = leaseSchema.extend({ protocol: z.literal(EXACT_OF_RECEIPT_PROTOCOL), creatorId: z.string().min(1).max(180), kind: z.enum(EXACT_RECEIPT_KINDS),
+      relayProofVersion: z.literal(1).optional() }).strict().parse(req.body || {});
     const { normalized, config } = publicKindDevice(req, input.kind, input.deviceId);
     await requireProductCreator(req, input.creatorId);
     if (config.permissionKey) await requireProductPermission(req, config.permissionKey, { code: "PROGRAMMATIC_WRITE_PERMISSION_FORBIDDEN" });

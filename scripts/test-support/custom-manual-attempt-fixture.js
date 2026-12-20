@@ -9,6 +9,7 @@ function installCustomManualAttemptRows(db) {
   const clone = value => value == null ? value : structuredClone(value);
   const query = db.$queryRawUnsafe?.bind(db), execute = db.$executeRawUnsafe?.bind(db);
   db.$queryRawUnsafe = async (sql, ...args) => {
+    if (!query && sql === 'SELECT clock_timestamp() AS "authorityNow"') return [{authorityNow: new Date()}];
     if (sql.startsWith('SELECT * FROM "CustomManualWriteAttempt"')) {
       const row = attempts.get(key(args.slice(0, 2)));
       return row ? [clone(row)] : [];

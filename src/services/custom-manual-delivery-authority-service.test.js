@@ -182,7 +182,7 @@ test("CUSTOM_MANUAL_V2 mints its first settlement capability atomically with COM
   });
 });
 
-test("CUSTOM_MANUAL_V2 exact duplicate preflight can recover a lost COMMITTING grant without reminting physical work", async () => {
+test("PW-01 | a duplicate preflight cannot attach a capability to recover a lost COMMITTING grant", async () => {
   await withService({
     preflight: async () => ({ matched: true, allow: true, item: readyItem, attemptedCustomMediaIds: ["9001"] }),
   }, async ({ prepareCustomManualDeliveryCommit }) => {
@@ -194,13 +194,10 @@ test("CUSTOM_MANUAL_V2 exact duplicate preflight can recover a lost COMMITTING g
       failProgrammaticWrite: async () => { failCalls += 1; },
       attachCustomManualSettlementCapability: async (input) => ({ ok: true, writeId: "write-existing", writeCommitRevision: 7, writeCommitAt: "2026-09-07T10:00:00.000Z", settlementToken: "recovered-token", binding: input }),
     };
-    const result = await prepareCustomManualDeliveryCommit({
+    await assert.rejects(prepareCustomManualDeliveryCommit({
       agencyId: "agency-1", userId: "user-1", member, accessEpoch: 9, deviceId: "device-a", creatorId: "creator-1", dialogId: "777",
       mediaIds: ["9001"], priceCents: 2000, networkRequestId: "network-replay", authorityVersion: "CUSTOM_MANUAL_V2", folderProof:proof(), authority,
-    });
-    assert.equal(result.commit.writeId, "write-existing");
-    assert.equal(result.commit.writeCommitRevision, 7);
-    assert.equal(result.commit.settlementToken, "recovered-token");
+    }),{code:"PROGRAMMATIC_WRITE_COMMIT_IN_FLIGHT"});
     assert.equal(failCalls, 0);
   });
 });
@@ -233,7 +230,7 @@ test("Custom manual authority exposes no approximate readback settlement surface
   });
 });
 
-test("VC-07 | missing folder evidence cannot issue a fresh grant, existing permission remains recoverable", async () => {
+test("PW-01 | missing folder evidence cannot grant or enter the legacy preflight recovery path", async () => {
   await withService({ preflight: async () => ({ matched: true, allow: true, item: readyItem, attemptedCustomMediaIds: ["9001"] }) },
     async ({ prepareCustomManualDeliveryCommit: commit }) => {
       let prepared = 0;
@@ -249,7 +246,7 @@ test("VC-07 | missing folder evidence cannot issue a fresh grant, existing permi
       assert.equal(prepared, 0);
       const prior = { allow: false, settlementAcknowledgement: {duplicate: true} };
       request.authority.recoverCustomManualPermission = async () => prior;
-      assert.equal(await commit(request), prior);
+      await assert.rejects(commit(request),{code:"CUSTOM_DELIVERY_CLIENT_UPGRADE_REQUIRED"});
       assert.equal(prepared, 0);
     });
 });

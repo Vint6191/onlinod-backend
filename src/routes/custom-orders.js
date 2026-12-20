@@ -39,7 +39,7 @@ const {
 } = require("../services/custom-vault-destination-service");
 const { listCustomNonContentOperations } = require("../services/custom-noncontent-operations-service");
 const { listCustomReadyDeliveries, getCustomReadyDelivery, preflightCustomManualSend, preflightProgrammaticCustomMedia, classifyDialogComposerMediaAvailability } = require("../services/custom-content-delivery-service");
-const { prepareCustomManualDeliveryCommit } = require("../services/custom-manual-delivery-authority-service");
+const { customPermission, protocol: liveProtocol, checkAdmission } = require("../services/custom-manual-permission-lifecycle-service");
 
 const {
   planTelegramDeliveryIntent,
@@ -473,29 +473,38 @@ router.post("/ready-deliveries/folder-state", async (req, res) => {
 
 router.post("/ready-deliveries/commit", async (req, res) => {
   try {
-    const deviceId = requireProductDevice(req, req.body?.deviceId);
-    return res.json(await prepareCustomManualDeliveryCommit({
-      agencyId: req.auth.agencyId,
-      userId: req.auth.userId,
-      member: req.auth.membership || req.member,
-      accessEpoch: currentAccessEpoch(req),
-      deviceId,
-      creatorId: req.body?.creatorId,
-      dialogId: req.body?.dialogId,
-      mediaIds: req.body?.mediaIds,
-      priceCents: req.body?.priceCents,
-      currency: req.body?.currency,
-      networkRequestId: req.body?.networkRequestId,
-      permissionRequestId: req.body?.permissionRequestId,
-      folderProof: req.body?.folderProof,
-      overrideReason: req.body?.overrideReason,
-      duplicateOverride: bool(req.body?.duplicateOverride),
-      priceMismatchOverride: bool(req.body?.priceMismatchOverride),
-      authorityVersion: req.body?.commitAuthorityVersion || "CUSTOM_MANUAL_V1",
-      db: prisma,
-    }));
+    requireProductDevice(req, req.body?.deviceId);
+    return res.status(409).json({ ok:false,allow:false,code:"CUSTOM_DELIVERY_CLIENT_UPGRADE_REQUIRED",
+      error:"Обновите Desktop для безопасной выдачи Custom." });
   } catch (err) { return sendError(res, err, "CUSTOM_DELIVERY_COMMIT_FAILED"); }
 });
+
+function livePermission(operation) {
+  return async (req,res) => {
+    try {
+      const deviceId = requireProductDevice(req, req.body?.deviceId);
+      const body = req.body || {};
+      const result = await customPermission(operation, {
+        agencyId: req.auth.agencyId, userId: req.auth.userId,
+        member: req.auth.membership || req.member, accessEpoch: currentAccessEpoch(req), deviceId,
+        creatorId: body.creatorId, dialogId: body.dialogId, mediaIds: body.mediaIds,
+        priceCents: body.priceCents, currency: body.currency, networkRequestId: req.body?.networkRequestId,
+        permissionRequestId: body.permissionRequestId, folderProof: body.folderProof,
+        overrideReason: body.overrideReason, duplicateOverride: bool(body.duplicateOverride),
+        priceMismatchOverride: bool(body.priceMismatchOverride), authorityVersion: body.commitAuthorityVersion,
+        liveProtocol: body.liveProtocol, requestDigest: body.requestDigest, writeId: body.writeId,
+        writeCommitRevision: body.writeCommitRevision, settlementToken: body.settlementToken,
+        notDispatched: body.notDispatched, reason: body.reason,
+      }, prisma);
+      return res.json(result);
+    } catch (err) { return sendError(res,err,"CUSTOM_PERMISSION_FAILED"); }
+  };
+}
+router.post("/ready-deliveries/intent-live", livePermission("intent-live"));
+router.post("/ready-deliveries/commit-live", livePermission("commit-live"));
+router.post("/ready-deliveries/release-live", livePermission("release-live"));
+router.post("/ready-deliveries/cancel-live", livePermission("cancel-live"));
+router.post("/ready-deliveries/permission-status", livePermission("permission-status"));
 
 router.post("/ready-deliveries/preflight", async (req, res) => {
   try {
@@ -514,10 +523,11 @@ router.post("/ready-deliveries/preflight", async (req, res) => {
     const authorityVersion = String(req.body?.commitAuthorityVersion || "");
     // CUSTOM_MANUAL_V1 classification is still useful for ordinary media.
     // Neither a V1 fallback nor an old V2 client may create a new pending grant.
-    if (result?.matched && (authorityVersion !== "CUSTOM_MANUAL_V2" || req.body?.folderProofVersion !== 1)) {
+    if (result?.matched && (authorityVersion !== "CUSTOM_MANUAL_V2" || req.body?.folderProofVersion !== 1 || req.body?.liveProtocol !== liveProtocol)) {
       return res.status(409).json({ ok: false, matched: true, allow: false, code: "CUSTOM_DELIVERY_CLIENT_UPGRADE_REQUIRED", error: "Обновите Desktop для подтверждения состава папки перед отправкой Custom." });
     }
-    return res.json(result);
+    if (result?.matched) checkAdmission();
+    return res.json({ ...result, liveProtocol });
   } catch (err) { return sendError(res, err, "CUSTOM_DELIVERY_PREFLIGHT_FAILED"); }
 });
 

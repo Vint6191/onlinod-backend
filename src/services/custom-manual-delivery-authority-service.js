@@ -6,14 +6,6 @@ const { uniqueMediaIds } = require("./custom-content-library-service");
 const { loadAssets, isReady, preflightCustomManualSend } = require("./custom-content-delivery-service");
 const { paymentSnapshot } = require("./custom-orders-service");
 const { uniqueDeliveryMessageIds } = require("./custom-delivery-message-history");
-const {
-  reserveProgrammaticWrite,
-  startProgrammaticWrite,
-  prepareProgrammaticWrite,
-  failProgrammaticWrite,
-  attachCustomManualSettlementCapability,
-  recoverCustomManualPermission,
-} = require("./programmatic-of-write-authority-service");
 const { validateProof, assertFolderAtCommit, denyBeforeGrant, checkBeforeReserve } = require("./vault-folder-revision");
 const { permissionIdentity, ATTEMPT_PROTOCOL } = require("./custom-manual-attempt-service");
 
@@ -75,7 +67,7 @@ function payloadFingerprint(payload) {
   })}`;
 }
 
-async function assertCustomManualDeliveryCommitCurrent({ db, delivery }) {
+async function assertCustomManualDeliveryCommitCurrent({ db, delivery, recheck = false }) {
   const payload = object(delivery?.payload);
   const agencyId = clean(delivery?.agencyId, 180);
   const creatorId = clean(payload.creatorId || delivery?.creatorId, 180);
@@ -137,7 +129,7 @@ async function assertCustomManualDeliveryCommitCurrent({ db, delivery }) {
   if (actual > currentExpected && clean(payload.overrideReason, 500).length < 3) {
     throw fail("CUSTOM_DELIVERY_OVERRIDE_REASON_REQUIRED", "Paid Custom overcharge override requires a reason", 409);
   }
-  await assertFolderAtCommit(db, delivery, row);
+  await assertFolderAtCommit(db, delivery, row, { recheck });
   return { row, order, attemptedMediaIds, currentExpected, actualPriceCents: actual, duplicateIds };
 }
 
@@ -176,12 +168,10 @@ async function prepareCustomManualDeliveryCommit({
   const requestId = clean(networkRequestId, 220);
   if (!requestId) throw fail("CUSTOM_DELIVERY_NETWORK_REQUEST_REQUIRED", "Exact Network request identity is required", 409);
   const permission = permissionIdentity({ permissionRequestId, folderProof, creatorId, dialogId, mediaIds, priceCents, networkRequestId: requestId, overrideReason, duplicateOverride, priceMismatchOverride });
-  const ops = authority || { reserveProgrammaticWrite, startProgrammaticWrite, prepareProgrammaticWrite, failProgrammaticWrite, attachCustomManualSettlementCapability, recoverCustomManualPermission };
-  if (requestedAuthorityVersion === "CUSTOM_MANUAL_V2" && typeof ops.recoverCustomManualPermission === "function") {
-    const recovered = await ops.recoverCustomManualPermission({ ...permission, agencyId, creatorId, userId: actorUserId, memberId: actorMemberId, accessEpoch: epoch, deviceId: boundDeviceId });
-    if (recovered) return recovered;
-  }
-
+  // This helper only joins the live admission owner's transaction. There
+  // is no default recovery path that can silently reserve or mint a token.
+  const ops = authority;
+  if (!ops) throw fail("CUSTOM_DELIVERY_CLIENT_UPGRADE_REQUIRED", "Обновите Desktop для безопасной выдачи Custom.");
   if (requestedAuthorityVersion !== "CUSTOM_MANUAL_V2" || !folderProof) {
     throw fail("CUSTOM_DELIVERY_CLIENT_UPGRADE_REQUIRED", "Обновите Desktop для подтверждения состава папки перед отправкой Custom.");
   }
@@ -218,127 +208,73 @@ async function prepareCustomManualDeliveryCommit({
     return deny(error.reason);
   }
 
-  let reserved = null;
-  let lease = null;
-  let commitPrepared = false;
-  try {
-    reserved = await ops.reserveProgrammaticWrite({
-      kind: "CUSTOM_MANUAL_SEND",
-      agencyId,
-      userId: actorUserId,
-      memberId: actorMemberId,
-      accessEpoch: epoch,
-      creatorId: payload.creatorId,
-      deviceId: boundDeviceId,
-      idempotencyKey: key,
-      payloadFingerprint: fingerprint,
-      payload,
-      targetId: payload.customOrderId,
-      fanId: payload.dialogId,
-      dialogId: payload.dialogId,
-      permissionKeyOverride: "chats.reply",
-      allowReconciliationTakeover: false,
-      leaseMs: 3 * 60_000,
-      maxAttempts: 1,
-    });
-    lease = reserved?.lease || null;
-    if (!lease) {
-      const status = String(reserved?.delivery?.status || "UNKNOWN");
-      throw fail(
-        status === "COMPLETED" ? "CUSTOM_DELIVERY_ALREADY_COMMITTED" : "CUSTOM_DELIVERY_OUTCOME_UNRESOLVED",
-        status === "COMPLETED"
-          ? "This physical Custom delivery phase already has a confirmed external-write result"
-          : "Previous physical Custom delivery outcome is unresolved; resend is forbidden",
-        409,
-      );
-    }
-    const started = await ops.startProgrammaticWrite({
-      kind: "CUSTOM_MANUAL_SEND", agencyId, userId: actorUserId, memberId: actorMemberId, accessEpoch: epoch,
-      creatorId: payload.creatorId, deviceId: boundDeviceId, writeId: reserved.delivery.id,
-      leaseToken: lease.token, leaseRevision: lease.revision, permissionKey: "chats.reply",
-    });
-    if (started?.reconciliationRequired || String(started?.delivery?.status) === "RECONCILE_REQUIRED") {
-      throw fail("CUSTOM_DELIVERY_OUTCOME_UNRESOLVED", "Previous physical Custom delivery outcome is unresolved; resend is forbidden", 409);
-    }
-    const prepared = await ops.prepareProgrammaticWrite({
-      kind: "CUSTOM_MANUAL_SEND", agencyId, userId: actorUserId, memberId: actorMemberId, accessEpoch: epoch,
-      creatorId: payload.creatorId, deviceId: boundDeviceId, writeId: reserved.delivery.id,
-      leaseToken: lease.token, leaseRevision: lease.revision, permissionKey: "chats.reply",
-      mintCustomManualSettlementCapability: requestedAuthorityVersion === "CUSTOM_MANUAL_V2",
-    });
-    commitPrepared = true;
-    const writeCommitRevision = Number(prepared.writeCommitRevision || prepared.delivery.writeCommitRevision || 0);
-    const settlementToken = requestedAuthorityVersion === "CUSTOM_MANUAL_V2" ? (clean(prepared?.settlementToken, 500) || null) : null;
-    if (requestedAuthorityVersion === "CUSTOM_MANUAL_V2" && !settlementToken) {
-      throw fail("CUSTOM_DELIVERY_SETTLEMENT_CAPABILITY_INVALID", "Custom manual V2 commit permit is missing its atomic settlement capability", 500);
-    }
-    return {
-      ok: true,
-      ...(requestedAuthorityVersion === "CUSTOM_MANUAL_V2" ? { protocol: ATTEMPT_PROTOCOL, permissionRequestId: permission.permissionRequestId } : {}),
-      allow: true,
-      code: null,
-      item,
-      attemptedCustomMediaIds: payload.attemptedMediaIds,
-      commit: {
-        authorityVersion: requestedAuthorityVersion,
-        ...(requestedAuthorityVersion === "CUSTOM_MANUAL_V2" ? { permissionRequestId: permission.permissionRequestId } : {}),
-        writeId: String(prepared.delivery.id),
-        idempotencyKey: key,
-        writeCommitRevision,
-        writeCommitAt: prepared.writeCommitAt || prepared.delivery.writeCommitAt || null,
-        ...(settlementToken ? { settlementToken } : {}),
-      },
-    };
-  } catch (error) {
-    const code = String(error?.code || "");
-    // Lost backend response after an atomic V2 COMMITTING grant: recover only the
-    // exact same request/fingerprint and mint another settlement capability. No
-    // new physical request identity can be rebound through this path.
-    if (requestedAuthorityVersion === "CUSTOM_MANUAL_V2"
-        && ["PROGRAMMATIC_WRITE_COMMIT_IN_FLIGHT", "PROGRAMMATIC_WRITE_ALREADY_COMMITTING", "PROGRAMMATIC_WRITE_NOT_CLAIMABLE"].includes(code)
-        && typeof ops.attachCustomManualSettlementCapability === "function") {
-      const attached = await ops.attachCustomManualSettlementCapability({
-        agencyId, creatorId: payload.creatorId, deviceId: boundDeviceId, userId: actorUserId,
-        idempotencyKey: key, payloadFingerprint: fingerprint, networkRequestId: requestId, writeCommitRevision: 0,
-        ...permission,
-      });
-      const recoveredToken = clean(attached?.settlementToken, 500) || null;
-      if (!recoveredToken) throw fail("CUSTOM_DELIVERY_SETTLEMENT_CAPABILITY_INVALID", "Recovered Custom V2 commit permit is missing its settlement capability", 500);
-      return {
-        ok: true, protocol: ATTEMPT_PROTOCOL, permissionRequestId: permission.permissionRequestId, allow: true, code: null, item, attemptedCustomMediaIds: payload.attemptedMediaIds,
-        commit: {
-          authorityVersion: "CUSTOM_MANUAL_V2", writeId: String(attached.writeId), idempotencyKey: key,
-          permissionRequestId: permission.permissionRequestId,
-          writeCommitRevision: Number(attached.writeCommitRevision), writeCommitAt: attached.writeCommitAt || null, settlementToken: recoveredToken,
-        },
-      };
-    }
-    // If the product-specific current-state fence rejected before COMMITTING, the
-    // external wire was never permitted. Close the generic attempt as proven
-    // precommit failure so a later current preflight may safely rebind payload.
-    // Once COMMITTING exists, never downgrade it because a later response/token
-    // formatting step failed; the exact V2 grant is recovered above on retry.
-    if (!commitPrepared && reserved?.delivery?.id && lease && !code.includes("COMMIT_IN_FLIGHT")) {
-      try {
-        await ops.failProgrammaticWrite({
-          kind: "CUSTOM_MANUAL_SEND", agencyId, userId: actorUserId, memberId: actorMemberId, accessEpoch: epoch,
-          creatorId: payload.creatorId, deviceId: boundDeviceId, writeId: reserved.delivery.id,
-          leaseToken: lease.token, leaseRevision: lease.revision, permissionKey: "chats.reply",
-          failureCode: clean(error?.code, 120) || "custom_manual_precommit_failed",
-          error: clean(error?.message, 1000) || "Custom manual-send commit preparation failed before wire",
-          facts: { provenNoEffect: true, phase: "PRECOMMIT" },
-          retryAfterMs: 5_000,
-        });
-      } catch { /* lease may already have changed; no commit permit means expiry remains safe */ }
-    }
-    if (!commitPrepared && (code === "CUSTOM_DELIVERY_FOLDER_CONFLICT" ||
-        ["CUSTOM_DELIVERY_NOT_READY", "CUSTOM_DELIVERY_STALE_MEDIA"].includes(code))) {
-      return deny(error.reason || "FOLDER_CHANGED");
-    }
-    throw error;
+  const reserved = await ops.reserveProgrammaticWrite({
+    kind: "CUSTOM_MANUAL_SEND",
+    agencyId,
+    userId: actorUserId,
+    memberId: actorMemberId,
+    accessEpoch: epoch,
+    creatorId: payload.creatorId,
+    deviceId: boundDeviceId,
+    idempotencyKey: key,
+    payloadFingerprint: fingerprint,
+    payload,
+    targetId: payload.customOrderId,
+    fanId: payload.dialogId,
+    dialogId: payload.dialogId,
+    permissionKeyOverride: "chats.reply",
+    allowReconciliationTakeover: false,
+    leaseMs: 3 * 60_000,
+    maxAttempts: 1,
+  });
+  const lease = reserved?.lease || null;
+  if (!lease) {
+    const status = String(reserved?.delivery?.status || "UNKNOWN");
+    throw fail(
+      status === "COMPLETED" ? "CUSTOM_DELIVERY_ALREADY_COMMITTED" : "CUSTOM_DELIVERY_OUTCOME_UNRESOLVED",
+      status === "COMPLETED"
+        ? "This physical Custom delivery phase already has a confirmed external-write result"
+        : "Previous physical Custom delivery outcome is unresolved; resend is forbidden",
+      409,
+    );
   }
+  const started = await ops.startProgrammaticWrite({
+    kind: "CUSTOM_MANUAL_SEND", agencyId, userId: actorUserId, memberId: actorMemberId, accessEpoch: epoch,
+    creatorId: payload.creatorId, deviceId: boundDeviceId, writeId: reserved.delivery.id,
+    leaseToken: lease.token, leaseRevision: lease.revision, permissionKey: "chats.reply",
+  });
+  if (started?.reconciliationRequired || String(started?.delivery?.status) === "RECONCILE_REQUIRED") {
+    throw fail("CUSTOM_DELIVERY_OUTCOME_UNRESOLVED", "Previous physical Custom delivery outcome is unresolved; resend is forbidden", 409);
+  }
+  const prepared = await ops.prepareProgrammaticWrite({
+    kind: "CUSTOM_MANUAL_SEND", agencyId, userId: actorUserId, memberId: actorMemberId, accessEpoch: epoch,
+    creatorId: payload.creatorId, deviceId: boundDeviceId, writeId: reserved.delivery.id,
+    leaseToken: lease.token, leaseRevision: lease.revision, permissionKey: "chats.reply",
+    mintCustomManualSettlementCapability: requestedAuthorityVersion === "CUSTOM_MANUAL_V2",
+  });
+  const writeCommitRevision = Number(prepared.writeCommitRevision || prepared.delivery.writeCommitRevision || 0);
+  const settlementToken = requestedAuthorityVersion === "CUSTOM_MANUAL_V2" ? (clean(prepared?.settlementToken, 500) || null) : null;
+  if (requestedAuthorityVersion === "CUSTOM_MANUAL_V2" && !settlementToken) {
+    throw fail("CUSTOM_DELIVERY_SETTLEMENT_CAPABILITY_INVALID", "Custom manual V2 commit permit is missing its atomic settlement capability", 500);
+  }
+  return {
+    ok: true,
+    ...(requestedAuthorityVersion === "CUSTOM_MANUAL_V2" ? { protocol: ATTEMPT_PROTOCOL, permissionRequestId: permission.permissionRequestId } : {}),
+    allow: true,
+    code: null,
+    item,
+    attemptedCustomMediaIds: payload.attemptedMediaIds,
+    commit: {
+      authorityVersion: requestedAuthorityVersion,
+      ...(requestedAuthorityVersion === "CUSTOM_MANUAL_V2" ? { permissionRequestId: permission.permissionRequestId } : {}),
+      writeId: String(prepared.delivery.id),
+      idempotencyKey: key,
+      writeCommitRevision,
+      writeCommitAt: prepared.writeCommitAt || prepared.delivery.writeCommitAt || null,
+      ...(settlementToken ? { settlementToken } : {}),
+    },
+  };
 }
-
 
 module.exports = {
   assertCustomManualDeliveryCommitCurrent,

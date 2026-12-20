@@ -76,7 +76,11 @@ test("manual CUSTOM physical-send commit is device/access-bound and mints server
   const commit = block('router.post("/ready-deliveries/commit"', 'router.post("/ready-deliveries/preflight"');
   assert.match(commit, /requireProductDevice\(req,\s*req\.body\?\.deviceId\)/);
   assert.match(commit, /currentAccessEpoch\(req\)/);
-  assert.match(commit, /prepareCustomManualDeliveryCommit\s*\(/);
+  assert.match(commit, /CUSTOM_DELIVERY_CLIENT_UPGRADE_REQUIRED/);
+  assert.match(commit, /customPermission\(operation,/);
+  for (const method of ["permission-status","intent-live","commit-live","release-live","cancel-live"]) {
+    assert.ok(commit.includes(`router.post("/ready-deliveries/${method}", livePermission("${method}"))`));
+  }
   assert.match(commit, /networkRequestId:\s*req\.body\?\.networkRequestId/);
   assert.doesNotMatch(commit, /customOrderId:\s*req\.body/);
 });

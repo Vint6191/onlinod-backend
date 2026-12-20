@@ -1,5 +1,6 @@
 "use strict";
 const { runDbTransaction } = require("./db-transaction-service");
+const { dbAuthorityNow } = require("./db-time-authority-service");
 
 
 const { audit } = require("./audit-service");
@@ -452,7 +453,6 @@ async function settleCustomManualDeliveryWithCapability(input, { db = null } = {
   const outcome = clean(input?.outcome, 40).toUpperCase();
   const providerStatus = Number(input?.providerStatus);
   const messageId = clean(input?.messageId, 220);
-  const occurredAt = dateValue(input?.occurredAt || new Date());
   if (!writeId || !settlementToken || !deviceId || !networkRequestId || !Number.isInteger(revision) || revision < 1
       || !["PROVEN_SUCCESS", "PROVEN_NO_EFFECT"].includes(outcome) || !Number.isInteger(providerStatus)) {
     throw fail("CUSTOM_DELIVERY_SETTLEMENT_INVALID", "Exact Custom settlement proof is incomplete", 400);
@@ -476,11 +476,17 @@ async function settleCustomManualDeliveryWithCapability(input, { db = null } = {
       attempt = await customAttempts.ensureAttempt(tx, delivery);
     }
     customAttempts.assertCapability(attempt, { settlementToken, deviceId, networkRequestId, writeCommitRevision: revision });
+    if (attempt.binding?.payload?.permissionProtocol === "CUSTOM_MANUAL_LIVE_V1") {
+      const [live] = await tx.$queryRawUnsafe('SELECT stage FROM "CustomManualPermissionLifecycle" WHERE "writeId"=$1::text AND "writeCommitRevision"=$2::integer', writeId, revision);
+      if (live?.stage !== "RELEASED") throw fail("CUSTOM_DELIVERY_NOT_RELEASED", "Physical release is not established for this revision", 409);
+    }
     if (attempt.receipt) {
       customAttempts.assertSameReceipt(attempt, receipt);
       return { ...attempt.acknowledgement, duplicate: true };
     }
 
+    const now = await dbAuthorityNow({db:tx});
+    const occurredAt = dateValue(input.occurredAt || now, now);
     const binding = object(attempt.binding), payload = object(binding.payload), legacy = object(binding.legacyOutcome);
     // Only a verifiable pre-upgrade CURRENT tuple can be imported. A known
     // historical terminal fact is replayed without touching any newer attempt.
@@ -490,7 +496,7 @@ async function settleCustomManualDeliveryWithCapability(input, { db = null } = {
         throw fail("CUSTOM_DELIVERY_WRITE_RESULT_CONFLICT", "Custom receipt conflicts with the known legacy attempt outcome", 409);
       }
       const ack = customAttempts.acknowledgement(attempt, receipt);
-      await customAttempts.acceptReceipt(tx, attempt, receipt, ack, legacy.settledAt ? new Date(legacy.settledAt) : new Date());
+      await customAttempts.acceptReceipt(tx, attempt, receipt, ack, legacy.settledAt ? new Date(legacy.settledAt) : now);
       return { ...ack, duplicate: true };
     }
     if (!delivery || Number(delivery.writeCommitRevision) !== revision || !delivery.writeCommitAt) {
@@ -501,7 +507,6 @@ async function settleCustomManualDeliveryWithCapability(input, { db = null } = {
       throw fail("CUSTOM_DELIVERY_WRITE_STATE_INVALID", `Physical Custom delivery authority is ${String(delivery.status || "UNKNOWN")}, not settleable`, 409);
     }
     const result = object(delivery.result);
-    const now = new Date();
     if (outcome === "PROVEN_NO_EFFECT") {
       const changed = await tx.automationDelivery.updateMany({
         where: { id: writeId, status: String(delivery.status), writeCommitRevision: revision },
