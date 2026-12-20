@@ -181,7 +181,7 @@ class DialogReadModels {
       input.dialogIds
     );
     return { epoch: scope.epoch, fromAt: iso(scope.collection_from),
-      revision: c.hash(["dialog-money-v2",scope.epoch, stateRows]), stateRows: c.jsonResult(stateRows) };
+      revision: c.hash(["dialog-usage-v3",scope.epoch, stateRows]), stateRows: c.jsonResult(stateRows) };
   }
   async assertMediaUsageRevision(ctx, input) {
     c.check((await this.version(ctx, input)).revision === input.revision, "MEDIA_USAGE_INPUT_CONFLICT");
@@ -293,6 +293,7 @@ class DialogReadModels {
         facts.push({
           messageId: row.message_id,
           mediaId,
+          ...(Date.parse(row.created_at) > 0 ? { sentAt: row.created_at } : {}),
           allocationCount: ids.length,
           allocationIndex: index,
           priceCents: price,

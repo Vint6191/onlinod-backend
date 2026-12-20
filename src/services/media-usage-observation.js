@@ -63,7 +63,16 @@ function projectObservation(result, observed, state) {
   }
 }
 
+// Send time belongs to the immutable message, never to the payment.
+// On conflicting clocks retain the later send for conservative window reads.
 function mergeObservation(before, next, currentRun) {
+  const result = mergePurchaseObservation(before, next, currentRun);
+  if (!before || (!before.sentAt && !next.sentAt)) return result;
+  const sentAt = before.sentAt && (!next.sentAt || before.sentAt > next.sentAt) ? before.sentAt : next.sentAt;
+  return { ...result, sentAt };
+}
+
+function mergePurchaseObservation(before, next, currentRun) {
   if (!before) return next;
   if (!extended(next)) {
     // The legacy protocol conflated absent flags with false/zero. A positive
