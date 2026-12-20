@@ -72,6 +72,16 @@ function fakeDb(moneyState = { available: true, pending: false }) {
           unsortedCount: live.filter(row => row.sortingStatus === "UNSORTED" && row.folderMembershipKnown !== false && !row.folderIds?.length).length,
           sortedCount: live.filter(row => row.sortingStatus === "SORTED" && row.folderMembershipKnown !== false && row.folderIds?.length).length }];
       }
+      if (sql.includes("media_sales_v2")) {
+        const [agency, creator, ids, type, take, offset] = params;
+        assert.deepEqual([agency, creator, type, offset], ["agency-1", "creator-1", null, 0]);
+        const live = catalog.filter(row => row.catalogActive);
+        const sold = live.filter(row => row.soldCount > 0);
+        return [{ catalog: live.length, used: live.filter(row => row.sentCount > 0).length,
+          soldAssets: sold.length, totalSales: 2, expected: 2, confirmed: 2, dated: 2, uniqueBuyers: 2,
+          revenueCents: 5000, lastSaleAt: date(), page: sold.slice(0,take),
+          requested: live.filter(row => ids.includes(row.mediaId)) }];
+      }
       if (sql.includes("vault_usage_coverage_v2")) return [{reason:null,fromAt:null}];
       if (sql.includes('FROM "VaultCatalogOwner"')) {
         assert.match(sql, /WHERE "agencyId"=\$1 AND "creatorId"=\$2/);

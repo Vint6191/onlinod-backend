@@ -10,7 +10,7 @@ assert.ok(
   "ISOLATED_LOCAL_POSTGRES_TEST_DATABASE_REQUIRED"
 );
 process.env.DATABASE_URL = url.href;
-if (process.env.NOD275_COST === "1") process.env.PRISMA_QUERY_LOG = "1";
+if (process.env.NOD275_COST === "1" || process.env.NOD277_INTELLIGENCE) process.env.PRISMA_QUERY_LOG = "1";
 const db = require("../../src/prisma");
 const { withFixtureAuthorities } = require("../test-support/phase2-postgres-integration-authority");
 const money = require("../../src/services/media-financial-projection-service");
@@ -76,6 +76,39 @@ async function main() {
       includePipeline: false,
       ...input,
     });
+  // Optional cross-repository integration. Neither a fake pipeline nor a mocked HTTP route.
+  async function checkDesktop(states, phase) {
+    if (!process.env.NOD277_INTELLIGENCE) return;
+    const root = process.env.ONLINOD_DESKTOP_ROOT;
+    const { VaultDirectoryBackendService } = await import(require('node:url').pathToFileURL(
+      require('node:path').join(root, 'apps/desktop/dist/electron/main/services/vault/vault-directory-backend-service.js')));
+    let queries = 0;
+    db.$on('query', () => queries++);
+    const calls = [];
+    const service = new VaultDirectoryBackendService(null, null, { startUsageAdoption() {} }, {
+      request(path, { body }) {
+        calls.push(body);
+        return request(path, body);
+      },
+    });
+    const mediaIds = [ids[0], ...Array.from({ length: 4999 }, (_, i) => String(i + 300)), ids[1]];
+    const started = performance.now();
+    const result = await service.getIntelligence({ creatorId, mediaIds });
+    console.log(JSON.stringify({ phase, queries, http: calls.length, ms: Math.round(performance.now() - started) }));
+    assert.equal(result.ok, true, result.error);
+    assert.equal(result.analytics.length, 5001);
+    assert.equal(calls[1].coverageRevision, result.pipeline.coverageRevision);
+    assert.deepEqual([result.analytics[0].usageState, result.analytics[5000].usageState], states);
+    assert.equal(result.analytics[7].usageState, result.pipeline.authoritative ? 'NOT_APPLICABLE' : 'UNKNOWN');
+    if (phase !== 'end') return;
+    const large = await fetch("http://127.0.0.1:" + server.address().port + "/api/server/vault-directory/" + creatorId + "/intelligence", {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ coverageVersion: 2, mediaIds }),
+    });
+    const body = await large.json();
+    console.log(JSON.stringify({ overLimitStatus: large.status, returned: body.analytics?.length }));
+    assert.equal(large.status, 400);
+    assert.equal(body.code, "MEDIA_IDS_INVALID");
+  }
   if (process.env.NOD275_COST === "1") return measure(list, info);
   await db.vaultUnsortedSnapshot.create({
     data: {
@@ -158,6 +191,7 @@ async function main() {
   });
   const save = () => db.creatorMediaUsageSourceState.updateMany({ where: scope, data: { coverage } });
   await blocked("partial despite historical receipt");
+  await checkDesktop(["UNKNOWN", "UNKNOWN"], "partial");
   coverage.latest.complete = true;
   coverage.latest.epoch = "stale";
   await save();
@@ -179,6 +213,7 @@ async function main() {
   const complete = await list({ limit: 1 });
   assert.equal(complete.ok, true, JSON.stringify(complete.pipeline));
   assert.equal(complete.total, 2);
+  await checkDesktop(["NEVER_USED", "NEVER_USED"], "end");
   assert.equal(complete.media.length, 1);
   const batch = await info({ coverageRevision: complete.coverageRevision });
   assert.equal(batch.pipeline, null);
@@ -265,6 +300,7 @@ async function main() {
   const window = await list();
   assert.equal(window.ok, true);
   assert.equal(window.boundary, "window");
+  await checkDesktop(["NOT_SENT_SINCE", "USED"], "window");
   assert.equal(window.collectionFromAt, at);
   assert.deepEqual(
     window.media.map((m) => m.id),

@@ -1,4 +1,6 @@
 "use strict";
+const { readSales, saleSummary, saleDetails } = require("./media-sales-read");
+const { decimalUsdCents, integerUsdCents, usdAmountFromCents } = require("./currency-contract");
 const { mediaRevenueFields } = require("./media-coverage-service");
 const { runDbTransaction } = require("./db-transaction-service");
 const { mediaOffset, exactMediaCount, readMediaPage, readMediaSnapshot } = require("./media-read-page");
@@ -102,12 +104,17 @@ function normalizeBodyParts(values) {
 }
 
 function dollarsToCents(value) {
-  const parsed = Number(value);
-  return Number.isFinite(parsed) ? Math.max(0, Math.round(parsed * 100)) : 0;
+  // The command hash and the legacy PUT use numeric dollars. Convert only
+  // inside the writer, after preserving the original receipt identity.
+  const cents = typeof value === "number" && value >= 0 && value <= 20_000_000 ? decimalUsdCents(value) : null;
+  if (cents == null || cents < 0 || cents > 2_000_000_000)
+    throw Object.assign(new Error("Invalid media price"), { code: "MEDIA_PRICE_INVALID", status: 400 });
+  return cents;
 }
 
 function centsToDollars(value) {
-  return Math.max(0, integer(value)) / 100;
+  const cents = integerUsdCents(value);
+  return cents != null && cents >= 0 ? usdAmountFromCents(cents) : null;
 }
 
 async function requireCreator(db, agencyId, creatorIdInput) {
@@ -160,8 +167,8 @@ function normalizeMetadata(value) {
     manualTags: normalizeTags(input.manualTags),
     visibleBodyParts: normalizeBodyParts(input.visibleBodyParts),
     accessType: normalizeAccessType(input.accessType),
-    minPriceCents: dollarsToCents(input.minPrice),
-    idealPriceCents: dollarsToCents(input.idealPrice),
+    ...(input.minPrice === undefined ? {} : { minPriceCents: dollarsToCents(input.minPrice) }),
+    ...(input.idealPrice === undefined ? {} : { idealPriceCents: dollarsToCents(input.idealPrice) }),
     storylineName: clean(input.storylineName, 200) || null,
     storylineOrder: optionalInteger(input.storylineOrder, -100000, 100000),
     storylineRole: normalizeStorylineRole(input.storylineRole),
@@ -602,42 +609,18 @@ async function getMediaSalesSummary({ agencyId, creatorId, db = prisma }) {
 
 async function readMediaSalesSummarySnapshot({ agencyId, creatorId, db }) {
   const id = await requireCreator(db, agencyId, creatorId);
-  // One statement gives the sums and distinct opaque usage sources one MVCC
-  // snapshot. No buyer keys or source rows are materialized in application RAM.
-  const [totals] = await db.$queryRawUnsafe(`
-    SELECT COUNT(*) FILTER (WHERE a."soldCount" > 0) AS "soldAssets",
-      COALESCE(SUM(a."soldCount"), 0) AS "totalSales",
-      COALESCE(SUM(a."revenueCents"), 0) AS "revenueCents",
-      COALESCE(SUM(a."revenueUnknownCount"), 0) AS "revenueUnknownCount",
-      COALESCE(SUM(a."notOpenedCount"), 0) AS "notOpened",
-      COALESCE(SUM(a."freeCount"), 0) AS "free",
-      MAX(a."lastSoldAt") AS "lastSaleAt",
-      (SELECT COUNT(DISTINCT u."sourceKey")
-       FROM "CreatorMediaUsageContribution" u
-       JOIN "CreatorMediaAsset" sold ON sold.id = u."assetId"
-       WHERE u."agencyId" = $1 AND u."creatorId" = $2 AND u."soldCount" > 0
-         AND sold."agencyId" = $1 AND sold."creatorId" = $2 AND sold."catalogActive" = true
-      ) AS "uniqueBuyers"
-    FROM "CreatorMediaAsset" a
-    WHERE a."agencyId" = $1 AND a."creatorId" = $2 AND a."catalogActive" = true
-  `, agencyId, id);
-  const moneyState = await require("./media-financial-projection-service").financialProjectionState(db, id);
+  const { totals, moneyState } = await readSales(db, { agencyId, creatorId: id });
   return {
     ok: true,
     summary: {
       creatorId: id,
-      soldAssets: exactMediaCount(totals.soldAssets),
-      totalSales: exactMediaCount(totals.totalSales),
-      ...mediaRevenueFields(totals, moneyState),
-      opened: exactMediaCount(totals.totalSales),
+      ...saleSummary(totals, moneyState),
       notOpened: exactMediaCount(totals.notOpened),
       free: exactMediaCount(totals.free),
       // Asset usage aggregates do not contain resolution-debt or deleted-fan
       // identity counts. Absence of that evidence must not certify zero.
       unresolved: null,
-      uniqueBuyers: exactMediaCount(totals.uniqueBuyers),
       deletedBuyers: null,
-      lastSaleAt: iso(totals.lastSaleAt),
     },
   };
 }
@@ -662,7 +645,7 @@ function assetToSalesAsset(asset, moneyState) {
     openedCount: integer(asset.soldCount),
     notOpenedCount: integer(asset.notOpenedCount),
     freeCount: integer(asset.freeCount),
-    lastSoldAt: iso(asset.lastSoldAt),
+    ...saleDetails(asset, moneyState),
   };
 }
 
@@ -676,17 +659,10 @@ async function readMediaSalesAssetsSnapshot({ agencyId, creatorId, offset = 0, l
   const skip = mediaOffset(offset);
   const take = integer(limit, 100, 1, 500);
   const normalizedType = mediaType ? normalizeMediaType(mediaType) : null;
-  const where = {
-    agencyId,
-    creatorId: id,
-    catalogActive: true,
-    soldCount: { gt: 0 },
-    ...(normalizedType ? { mediaType: normalizedType } : {}),
-  };
-  const { rows: assets, count } = await readMediaPage(db, {
-    where, orderBy: [...(moneyAllowed ? [{ revenueCents: "desc" }] : []), { soldCount: "desc" }, { lastSoldAt: "desc" }, { mediaId: "asc" }], offset: skip, limit: take,
+  const { totals, page: assets, moneyState } = await readSales(db, {
+    agencyId, creatorId: id, offset: skip, limit: take, mediaType: normalizedType, moneyAllowed, summary: false,
   });
-  const moneyState = await require("./media-financial-projection-service").financialProjectionState(db, id);
+  const count = exactMediaCount(totals.soldAssets);
   const items = assets.map(asset => assetToSalesAsset(asset, moneyState));
   return { ok: true, items, count, offset: skip, nextOffset: skip + items.length, hasMore: skip + items.length < count,
     revenueComplete: moneyAllowed && moneyState.ready && items.every(item => item.revenueComplete),

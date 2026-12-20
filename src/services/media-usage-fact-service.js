@@ -27,7 +27,8 @@ function counters(row) {
 function normalizeUsageFactSource(input) {
   const sourceKey = input?.sourceKey;
   if (input?.protocolVersion !== 2) fail("MEDIA_USAGE_FACT_PROTOCOL_REQUIRED", sourceKey, "aggregate snapshots cannot prove complete or newer facts");
-  if (!text(sourceKey, 240) || !text(input.sourceRevision, 100) || !timestamp(input.capturedAt)) fail("MEDIA_USAGE_FACT_INVALID", sourceKey, "source identity");
+  const capturedAt = timestamp(input.capturedAt);
+  if (!text(sourceKey, 240) || !text(input.sourceRevision, 100) || (input.capturedAt != null && !capturedAt)) fail("MEDIA_USAGE_FACT_INVALID", sourceKey, "source identity");
   const coverage = input.coverage, page = input.factPage;
   if (!coverage || coverage.version !== 1 || typeof coverage.complete !== "boolean" || !text(coverage.localRevision, 200)
     || !Number.isSafeInteger(coverage.messageCount) || coverage.messageCount < 0
@@ -52,6 +53,13 @@ function normalizeUsageFactSource(input) {
     || (coverage.complete && (!coverage.boundary || !coverage.completedAt || (coverage.boundary === "window" && !coverage.fromAt)))
     || input.messageMediaEvidence === undefined || input.sourceRevision !== coverage.localRevision)) {
     fail("MEDIA_USAGE_FACT_INVALID", sourceKey, "archive observation coverage");
+  }
+  // Unknown capture times do not invalidate positive immutable facts. They
+  // cannot authorize an empty replacement, a baseline switch or completion.
+  const hasCapture = Date.parse(capturedAt) > 0 &&
+    (!extended || !coverage.complete || Date.parse(coverage.completedAt) > 0);
+  if (!hasCapture && !input.facts.length && !messageMediaEvidence.length && !(page?.pageNumber > 1 && page.done)) {
+    fail("MEDIA_USAGE_FACT_INVALID", sourceKey, "MEDIA_USAGE_OBSERVATION_MISSING");
   }
   const runHash = domain => crypto.createHash("sha256").update(JSON.stringify(
     domain ? [sourceKey, coverage.localRevision, domain] : [sourceKey, coverage.localRevision])).digest("hex");
@@ -80,7 +88,7 @@ function normalizeUsageFactSource(input) {
           || (!fact.soldCount && fact.revenueCents !== 0))
       || fact.uniqueBuyers !== fact.soldCount
       || (fact.sentAt !== undefined && (!extended || timestamp(fact.sentAt) !== fact.sentAt || !(Date.parse(fact.sentAt) > 0)))
-      || (fact.soldCount ? !timestamp(fact.lastSoldAt) : fact.lastSoldAt !== null)) fail("MEDIA_USAGE_FACT_INVALID", sourceKey, "fact contribution");
+      || (fact.lastSoldAt !== null && (!fact.soldCount || !timestamp(fact.lastSoldAt)))) fail("MEDIA_USAGE_FACT_INVALID", sourceKey, "fact contribution");
     const next = [fact.messageId, fact.mediaId];
     if (prior && compareKey(prior, next) >= 0) fail("MEDIA_USAGE_FACT_INVALID", sourceKey, "fact keyset order");
     prior = next;
@@ -95,7 +103,7 @@ function normalizeUsageFactSource(input) {
       priorAllocation = { messageId: fact.messageId, count: fact.allocationCount, index: fact.allocationIndex };
     }
     if (fact.purchaseEvidence !== undefined && !["PROVIDER","CANONICAL","NONE"].includes(fact.purchaseEvidence)) fail("MEDIA_USAGE_FACT_INVALID", sourceKey, "purchase evidence");
-    return { messageId: fact.messageId, mediaId: fact.mediaId, ...counters(fact),
+    return { messageId: fact.messageId, mediaId: fact.mediaId, ...counters(fact), lastSoldAt: null,
       ...(fact.sentAt ? { sentAt: fact.sentAt } : {}),
       ...(extended ? { priceCents: fact.priceCents, providerOpened: fact.providerOpened,
         observationEpoch: fact.observationEpoch, observationRevision: fact.observationRevision,
@@ -104,7 +112,7 @@ function normalizeUsageFactSource(input) {
       ...(fact.allocationCount === undefined ? {} : { allocationCount: fact.allocationCount, allocationIndex: fact.allocationIndex }),
       ...(fact.purchaseEvidence === undefined ? {} : { purchaseEvidence: fact.purchaseEvidence }) };
   });
-  return { protocolVersion: 2, sourceKey, sourceRevision: input.sourceRevision, capturedAt: new Date(input.capturedAt),
+  return { protocolVersion: 2, sourceKey, sourceRevision: input.sourceRevision, capturedAt: hasCapture ? new Date(capturedAt) : null,
     coverage: { version: 1, complete: coverage.complete, localRevision: coverage.localRevision, messageCount: coverage.messageCount,
       ...(extended ? { evidenceVersion: 2, epoch: coverage.epoch, revision: coverage.revision,
         generation: coverage.generation, unknownCount: coverage.unknownCount, boundary: coverage.boundary,
@@ -143,7 +151,7 @@ function advanceRun(state, source, now) {
   const prior = runs.find(run => run.runId === page.runId);
   const coverageHash = hashCanonicalJson(coverage);
   if (prior) {
-    if (prior.coverageHash !== coverageHash || prior.sourceRevision !== source.sourceRevision || prior.capturedAt !== source.capturedAt.toISOString()) {
+    if (prior.coverageHash !== coverageHash || prior.sourceRevision !== source.sourceRevision || prior.capturedAt !== (source.capturedAt?.toISOString() ?? null)) {
       fail("MEDIA_USAGE_FACT_RUN_CONFLICT", sourceKey, "run content changed");
     }
     if (page.pageNumber <= prior.pageNumber) {
@@ -183,22 +191,32 @@ function advanceRun(state, source, now) {
     pending, deferred: checkPageEvidence(source, prior),
     unknownMessages: prior?.unknownMessages || 0, lastUnknown: prior?.lastUnknown || null,
     unknownReason: prior?.unknownReason || null,
-    coverageHash, sourceRevision: source.sourceRevision, capturedAt: source.capturedAt.toISOString(), expiresAt: now + 86_400_000 };
+    coverageHash, sourceRevision: source.sourceRevision, capturedAt: source.capturedAt?.toISOString() ?? null, expiresAt: now + 86_400_000 };
   // Independent PCs can make progress. Eviction only makes an old producer
   // restart its bounded traversal; stable facts make that replay idempotent.
-  return { duplicate: false, receipt, current: observation.currentManifest(state?.coverage, source, state?.forcedGeneration),
+  return { duplicate: false, receipt, current: Boolean(source.capturedAt) && observation.currentManifest(state?.coverage, source, state?.forcedGeneration),
     coverage: { ...state?.coverage, version: 2, fullCoverage: state?.coverage?.fullCoverage || null,
     runs: [...runs.filter(run => run.runId !== page.runId), receipt].slice(-MAX_RUNS) } };
 }
 
 async function mergeUsageFactSourceTx(tx, { agencyId, creatorId, source }) {
   const scope = { agencyId, creatorId, sourceKey: source.sourceKey };
+  // Older readers can emit an empty partial page with collectionFromAt as
+  // its date when a thread disappears. Acknowledge without publishing that
+  // date, erasing an existing R2 proof or requesting a whole-history retry.
+  if (source.coverage.evidenceVersion === 2 && !source.coverage.complete && !source.coverage.messageCount
+      && !source.facts.length && !source.messageMediaEvidence?.length && source.factPage.pageNumber === 1) {
+    return { accepted: false, stale: true, acceptedItems: 0, missingMediaIds: [] };
+  }
   // One read under the existing creator lock, including the clock for
   // expiration and completion. Keep a timestamp even for a brand-new source.
   const [state] = await tx.$queryRawUnsafe(`SELECT clock_timestamp() AS now, s."factProtocol", s.coverage
     FROM (VALUES(1)) base(x) LEFT JOIN "CreatorMediaUsageSourceState" s
       ON s."agencyId"=$1 AND s."creatorId"=$2 AND s."sourceKey"=$3`, agencyId, creatorId, source.sourceKey);
   const now = state.now;
+  // Core has required audit timestamps. This clock is for storage only, never
+  // used as an observation, a run identity, ordering evidence or completion.
+  const storedAt = source.capturedAt ?? now;
   // The first page can beat the history job's acknowledgement. Consult the
   // server plan only on a handover between two different local databases.
   const latestEpoch = state.coverage?.latest?.epoch;
@@ -336,6 +354,7 @@ async function mergeUsageFactSourceTx(tx, { agencyId, creatorId, source }) {
   if (affected.length) {
     const lastRows = await tx.$queryRawUnsafe(`SELECT k."mediaId",(SELECT f.payload->>'lastSoldAt'
       FROM "CreatorMediaUsageFact" f WHERE f."creatorId"=$2 AND f."sourceKey"=$3 AND f."mediaId"=k."mediaId" AND f.purchased
+        AND f.payload->>'lastSoldAt' IS NOT NULL
       ORDER BY (f.payload->>'lastSoldAt') DESC LIMIT 1) at FROM unnest($4::text[]) k("mediaId") WHERE $1::text IS NOT NULL`, agencyId,creatorId,source.sourceKey,affected);
     for (const row of lastRows) baselines.get(row.mediaId).lastSoldAt = row.at || null;
   }
@@ -343,7 +362,7 @@ async function mergeUsageFactSourceTx(tx, { agencyId, creatorId, source }) {
   let projectionRows = [];
   if (affected.length) {
     await tx.creatorMediaAsset.createMany({ data: affected.map(mediaId => ({ id: crypto.randomUUID(), agencyId, creatorId, mediaId,
-      catalogActive: false, sortingStatus: "UNSORTED", firstSeenAt: source.capturedAt, lastSeenAt: source.capturedAt })), skipDuplicates: true });
+      catalogActive: false, sortingStatus: "UNSORTED", firstSeenAt: storedAt, lastSeenAt: storedAt })), skipDuplicates: true });
     const assets = await tx.creatorMediaAsset.findMany({ where: { agencyId, creatorId, mediaId: { in: affected } }, select: { id: true, mediaId: true }, take: affected.length });
     const assetIds = new Map(assets.map(row => [row.mediaId, row.id]));
     const rows = affected.map(mediaId => ({ id: crypto.randomUUID(), mediaId, assetId: assetIds.get(mediaId),
@@ -357,7 +376,7 @@ async function mergeUsageFactSourceTx(tx, { agencyId, creatorId, source }) {
         "factBaseline"=EXCLUDED."factBaseline","sentCount"=EXCLUDED."sentCount","soldCount"=EXCLUDED."soldCount","notOpenedCount"=EXCLUDED."notOpenedCount",
         "freeCount"=EXCLUDED."freeCount","revenueCents"=EXCLUDED."revenueCents","revenueUnknownCount"=EXCLUDED."revenueUnknownCount","uniqueBuyers"=EXCLUDED."uniqueBuyers","lastSoldAt"=EXCLUDED."lastSoldAt",
         "capturedAt"=GREATEST("CreatorMediaUsageContribution"."capturedAt",EXCLUDED."capturedAt"),"updatedAt"=EXCLUDED."updatedAt"`,
-    agencyId, creatorId, source.sourceKey, JSON.stringify(rows), source.sourceRevision, source.capturedAt);
+    agencyId, creatorId, source.sourceKey, JSON.stringify(rows), source.sourceRevision, storedAt);
     projectionRows = rows.map(row => ({ mediaId: row.mediaId, before: contributionById.get(row.mediaId), after: row }));
   }
   if (extended && run.current) {
@@ -380,7 +399,7 @@ async function mergeUsageFactSourceTx(tx, { agencyId, creatorId, source }) {
   run.coverage.awaitingCompleteReason = legacy && !activate
     ? (unexplainedLegacy || state?.coverage?.awaitingCompleteReason === "LEGACY_EVIDENCE_UNEXPLAINED" ? "LEGACY_EVIDENCE_UNEXPLAINED" : "COMPLETE_MANIFEST_REQUIRED") : null;
   await tx.creatorMediaUsageSourceState.upsert({ where: { creatorId_sourceKey: { creatorId, sourceKey: source.sourceKey } },
-    create: { ...scope, sourceRevision: source.sourceRevision, capturedAt: source.capturedAt, coverage: run.coverage, factProtocol: legacy && !activate ? 0 : 2 },
+    create: { ...scope, sourceRevision: source.sourceRevision, capturedAt: storedAt, coverage: run.coverage, factProtocol: legacy && !activate ? 0 : 2 },
     update: { ...(run.current ? { sourceRevision: source.sourceRevision, capturedAt: source.capturedAt } : {}),
       coverage: run.coverage, factProtocol: legacy && !activate ? 0 : 2 } });
   const projected = affected.filter(mediaId => activate || !pendingLegacy.has(mediaId));

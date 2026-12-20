@@ -163,7 +163,10 @@ async function runVaultReads214({ backendRoot, dialogsUrl, coreDb, output }) {
                   });
                 }
                 const rows = await object.$queryRawUnsafe(sql, ...params);
-                if (sql.includes('AS "soldAssets"')) { savedAmount = Number(rows[0].revenueCents); payloadRead(); }
+                if (sql.includes('AS "soldAssets"')) {
+                  savedAmount = Number(kind === "assets" ? rows[0].page[0].revenueCents : rows[0].revenueCents);
+                  payloadRead();
+                }
                 return rows;
               };
               if (name === "$transaction" && typeof object.$transaction === "function") return (fn, options) => object.$transaction(tx => fn(intercept(tx)), options);

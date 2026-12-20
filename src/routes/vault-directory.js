@@ -151,6 +151,8 @@ router.post("/:creatorId/never-used/items", async (req, res) => {
 });
 
 router.post("/:creatorId/intelligence", async (req, res) => {
+  if (req.body?.mediaIds != null && (!Array.isArray(req.body.mediaIds) || req.body.mediaIds.length > 5000))
+    return res.status(400).json({ ok: false, code: "MEDIA_IDS_INVALID", error: "Expected up to 5000 media IDs" });
   try {
     const result = await require("../services/media-money-viewer-service").readMediaWithViewer({
       userId: req.auth.userId, creatorId: req.params.creatorId, member: req.auth.membership || req.member || null,
@@ -160,6 +162,7 @@ router.post("/:creatorId/intelligence", async (req, res) => {
       includePipeline: req.body?.includePipeline !== false,
       coverageVersion: req.body?.coverageVersion === 2 ? 2 : 1,
       coverageRevision: req.body?.coverageRevision,
+      analyticsOnly: req.body?.analyticsOnly === true,
     }));
     return res.json(result);
   } catch (error) {

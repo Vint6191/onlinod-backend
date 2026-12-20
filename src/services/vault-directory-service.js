@@ -1,4 +1,5 @@
 "use strict";
+const { readSales, saleSummary, saleDetails } = require("./media-sales-read");
 const { mediaRevenueFields } = require("./media-coverage-service");
 const { readMediaSnapshot, exactMediaCount } = require("./media-read-page");
 
@@ -22,12 +23,6 @@ function integer(value) {
   return Number.isFinite(parsed) ? Math.max(0, Math.floor(parsed)) : 0;
 }
 
-function iso(value) {
-  if (!value) return null;
-  const parsed = value instanceof Date ? value : new Date(value);
-  return Number.isFinite(parsed.getTime()) ? parsed.toISOString() : null;
-}
-
 function normalizeMediaType(value) {
   const type = clean(value, 20).toLowerCase();
   return ["photo", "video", "audio", "gif"].includes(type) ? type : "unknown";
@@ -49,6 +44,7 @@ async function requireCreator(db, agencyId, creatorId) {
 function analyticsBase(mediaId) {
   return {
     mediaId,
+    salesVersion: 2, bundleSaleCount: null, lastSoldAt: null, saleTimeComplete: false,
     sentCount: 0,
     soldCount: 0,
     notOpenedCount: 0,
@@ -100,6 +96,7 @@ function assetAnalytics(asset, evidence, rank = null, moneyState) {
     notOpenedCount: integer(asset.notOpenedCount),
     freeCount: integer(asset.freeCount),
     ...mediaRevenueFields(asset, moneyState),
+    ...saleDetails(asset, moneyState),
     averagePriceCents: moneyState.ready && !asset.revenueUnknownCount ? integer(asset.averagePriceCents) : null,
     uniqueBuyers: integer(asset.uniqueBuyers),
     rank,
@@ -123,7 +120,6 @@ function topAsset(asset, evidence, rank, moneyState) {
     thumbUrl: asset.thumbUrl || "",
     previewUrl: asset.previewUrl || asset.thumbUrl || "",
     fullUrl: asset.fullUrl || asset.previewUrl || asset.thumbUrl || "",
-    lastSoldAt: iso(asset.lastSoldAt),
   };
 }
 
@@ -140,10 +136,11 @@ async function readIntelligence({
   tx,
   coverageVersion = 2,
   coverageRevision,
+  analyticsOnly = false,
 }) {
   const cleanCreatorId = clean(creatorId, 100);
   const ids = cleanMediaIds(mediaIds, MAX_MEDIA_IDS);
-  const activeWhere = { agencyId, creatorId: cleanCreatorId, catalogActive: true };
+  const continuation = analyticsOnly === true && coverageVersion === 2 && coverageRevision != null && !includePipeline;
 
   const { pipeline } = await readPipelineInSnapshot({ agencyId, creatorId: cleanCreatorId, db: tx, coverageVersion });
   if (coverageRevision != null && coverageRevision !== pipeline.coverageRevision)
@@ -156,38 +153,10 @@ async function readIntelligence({
       topAssets: [],
       pipeline: includePipeline ? pipeline : null,
     };
-  const [catalogCount, usedCount, totals, soldAssets, topRows, assetRows, latestAsset, moneyState] = await Promise.all([
-    tx.creatorMediaAsset.count({ where: activeWhere }),
-    tx.creatorMediaAsset.count({ where: { ...activeWhere, sentCount: { gt: 0 } } }),
-    tx.creatorMediaAsset.aggregate({
-      where: activeWhere,
-      _sum: { soldCount: true, revenueCents: true, revenueUnknownCount: true },
-      _max: { lastSoldAt: true },
-    }),
-    tx.creatorMediaAsset.count({ where: { ...activeWhere, soldCount: { gt: 0 } } }),
-    tx.creatorMediaAsset.findMany({
-      where: { ...activeWhere, soldCount: { gt: 0 } },
-      orderBy: [
-        ...(moneyAllowed ? [{ revenueCents: "desc" }] : []),
-        { soldCount: "desc" },
-        { lastSoldAt: "desc" },
-        { mediaId: "asc" },
-      ],
-      take: TOP_ASSET_LIMIT,
-    }),
-    ids.length
-      ? tx.creatorMediaAsset.findMany({
-          where: { ...activeWhere, mediaId: { in: ids } },
-          take: ids.length,
-        })
-      : Promise.resolve([]),
-    tx.creatorMediaAsset.findFirst({
-      where: activeWhere,
-      orderBy: { updatedAt: "desc" },
-      select: { updatedAt: true, usageUpdatedAt: true },
-    }),
-    require("./media-financial-projection-service").financialProjectionState(tx, cleanCreatorId),
-  ]);
+  const { totals, page: topRows, requested: assetRows, moneyState } = await readSales(tx, {
+    agencyId, creatorId: cleanCreatorId, ids, limit: continuation ? 0 : TOP_ASSET_LIMIT, moneyAllowed,
+    summary: !continuation, analyticsOnly: continuation,
+  });
   const authoritative = pipeline.authoritative;
   const batchIds = [...new Set([...ids, ...topRows.map((row) => row.mediaId)])];
   const windowIds = new Set(
@@ -210,35 +179,25 @@ async function readIntelligence({
     };
   });
   const topAssets = topRows.map((asset, index) => topAsset(asset, evidence, index + 1, moneyState));
-  const freshnessCandidates = [
-    latestAsset?.updatedAt,
-    latestAsset?.usageUpdatedAt,
-    pipeline?.updatedAt,
-    totals?._max?.lastSoldAt,
-  ]
-    .map((value) => (value ? new Date(value).getTime() : Number.NaN))
-    .filter(Number.isFinite);
+  const sales = continuation ? null : saleSummary(totals, moneyState);
 
   return {
     ok: true,
     creatorId: cleanCreatorId,
     ...coverageFields(pipeline),
-    summary: {
+    summary: continuation ? null : {
       ...coverageFields(pipeline),
-      usedMediaCount: authoritative ? pipeline.projection.usedCreatorMedia : usedCount,
+      usedMediaCount: authoritative ? pipeline.projection.usedCreatorMedia : exactMediaCount(totals.used),
       unknownMediaCount: pipeline.projection.unknown,
       neverUsedCount: authoritative && pipeline.boundary === "end" ? pipeline.projection.neverUsed : null,
       notSentSinceCount: authoritative && pipeline.boundary === "window" ? pipeline.projection.neverUsed : null,
-      protectedMediaCount: catalogCount,
-      soldAssets,
-      totalSales: exactMediaCount(totals?._sum?.soldCount),
-      ...mediaRevenueFields(totals?._sum, moneyState),
-      lastSaleAt: iso(totals?._max?.lastSoldAt),
+      protectedMediaCount: exactMediaCount(totals.catalog),
+      ...sales,
     },
     analytics,
     topAssets,
     pipeline: includePipeline ? pipeline : null,
-    freshness: freshnessCandidates.length ? new Date(Math.max(...freshnessCandidates)).toISOString() : null,
+    freshness: sales?.saleTimeComplete ? sales.lastSaleAt : null,
   };
 }
 

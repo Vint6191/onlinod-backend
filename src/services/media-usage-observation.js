@@ -1,5 +1,27 @@
 "use strict";
 
+const { createHash } = require("node:crypto");
+
+// A boolean open (or a provider observation clock) does not date a sale.
+// Only an active canonical link can supply that instant in this protocol.
+function purchaseTime(state) {
+  if (!state?.proofActive || !state.purchasedAt) return null;
+  const date = new Date(state.purchasedAt);
+  return date.getTime() > 0 ? date.toISOString() : null;
+}
+
+// A change to the page encoding alone must not discard an already delivered
+// R2 proof. Bind v4 to the exact v3 storage snapshot, not just a dialog id.
+// Check the old manifest as well: changing a boundary, scope, generation or
+// the underlying observation is never a format transition.
+function formatSuccessor(latest, incoming, capturedAt) {
+  if (!/^[a-f0-9]{64}$/.test(latest.localRevision) || latest.capturedAt !== capturedAt) return false;
+  const v4 = createHash("sha256").update(JSON.stringify(["dialog-usage-v4", latest.localRevision])).digest("hex");
+  return incoming.localRevision === v4 &&
+    Object.keys(incoming).every(field => field === "localRevision" || field === "complete" ||
+      incoming[field] === latest[field]) && (!latest.complete || incoming.complete);
+}
+
 // Dialogs supplies one resolved snapshot per immutable message. An epoch/revision
 // orders these snapshots only within that archive. The desktop's wall clock is
 // never a purchase version. Raw v2 facts remain readable during the upgrade.
@@ -52,11 +74,7 @@ function projectObservation(result, observed, state) {
   result.freeCount = +(!sold && observed.priceCents === 0);
   result.notOpenedCount = +(!sold && observed.priceCents > 0 && observed.providerOpened === false);
   result.uniqueBuyers = +sold;
-  result.lastSoldAt = !sold
-    ? null
-    : active && state.purchasedAt
-      ? new Date(state.purchasedAt).toISOString()
-      : observed.lastSoldAt;
+  result.lastSoldAt = purchaseTime(state);
   // A real canonical NET can be known while the original offer price is not.
   if (observed.purchaseConflict || observed.priceCents === null || (!active && observed.providerOpened === null)) {
     result.revenueUnknownCount = 1;
@@ -66,7 +84,7 @@ function projectObservation(result, observed, state) {
 // Send time belongs to the immutable message, never to the payment.
 // On conflicting clocks retain the later send for conservative window reads.
 function mergeObservation(before, next, currentRun) {
-  const result = mergePurchaseObservation(before, next, currentRun);
+  const result = { ...mergePurchaseObservation(before, next, currentRun), lastSoldAt: null };
   if (!before || (!before.sentAt && !next.sentAt)) return result;
   const sentAt = before.sentAt && (!next.sentAt || before.sentAt > next.sentAt) ? before.sentAt : next.sentAt;
   return { ...result, sentAt };
@@ -83,7 +101,6 @@ function mergePurchaseObservation(before, next, currentRun) {
           ...before,
           providerOpened: true,
           providerOpenedRevision: "0",
-          lastSoldAt: before.lastSoldAt || next.lastSoldAt,
         };
       return before;
     }
@@ -119,7 +136,6 @@ function mergePurchaseObservation(before, next, currentRun) {
     }
   }
   if (ambiguous || (order === 0n && next.purchaseConflict)) row.purchaseConflict = true;
-  if (row.providerOpened === true && !row.lastSoldAt) row.lastSoldAt = before.lastSoldAt || next.lastSoldAt;
 
   return row;
 }
@@ -170,7 +186,11 @@ function currentManifest(previous, source, forcedGeneration) {
   )
     return false;
   if (BigInt(incoming.revision) !== BigInt(latest.revision)) return BigInt(incoming.revision) > BigInt(latest.revision);
-  if (latest.localRevision === incoming.localRevision) return !latest.complete || source.factPage.done;
+  // Terminally unavailable histories prove delivery of their known rows
+  // without claiming an exhaustive archive. Preserve that proof too.
+  if (latest.localRevision === incoming.localRevision ||
+    formatSuccessor(latest, incoming, source.capturedAt.toISOString()))
+    return source.factPage.done || (!latest.complete && !latest.delivered);
   if (revision(latest.generation) && incoming.generation !== null && latest.generation !== incoming.generation)
     return BigInt(incoming.generation) > BigInt(latest.generation);
   // Local hashes and desktop dates have no order across runs. The Dialogs
@@ -179,6 +199,7 @@ function currentManifest(previous, source, forcedGeneration) {
 }
 
 module.exports = {
+  purchaseTime,
   revision,
   extended,
   provider,

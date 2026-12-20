@@ -46,7 +46,8 @@ router.post("/creators/:creatorId/call", async (req, res) => {
       ctx.ageIsContinuous = ageIsContinuous === true && Number.isSafeInteger(observationAgeMs) && observationAgeMs >= 0;
       ctx.observationAgeMs = ctx.ageIsContinuous ? observationAgeMs : null;
     }
-    if (target === "crmProfiles" && ["getPanelSnapshot", "updateProfile"].includes(method))
+    if ((target === "crmProfiles" && ["getPanelSnapshot", "updateProfile"].includes(method))
+      || (target === "readModels" && method === "listVaultSalesRows"))
       ctx.canViewMoney = await canUsePermission({ member: req.auth.membership, key: "money.view_earnings" });
     c.check(Array.isArray(args), "CONVERSATION_ARGUMENTS_INVALID", 400);
     // The path and the canonical membership own scope. Nested client fields may

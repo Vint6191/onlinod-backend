@@ -94,6 +94,53 @@ test(
       return { observedAt: c.iso(observed), storageEpoch: scope.epoch };
     };
     const command = c.newCommandId;
+    await t.test("DM-07 | direct cents survive PostgreSQL, replay and rollback", async () => {
+      const dialogId = "9876";
+      const messages = [msg(dialogId, {
+        price: 1.01, priceCents: 101, opened: 1, presentFields: ["price", "opened", "mediaIds"],
+      })];
+      const id = command();
+      const { ConversationRuntime } = require("./runtime");
+      const runtime = { dialogs: repo, check: async () => {}, call: ConversationRuntime.prototype.call };
+      const direct = (rows, key = command()) => runtime.call(ctx, "messages", "upsertMessages", [rows], key);
+      const receipt = await direct(messages, id);
+      assert.deepEqual(await direct(messages, id), receipt);
+      assert.equal(Number((await read(dialogId)).price_cents), 101);
+      const { DialogReadModels } = require("./dialog-read-models");
+      const page = await new DialogReadModels(repo).listMediaUsageFactPage(ctx, { dialogId });
+      assert.deepEqual(page.facts.map(f => f.revenueCents), [34, 34, 33]);
+      for (const bad of [{price: -0.001}, {priceCents: 1.5}, {price: 0, isFree: false}, {isFree: true}])
+        await assert.rejects(direct([msg(dialogId,{messageId:"20", opened:1}), msg(dialogId,bad)]), {code: "DIALOG_PRICE_INVALID"});
+      assert.equal((await day(dialogId)).purchased_cents, 101n);
+      // A pre-upgrade receipt predates direct-only validation. The same
+      // command can be acknowledged again without admitting a new write.
+      const legacy = [msg("9877",{price:0,isFree:false})], old = command();
+      const saved = await repo.commitScanPage(ctx,{dialogId:"9877",messages:legacy,statePatch:{}},old);
+      assert.deepEqual(await direct(legacy,old),saved.summary);
+      await assert.rejects(direct(legacy),{code:"DIALOG_PRICE_INVALID"});
+    });
+    await t.test("MU-07 PostgreSQL missing thread cannot use collection_from as capture", async () => {
+      const models = new (require("./dialog-read-models").DialogReadModels)(repo);
+      const page = await models.listMediaUsageFactPage(ctx, { dialogId: "99", usageFormat: 4 });
+      assert.deepEqual([page.capturedAt, page.coverage.complete, page.reason], [null, false, "MEDIA_USAGE_SOURCE_MISSING"]);
+    });
+    await t.test("MU-06 PostgreSQL dated send, undated opening", async () => {
+      const models = new (require("./dialog-read-models").DialogReadModels)(repo);
+      await put("277", { opened: 1 });
+      const page = await models.listMediaUsageFactPage(ctx, { dialogId: "277", usageFormat: 4 });
+      const v3 = await models.listMediaUsageFactPage(ctx, { dialogId: "277", usageFormat: 3 });
+      assert.equal(v3.facts[0].lastSoldAt, new Date(timestamp).toISOString());
+      assert.equal(page.revision, c.hash(["dialog-usage-v4", v3.revision]));
+      assert.equal(page.coverage.epoch, v3.coverage.epoch);
+      assert.equal(page.coverage.revision, v3.coverage.revision);
+      await assert.rejects(models.listMediaUsageFactPage(ctx, {
+        dialogId: "277", usageFormat: 4, revision: v3.revision
+      }), { code: "MEDIA_USAGE_INPUT_CONFLICT" });
+      assert.equal(page.facts.length, 3);
+      for (const row of page.facts) {
+        assert.deepEqual([row.soldCount, row.sentAt, row.lastSoldAt], [1, new Date(timestamp).toISOString(), null]);
+      }
+    });
     await t.test("DM-01: waiting, concurrent replay, reconnect, payload conflict, +350 once", async () => {
       const op = event("101"),
         id = command();

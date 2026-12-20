@@ -424,3 +424,125 @@ test("MU-05 a local handover can precede completion of a server-planned full job
   assert.equal((await f.state()).coverage.latest.epoch, after);
   assert.equal((await f.asset()).soldCount, 0);
 });
+
+test("MU-06 January send and undated provider opening do not date a sale; active proof alone does", async () => {
+  const f = await fixture(), sentAt = "2026-01-01T00:00:00.000Z";
+  const old = f.source(1, [{ ...fact(), sentAt, lastSoldAt: "2026-03-15T00:00:00.000Z" }]);
+  await f.send(old);
+  assert.equal((await f.asset()).lastSoldAt, null);
+  assert.equal((await f.asset()).soldCount, 1);
+  await f.publish(); await drain();
+  assert.equal((await f.asset()).lastSoldAt.toISOString(), when);
+  await f.send(f.source(2, [{ ...fact({ rev: 2 }), sentAt, lastSoldAt: null },
+    { ...fact({ id: "12", rev: 2 }), sentAt, lastSoldAt: null }]));
+  assert.equal((await f.asset()).lastSoldAt.toISOString(), when);
+  assert.equal((await f.asset()).revenueCents, 803);
+  await f.publish("11", true); await drain();
+  assert.equal((await f.send(old)).staleSources, 1);
+  const row = await f.asset();
+  assert.deepEqual([row.soldCount, row.lastSoldAt], [2, null]);
+});
+
+test("MU-06 format-only partial replay keeps R2 until delivery without renewing its clock", async () => {
+  const f = await fixture();
+  const rev3 = hash(["dialog-usage-v3", epoch, "same archived rows"]), rev4 = hash(["dialog-usage-v4", rev3]);
+  const packet = (revision, rows, opts) => {
+    const p = f.source(1, rows, opts);
+    p.sourceRevision = p.coverage.localRevision = revision;
+    p.factPage.runId = hash([p.sourceKey, revision, "media-message-evidence-v2"]);
+    return p;
+  };
+  const { expectUsageSources } = require("../../src/services/media-coverage-service");
+  const { readPipelineInSnapshot } = require("../../src/services/vault-never-used-service");
+  const [{ now }] = await db.$queryRawUnsafe("SELECT clock_timestamp() AS now");
+  const at = now.toISOString(), generation = randomUUID(), day = 86_400_000;
+  await db.vaultUnsortedSnapshot.create({ data: { ...f.own, itemsCount: 2, payload: {
+    catalogProof: { version: 2, sourceKind: "MESSAGES", generation, jobId: "job",
+      messagesFolderId: "msg", count: 2, verifiedAt: at },
+    messagesFolderId: "msg", lastFullScanAt: at, scan: { catalogVerified: true, status: "COMPLETED" },
+  } } });
+  await db.creatorMediaAsset.updateMany({ where: f.own, data: { catalogGeneration: generation } });
+  await db.dialogScanRun.create({ data: { ...f.own, dialogId: "__dialog_discovery__", mode: "discovery",
+    status: "COMPLETED", generation: 1, completedAt: now, pagesProcessed: 1,
+    progress: { hasMore: false, dialogsFound: 1 } } });
+  await db.dialogScanState.create({ data: { ...f.own, dialogId: "42", initialScanComplete: true,
+    generation: 1, status: "READY", lastFullScanAt: now } });
+  await db.$transaction(tx => expectUsageSources(tx, f.own,
+    [{ dialogId: "42", generation: 1, usageEpoch: epoch, usageRevision: "1" }]));
+  const pipeline = async age => (await db.$transaction(tx => readPipelineInSnapshot({
+    ...f.own, db: tx, now: new Date(now.getTime() + age)
+  }), { isolationLevel: "RepeatableRead" })).pipeline;
+  const original = packet(rev3, [fact(), fact({ id: "12" })]);
+  await f.send(original);
+  await drain();
+  // Restore the two untrusted dates written by v3 only inside this fixture.
+  await db.$executeRawUnsafe(`UPDATE "CreatorMediaUsageFact" SET
+    payload = jsonb_set(payload,'{lastSoldAt}',to_jsonb($2::text)),
+    "observedPayload" = jsonb_set("observedPayload",'{lastSoldAt}',to_jsonb($2::text))
+    WHERE "creatorId"=$1`, f.own.creatorId, when);
+  assert.equal((await pipeline(day - 1)).validForMs, 1);
+  const before = (await f.state()).coverage;
+  const first = packet(rev4, [{ ...fact(), lastSoldAt: null }], { done: false });
+  await f.send(first);
+  assert.deepEqual((await f.state()).coverage.latest, before.latest);
+  assert.equal((await f.send(first)).staleSources, 1);
+  const mixed = await db.$queryRawUnsafe(`SELECT payload->>'lastSoldAt' AS at FROM "CreatorMediaUsageFact"
+    WHERE "creatorId"=$1 ORDER BY "sourceMessageId"`, f.own.creatorId);
+  assert.deepEqual(mixed.map(row => row.at), [null, when]);
+  const partial = await pipeline(day - 1);
+  assert.equal(partial.authoritative, true, partial.provisionalReason);
+  assert.equal(partial.validForMs, 1);
+  assert.equal((await pipeline(day)).authoritative, false);
+  await f.send(packet(rev4, [{ ...fact({ id: "12" }), lastSoldAt: null }],
+    { pageNumber: 2, previousHash: first.factPage.pageHash, totalFacts: 2 }));
+  const after = (await f.state()).coverage;
+  assert.equal(after.latest.localRevision, rev4);
+  assert.equal(after.completedAt, before.completedAt);
+  assert.equal((await pipeline(day)).authoritative, false);
+  assert.equal((await f.send(original)).staleSources, 1);
+  assert.equal((await f.state()).coverage.latest.localRevision, rev4);
+  await f.send(f.source(2, [fact({ rev: 2 })], { done: false }));
+  assert.equal((await f.state()).coverage.latest.complete, false);
+});
+
+test("MU-07 epoch cannot publish empty coverage; undated facts survive without certifying history", async () => {
+  const f = await fixture();
+  const unknown = f.source(1, []);
+  Object.assign(unknown.coverage, { messageCount: 0, oldestMessageAt: null, newestMessageAt: null });
+  unknown.capturedAt = "1970-01-01T00:00:00.000Z";
+  await assert.rejects(f.send(unknown), { code: "MEDIA_USAGE_FACT_INVALID" });
+  assert.equal(await f.state(), null);
+  const partial = f.source(2, [fact()]);
+  partial.capturedAt = null;
+  await f.send(partial);
+  assert.equal((await f.asset()).sentCount, 1);
+  assert.equal((await f.state()).coverage.latest?.complete ?? false, false);
+  assert.equal((await f.state()).coverage.completedAt ?? null, null);
+  assert.equal((await f.send(partial)).staleSources, 1);
+  const verified = f.source(3, [fact()]);
+  await f.send(verified);
+  const before = (await f.state()).coverage;
+  await assert.rejects(f.send(unknown), { code: "MEDIA_USAGE_FACT_INVALID" });
+  assert.deepEqual((await f.state()).coverage, before);
+});
+
+test("MU-06 terminal dialog keeps delivery of known rows without asserting history exhaustion", async () => {
+  const f = await fixture();
+  const packet = (revision, facts, opts) => {
+    const p = f.source(1, facts, { ...opts, complete: false });
+    p.sourceRevision = p.coverage.localRevision = revision;
+    p.factPage.runId = hash([p.sourceKey, revision, "media-message-evidence-v2"]);
+    return p;
+  };
+  const old = hash(["dialog-usage-v3", epoch, "terminal"]), next = hash(["dialog-usage-v4", old]);
+  await f.send(packet(old, [fact(), fact({ id: "12" })]));
+  const before = (await f.state()).coverage.latest;
+  assert.deepEqual([before.complete, before.delivered], [false, true]);
+  const first = packet(next, [{ ...fact(), lastSoldAt: null }], { done: false });
+  await f.send(first);
+  assert.deepEqual((await f.state()).coverage.latest, before);
+  await f.send(packet(next, [{ ...fact({ id: "12" }), lastSoldAt: null }],
+    { pageNumber: 2, previousHash: first.factPage.pageHash, totalFacts: 2 }));
+  const after = (await f.state()).coverage.latest;
+  assert.deepEqual([after.complete, after.delivered, after.localRevision], [false, true, next]);
+});

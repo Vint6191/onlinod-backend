@@ -37,6 +37,7 @@ async function readUsageDelivery(db, agencyId, creatorId, now) {
           WHEN latest->>'reason'='VAULT_MEDIA_DELETED' THEN true
           WHEN "dialogRetryState"->>'knownCount'='0' THEN false ELSE
           "sourceKey" IS NULL OR version IS DISTINCT FROM '2' OR "factProtocol" IS DISTINCT FROM 2
+          OR (latest ? 'capturedAt' AND NOT (${validDate("(latest->>'capturedAt')")}))
           OR latest->'evidenceVersion' IS DISTINCT FROM '2'::jsonb
           OR (latest->'delivered' IS DISTINCT FROM 'true'::jsonb AND latest->'complete' IS DISTINCT FROM 'true'::jsonb)
           OR ("dialogRetryState"->>'usageEpoch') IS NULL
@@ -56,6 +57,7 @@ async function readUsageDelivery(db, agencyId, creatorId, now) {
           FILTER (WHERE terminal IS NULL) AS epochs,
         MAX(latest->>'fromAt') FILTER (WHERE terminal IS NULL AND latest->>'boundary'='window') AS "fromAt",
         BOOL_OR(version IS DISTINCT FROM '2' OR "factProtocol" IS DISTINCT FROM 2 OR awaiting IS NOT NULL
+          OR (latest ? 'capturedAt' AND NOT (${validDate("(latest->>'capturedAt')")}))
           OR latest->'evidenceVersion' IS DISTINCT FROM '2'::jsonb OR latest->'complete' IS DISTINCT FROM 'true'::jsonb
           OR NOT (${validDate("completed")}) OR completed > $4::text
           OR latest->>'boundary' IS NULL OR latest->>'boundary' NOT IN ('end','window')

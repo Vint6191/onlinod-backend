@@ -128,6 +128,7 @@ ${planCtes}  history AS (
       BOOL_OR(latest->>'boundary'='window') AS limited,
       BOOL_OR("factProtocol"<>2 OR latest->'evidenceVersion' IS DISTINCT FROM '2'::jsonb
         OR latest->'complete' IS DISTINCT FROM 'true'::jsonb OR completed IS NULL
+        OR (latest ? 'capturedAt' AND COALESCE(latest->>'capturedAt','') <= '1970-01-01T00:00:00.000Z')
         OR latest->>'boundary' IS NULL OR latest->>'boundary' NOT IN ('end','window')
         OR unknowns IS NULL) AS partial
     FROM manifest

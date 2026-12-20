@@ -81,6 +81,14 @@ function liveRevision(ctx, dbUs) {
   return String(BigInt(dbUs) - BigInt(Math.ceil(age * 1000)));
 }
 
+// A direct write has no provider precedence rule. Verify it only for new
+// commands so an old, already applied payload can still retrieve its receipt.
+function assertDirectPrice(raw) {
+  if (raw.isFree === undefined) return;
+  const cents = raw.priceCents == null ? decimalUsdCents(raw.price) : integerUsdCents(raw.priceCents);
+  c.check(typeof raw.isFree === "boolean" && (cents == null || raw.isFree === (cents === 0)), "DIALOG_PRICE_INVALID", 400);
+}
+
 function normalizeMoney(raw) {
   const fields = raw.presentFields;
   if (fields !== undefined)
@@ -274,6 +282,7 @@ module.exports = {
   issueObservation,
   verifyObservation,
   liveRevision,
+  assertDirectPrice,
   normalizeMoney,
   moneyOf,
   mergePurchase,

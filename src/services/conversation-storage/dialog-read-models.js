@@ -47,7 +47,8 @@ function emptyCrmStats() {
   };
 }
 class DialogReadModels {
-  constructor(dialogs) {
+  constructor(dialogs, core = null) {
+    this.core = core;
     this.dialogs = dialogs;
     this.db = dialogs.db;
   }
@@ -180,8 +181,9 @@ class DialogReadModels {
       ctx.scopeId,
       input.dialogIds
     );
+    const v3 = c.hash(["dialog-usage-v3", scope.epoch, stateRows]);
     return { epoch: scope.epoch, fromAt: iso(scope.collection_from),
-      revision: c.hash(["dialog-usage-v3",scope.epoch, stateRows]), stateRows: c.jsonResult(stateRows) };
+      revision: input.usageFormat === 3 ? v3 : c.hash(["dialog-usage-v4", v3]), stateRows: c.jsonResult(stateRows) };
   }
   async assertMediaUsageRevision(ctx, input) {
     c.check((await this.version(ctx, input)).revision === input.revision, "MEDIA_USAGE_INPUT_CONFLICT");
@@ -238,7 +240,10 @@ class DialogReadModels {
     ).map((r) => r.dialog_id);
   }
   async listMediaUsageFactPage(ctx, input) {
+    const usageFormat = input.usageFormat ?? 4;
+    c.check([3, 4].includes(usageFormat), "MEDIA_USAGE_FORMAT_UNSUPPORTED", 400);
     const page = await this.listMediaUsageRows(ctx, {
+      usageFormat,
       dialogIds: [input.dialogId],
       after: input.after ? { dialogId: input.dialogId, messageId: input.after.messageId } : null,
       revision: input.revision,
@@ -256,8 +261,10 @@ class DialogReadModels {
     const state = page.stateRows[0], proof = state?.coverage_proof;
     // Even a verified empty dialog has a real collection timestamp. Missing
     // threads cannot manufacture an all-history manifest or a 1970 capture.
-    const capturedAt = iso(state?.updated_at) || page.fromAt;
-    const complete = Boolean(proof && proof.epoch === page.epoch && proof.fromAt === page.fromAt
+    const observed = iso(state?.updated_at);
+    const capturedAt = Date.parse(observed) > 0 ? observed : null;
+    const reason = capturedAt ? null : state?.revision == null ? "MEDIA_USAGE_SOURCE_MISSING" : "MEDIA_USAGE_OBSERVATION_MISSING";
+    const complete = Boolean(capturedAt && proof && Date.parse(proof.completedAt) > 0 && proof.epoch === page.epoch && proof.fromAt === page.fromAt
       && (proof.boundary === 'end' || proof.boundary === 'window') && proof.completedAt
       && !state.scan_error && state.scan_has_more === 0 && state.collection_complete === 'true'
       && (!state.requested_generation || proof.generation === state.requested_generation));
@@ -287,8 +294,8 @@ class DialogReadModels {
         const mediaId = ids[index];
         if (input.after && row.message_id === input.after.messageId && mediaId <= input.after.mediaId) continue;
         if (facts.length >= 1000) {
-          await this.assertMediaUsageRevision(ctx, { dialogIds: [input.dialogId], revision: page.revision });
-          return { facts, messageMediaEvidence, coverage, revision: page.revision, capturedAt, next, done: false };
+          await this.assertMediaUsageRevision(ctx, { dialogIds: [input.dialogId], revision: page.revision, usageFormat });
+          return { usageFormat, reason, facts, messageMediaEvidence, coverage, revision: page.revision, capturedAt, next, done: false };
         }
         facts.push({
           messageId: row.message_id,
@@ -306,13 +313,15 @@ class DialogReadModels {
           freeCount: price === 0 && !purchased ? 1 : 0,
           revenueCents: price == null || row.opened == null ? null : purchased ? Math.floor(price / ids.length) + (index < price % ids.length ? 1 : 0) : 0,
           uniqueBuyers: purchased ? 1 : 0,
-          lastSoldAt: purchased ? row.created_at : null,
+          // Only for the v3 transport: previously checkpointed pages must
+          // reproduce their original hash. Core never trusts this wire field.
+          lastSoldAt: usageFormat === 3 && purchased ? row.created_at : null,
         });
         next = { messageId: row.message_id, mediaId };
       }
     }
-    await this.assertMediaUsageRevision(ctx, { dialogIds: [input.dialogId], revision: page.revision });
-    return { facts, messageMediaEvidence, coverage, revision: page.revision, capturedAt, next, done: page.done };
+    await this.assertMediaUsageRevision(ctx, { dialogIds: [input.dialogId], revision: page.revision, usageFormat });
+    return { usageFormat, reason, facts, messageMediaEvidence, coverage, revision: page.revision, capturedAt, next, done: page.done };
   }
   async listDialogMediaFacts(ctx, input) {
     const rows = await c.rows(
@@ -337,45 +346,7 @@ class DialogReadModels {
     };
   }
   async listVaultSalesRows(ctx, input) {
-    const params = [ctx.scopeId],
-      where = ["scope_id=$1", "sender='creator'", "data->'mediaIds'<>'[]'::jsonb"];
-    const add = (sql, value) => {
-      params.push(value);
-      where.push(sql.replace("?", `$${params.length}`));
-    };
-    if (input.status)
-      add(
-        "(CASE WHEN price_cents IS NULL OR (price_cents=0 AND data->>'moneyVersion' IS DISTINCT FROM '2') OR data->>'purchaseConflict'='true' THEN 'UNKNOWN' WHEN price_cents=0 THEN 'FREE' WHEN provider_opened OR canonical_opened THEN 'SOLD' WHEN provider_observed_at IS NOT NULL OR data->>'providerOpened'='false' THEN 'NOT_OPENED' ELSE 'UNKNOWN' END)=?",
-        input.status
-      );
-    if (input.buyerId) add("dialog_id=?", c.platformId(input.buyerId));
-    if (input.assetId) add("(data->'mediaIds') @> ?::jsonb", JSON.stringify([c.platformId(input.assetId)]));
-    if (input.from) add("created_at>=?::timestamptz", c.iso(input.from));
-    if (input.to) add("created_at<=?::timestamptz", c.iso(input.to));
-    // The archive may contain far more than 10,000 creator messages. Bound the
-    // page, not its source position; leave room for nextOffset to remain exact.
-    const offset = c.integer(input.offset, 0, Number.MAX_SAFE_INTEGER - 200),
-      limit = Math.max(1, Math.min(200, c.integer(input.limit, 100, 1000)));
-    const { count, rows } = await this.db.$transaction(async tx => {
-      const count = c.integer((await c.one(tx,
-        `SELECT count(*) n FROM dialog_archive_message WHERE ${where.join(" AND ")}`, ...params)).n,
-      0, Number.MAX_SAFE_INTEGER);
-      const rows = await c.rows(
-        tx,
-        `SELECT ${moneyProjection} FROM dialog_archive_message m WHERE ${where.join(" AND ")} ORDER BY created_at DESC,message_id DESC,dialog_id DESC LIMIT $${params.length + 1} OFFSET $${params.length + 2}`,
-        ...params, limit, offset
-      );
-      return { count, rows };
-    }, { isolationLevel: "RepeatableRead", maxWait: 5000, timeout: 15000 });
-    const result = {
-      rows: rows.map(mediaRow),
-      count,
-      offset,
-      nextOffset: offset + rows.length,
-      hasMore: offset + rows.length < count,
-    };
-    c.bounded(result, 1048576);
-    return result;
+    return require("./vault-sales-history").listHistory(this.db, this.core, ctx, input, moneyProjection, mediaRow);
   }
   async getDailyMessageMetricsRows(ctx, input) {
     c.check(
@@ -386,14 +357,16 @@ class DialogReadModels {
       400
     );
     c.check(Date.parse(input.endDate) - Date.parse(input.startDate) <= 366 * 86400000, "DIALOG_RANGE_TOO_LARGE", 400);
-    // One statement and one snapshot for both groupings. v1 rows retain the
-    // original price; no guessed reclassification or UPDATE during rollout.
+    // A single PostgreSQL snapshot covers both groupings and archive progress.
+    // Aggregate the legacy gaps by day/dialog first, and join only one row of
+    // coverage after grouping so extra messages or threads cannot multiply gross.
     const result = await c.rows(this.db, `WITH legacy AS (
       SELECT (created_at AT TIME ZONE 'UTC')::date AS day,dialog_id,count(*) n
       FROM dialog_archive_message WHERE scope_id=$1 AND created_at >= ($2::date::timestamp AT TIME ZONE 'UTC')
         AND created_at < (($3::date+1)::timestamp AT TIME ZONE 'UTC') AND ${legacyUnknown}
       GROUP BY 1,2
-    ) SELECT to_char(day,'YYYY-MM-DD') date,
+    ), metrics AS (
+      SELECT to_char(day,'YYYY-MM-DD') date,
       sum(incoming)::bigint incoming_messages,sum(outgoing)::bigint outgoing_messages,
       sum(incoming+outgoing)::bigint total_messages,count(DISTINCT dialog_id) FILTER(WHERE incoming+outgoing>0) unique_dialogs,
       count(DISTINCT dialog_id) FILTER(WHERE incoming>0) unique_incoming_fans,
@@ -403,24 +376,31 @@ class DialogReadModels {
       coalesce(sum(unknown_count+coalesce(n,0)),0)::bigint unknown_count
       FROM dialog_archive_day LEFT JOIN legacy USING(day,dialog_id)
       WHERE scope_id=$1 AND day BETWEEN $2::date AND $3::date
-      GROUP BY GROUPING SETS ((day),()) ORDER BY day NULLS LAST`,
+      GROUP BY GROUPING SETS ((day),())
+    ), coverage AS (
+      SELECT count(*) known_dialogs,count(*) FILTER (
+        WHERE jsonb_typeof(state->'coverageProof') IS DISTINCT FROM 'object' OR state->>'scanHasMore'='true' OR state->>'scanError' IS NOT NULL
+        OR (state->'coverageProof'->>'boundary'='window' AND
+        (state->'coverageProof'->>'fromAt')::timestamptz > ($2::date::timestamp AT TIME ZONE 'UTC'))
+      ) incomplete_dialogs, sum((stats->>'messagesCount')::bigint)::bigint messages_indexed,
+      min(stats->>'oldestMessageAt') oldest_message_at,max(upper_at) newest_message_at
+      FROM dialog_archive_thread WHERE scope_id=$1
+    ) SELECT metrics.*,coverage.* FROM metrics CROSS JOIN coverage ORDER BY metrics.date NULLS LAST`,
       ctx.scopeId,input.startDate,input.endDate);
-    for (const r of result) {
+    const rows = [], totalRows = [], coverageRows = [];
+    for (const { known_dialogs, incomplete_dialogs, messages_indexed, oldest_message_at, newest_message_at, ...r } of result) {
       const cents = integerUsdCents(String(r.ppv_purchased_cents));
       c.check(cents !== null && cents >= 0, "DIALOG_TOTAL_OUT_OF_RANGE");
       // Read-only compatibility display for 268. New consumers read integer cents.
       r.ppv_purchased_gross = cents / 100;
       r.revenue_complete = r.unknown_count === 0n;
       r.revenue_unavailable_reason = r.revenue_complete ? null : "UNKNOWN_PRICE_OR_OPENING";
+      if (r.date === null) {
+        // GROUPING SETS produces this row even for a period without messages.
+        totalRows.push(r);
+        coverageRows.push({ known_dialogs, incomplete_dialogs, messages_indexed, oldest_message_at, newest_message_at });
+      } else rows.push(r);
     }
-    const rows = result.filter(r => r.date !== null), totalRows = result.filter(r => r.date === null);
-    const coverageRows = await c.rows(this.db, `SELECT count(*) known_dialogs,count(*) FILTER (
-        WHERE jsonb_typeof(state->'coverageProof') IS DISTINCT FROM 'object' OR state->>'scanHasMore'='true' OR state->>'scanError' IS NOT NULL
-        OR (state->'coverageProof'->>'boundary'='window' AND
-        (state->'coverageProof'->>'fromAt')::timestamptz > ($2::date::timestamp AT TIME ZONE 'UTC'))
-      ) incomplete_dialogs, sum((stats->>'messagesCount')::bigint)::bigint messages_indexed,
-      min(stats->>'oldestMessageAt') oldest_message_at,max(upper_at) newest_message_at
-      FROM dialog_archive_thread WHERE scope_id=$1`,ctx.scopeId,input.startDate);
     return c.jsonResult({ rows, totalRows, coverageRows, storageRows:coverageRows });
   }
   async listUserMessageMetadataFirstSeenSince(ctx, input) {

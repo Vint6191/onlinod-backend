@@ -59,7 +59,7 @@ class ConversationRuntime {
     this.db = db;
     this.core = core;
     this.dialogs = new DialogRepository(db.dialogs, () => this.capacity("dialogs"));
-    this.models = new DialogReadModels(this.dialogs);
+    this.models = new DialogReadModels(this.dialogs, core);
     this.crm = new CrmRepository(db.crm, this.dialogs, {
       read: (ctx, onlyFansUserIds) => readFanCurrent(core, { agencyId: ctx.agencyId, creatorId: ctx.creatorId, onlyFansUserIds }),
       revision: async ctx => (await c.one(core,
@@ -269,7 +269,7 @@ class ConversationRuntime {
           400
         );
         return (
-          await this.dialogs.commitScanPage(ctx, { dialogId: a[0].dialogId, messages: a, statePatch: {} }, command)
+          await this.dialogs.commitScanPage(ctx, { dialogId: a[0].dialogId, messages: a, statePatch: {} }, command, undefined, { direct: true })
         ).summary;
       }
       if (method === "ensureDialogThread")
@@ -307,7 +307,8 @@ class ConversationRuntime {
         "getDailyMessageMetricsRows",
       ].includes(method)
     )
-      return this.models[method](ctx, a);
+      return this.models[method](ctx, method === "listMediaUsageFactPage" && a.usageFormat === undefined
+        ? { ...a, usageFormat: 3 } : a); // Desktop 273 may still be replaying a v3 page.
     if (target === "history") {
       if (method === "beginInput") return this.dialogs.beginInput(ctx, a);
       if (method === "readPage") return this.dialogs.readPage(ctx, a, args[2]);

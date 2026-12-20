@@ -459,7 +459,7 @@ class DialogRepository {
       throw error;
     }
   }
-  async commitScanPage(ctx, input, command, receiptInput = input) {
+  async commitScanPage(ctx, input, command, receiptInput = input, { direct = false } = {}) {
     const dialogId = c.platformId(input.dialogId);
     c.check(Array.isArray(input.messages) && input.messages.length <= 200, "DIALOG_BATCH_INVALID", 400);
     c.bounded(input, MAX_PAGE_BYTES);
@@ -486,6 +486,7 @@ class DialogRepository {
           // after receipt retention or an independent database restore.
           c.commandId(command);
         }
+        if (direct) input.messages.forEach(obs.assertDirectPrice);
         if (partial && !(await c.one(tx,
           "SELECT 1 FROM dialog_archive_message WHERE scope_id=$1 AND dialog_id=$2 AND message_id=$3",
           ctx.scopeId, dialogId, normalized[0].messageId))) return null;

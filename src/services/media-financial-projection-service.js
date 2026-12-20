@@ -66,7 +66,7 @@ async function publishCanonicalMediaSales({ db, agencyId, creatorId, rows, adopt
     const value = { saleId: row.id, agencyId, creatorId, sourceKey: exact ? sourceKey(creatorId, dialogId) : null,
       dialogId: exact ? dialogId : null, messageId: exact ? row.messageId : null,
       netCents: exact && row.currency === "USD" ? refunded.has(status) ? 0 : paid.has(status) ? money(row.netCents) : null : null,
-      proofActive, purchasedAt: exact ? new Date(row.purchasedAt).toISOString() : null,
+      proofActive, purchasedAt: exact ? observation.purchaseTime({ proofActive, purchasedAt: row.purchasedAt }) : null,
       operationId: row.externalTransactionId || row.externalNotificationId || row.id };
     value.version = hashCanonicalJson(value);
     const before = previous.get(row.id);
@@ -99,7 +99,7 @@ async function publishMessageStates({ db,agencyId,creatorId,affected }) {
     GROUP BY a."sourceKey",a."messageId",a."dialogId"`, agencyId, creatorId, JSON.stringify([...affected.values()])) : [];
   for (const row of summaries) {
     const payload = { dialogId: row.dialogId, messageId: row.messageId, opened: row.proofs > 0,
-      ...(row.proofs > 0 ? { purchasedAt: new Date(row.purchasedAt).toISOString(), operationId: row.operationId } : {}) };
+      ...(row.proofs > 0 ? { purchasedAt: observation.purchaseTime({ proofActive: true, purchasedAt: row.purchasedAt }), operationId: row.operationId } : {}) };
     const version = hashCanonicalJson({ ...payload, net: row.net == null ? null : String(row.net) });
     stateWrites.push({ sourceKey: row.sourceKey, messageId: row.messageId, dialogId: row.dialogId,
       netCents: row.net == null ? null : String(row.net), proofActive: row.proofs > 0, purchasedAt: row.purchasedAt,
@@ -135,7 +135,7 @@ async function withdrawCanonicalMediaSales({ db, agencyId, creatorId, saleIds })
 }
 
 function effectiveFact(observed, state, evidence) {
-  const result = { ...observed, revenueCents: 0, revenueUnknownCount: 0 };
+  const result = { ...observed, lastSoldAt: observation.purchaseTime(state), revenueCents: 0, revenueUnknownCount: 0 };
   if (evidence?.excluded.has(observed.mediaId)) {
     // Keep the original message/media evidence for audit and replay, while
     // removing its derived creator usage. A financial proof never makes a
@@ -146,7 +146,6 @@ function effectiveFact(observed, state, evidence) {
     observation.projectObservation(result, observed, state);
   } else if (state?.proofActive) {
     result.soldCount = 1; result.freeCount = 0; result.notOpenedCount = 0; result.uniqueBuyers = 1;
-    result.lastSoldAt = state.purchasedAt ? new Date(state.purchasedAt).toISOString() : observed.lastSoldAt;
   } else if (state && observed.purchaseEvidence !== "PROVIDER") {
     // A withdrawn server association cannot be resurrected by an old PC's
     // snapshot that carries no independent provider proof.
@@ -222,6 +221,7 @@ async function projectFactPage(db, scope, facts, suppliedStates = null, supplied
     FROM jsonb_to_recordset($3::jsonb) x(id text,payload jsonb,observed jsonb) WHERE f."agencyId"=$1 AND f."creatorId"=$2 AND f.id=x.id`, scope.agencyId, scope.creatorId, JSON.stringify(changed));
   const contributions = await db.$queryRawUnsafe(`SELECT c.*, (SELECT f.payload->>'lastSoldAt' FROM "CreatorMediaUsageFact" f
       WHERE f."creatorId"=c."creatorId" AND f."sourceKey"=c."sourceKey" AND f."mediaId"=c."mediaId" AND f.purchased
+        AND f.payload->>'lastSoldAt' IS NOT NULL
       ORDER BY (f.payload->>'lastSoldAt') DESC LIMIT 1) AS "factLastSoldAt" FROM "CreatorMediaUsageContribution" c
     JOIN jsonb_to_recordset($3::jsonb) x("sourceKey" text,"mediaId" text) ON c."sourceKey"=x."sourceKey" AND c."mediaId"=x."mediaId"
     WHERE c."agencyId"=$1 AND c."creatorId"=$2`, scope.agencyId, scope.creatorId, JSON.stringify([...byContribution.values()]));
