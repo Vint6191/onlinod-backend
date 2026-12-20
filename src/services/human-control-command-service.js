@@ -1,4 +1,5 @@
 "use strict";
+const { editorControl } = require("./automation-settings-read");
 const { recordAutomationChange } = require("./automation-change-audit");
 const { permissions } = require("./human-control-command-contract");
 const { setAutomationControl, getAutomationControlSnapshot } = require("./automation-control-service");
@@ -354,10 +355,10 @@ async function current(tx, agencyId, member, c, ref) {
     return control
       ? {
           ok: true,
-          control,
+          control: editorControl(control),
           ...ref.humanReference,
           transition: await require("./automation-control-transition-service").currentTransition(tx, agencyId, {scopeKey:controlKey(c)}),
-          snapshot: c.targetId ? await getAutomationControlSnapshot({ agencyId, creatorId: c.targetId, db: tx }) : null,
+          snapshot: c.targetId ? await getAutomationControlSnapshot({ agencyId, creatorId: c.targetId, db: tx, forEditor: true }) : null,
         }
       : null;
   }

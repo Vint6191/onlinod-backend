@@ -3,7 +3,7 @@
 const { createHash } = require("node:crypto");
 const { audit } = require("./audit-service");
 const { AUTOMATION_RULES } = require("./automation-settings-contract");
-const { readAutomationSettings } = require("./automation-settings-read");
+const { readAutomationSettings, settingsIssues } = require("./automation-settings-read");
 
 const sha256 = text => createHash("sha256").update(text).digest("hex");
 
@@ -62,8 +62,22 @@ async function recordAutomationChange({ db, agencyId, userId, scope, previous, c
     before[key] = old[key] ?? null;
     after[key] = next[key] ?? null;
   }
+  // A correction can leave the applied value unchanged (e.g. 11 s -> 30 s).
+  // Record only fixed allowlisted fields, never a malformed raw settings blob.
+  const repairedFields = [];
+  if (!template && scope !== "creator" && previous && current) {
+    const section = scope === "workspace" ? "workspace" : moduleKey;
+    const unresolved = new Set(settingsIssues(section, current.settings, next).map(i => i.field));
+    for (const issue of settingsIssues(section, previous.settings, old)) {
+      if (unresolved.has(issue.field)) continue;
+      repairedFields.push(issue.field);
+      before[issue.field] = issue.stored;
+      after[issue.field] = next[issue.field] ?? null;
+    }
+  }
   if (!Object.keys(after).length) return;
   const metadata = { creatorId: object.creatorId, moduleKey, before, after };
+  if (repairedFields.length) metadata.repairedFields = repairedFields;
   const event = {
     agencyId, actorUserId: userId, action: template ? "automation.template.updated" : "automation.control.updated",
     targetType: scope, targetId: template ? object.id : object.creatorId || agencyId, metadata,

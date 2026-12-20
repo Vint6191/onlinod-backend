@@ -1,6 +1,7 @@
 "use strict";
 
 const express = require("express");
+const { editorControl } = require("../services/automation-settings-read");
 const { z } = require("zod");
 const searchQuery = z.string().max(require("../services/automation-settings-contract").AUTOMATION_RULES.search.query.max).optional();
 const prisma = require("../prisma");
@@ -132,7 +133,7 @@ router.get("/overview/:creatorId", async (req, res) => {
 
 router.get("/controls/:creatorId", async (req, res) => {
   try {
-    return res.json({ ok: true, snapshot: await getAutomationControlSnapshot({ agencyId: req.auth.agencyId, creatorId: req.params.creatorId }) });
+    return res.json({ ok: true, snapshot: await getAutomationControlSnapshot({ agencyId: req.auth.agencyId, creatorId: req.params.creatorId, forEditor: true }) });
   } catch (error) { return serviceError(res, error, "AUTOMATION_CONTROLS_FAILED"); }
 });
 
@@ -234,7 +235,7 @@ router.patch("/controls", seniorRequired, async (req, res) => {
       before: beforeControl, after: input.creatorId ? compactControl(result.snapshot) : { enabled: input.enabled },
       details: { scope: input.scope, settingsKeys: Object.keys(input.settings || {}).slice(0, 80) },
     });
-    return res.json({ ...result, planning });
+    return res.json({ ...result, control: editorControl(result.control), planning });
   } catch (error) {
     if (error instanceof z.ZodError) return validationError(res, error);
     return serviceError(res, error, "AUTOMATION_CONTROL_UPDATE_FAILED");

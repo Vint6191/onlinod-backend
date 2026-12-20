@@ -42,34 +42,16 @@ function clean(value, max = 240) {
   return text ? text.slice(0, max) : "";
 }
 
-function isValidTimezone(value) {
-  const zone = clean(value, 100);
-  if (!zone) return false;
-  try {
-    new Intl.DateTimeFormat("en-US", { timeZone: zone }).format(new Date());
-    return true;
-  } catch (_) {
-    return false;
-  }
-}
+const { parseWorkspaceRegion, isValidTimezone } = require("./workspace-region");
 
-function settingsObject(rows) {
-  return Object.fromEntries((Array.isArray(rows) ? rows : []).map((row) => [row.key, row.value]));
-}
-
-function normalizeWorkspacePreferences(raw) {
-  const source = raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
-  const timezone = typeof source.timezone === "string" && isValidTimezone(source.timezone)
-    ? source.timezone
-    : WORKSPACE_SETTING_DEFAULTS.timezone;
-  const timeFormat = TIME_FORMATS.has(String(source.timeFormat || ""))
-    ? String(source.timeFormat)
-    : WORKSPACE_SETTING_DEFAULTS.timeFormat;
-  const dateFormat = DATE_FORMATS.has(String(source.dateFormat || ""))
-    ? String(source.dateFormat)
-    : WORKSPACE_SETTING_DEFAULTS.dateFormat;
-  const vaultUploadRecipient = clean(source.vaultUploadRecipient, 100).replace(/^@+/, "");
+function normalizeWorkspacePreferences(raw, region = parseWorkspaceRegion(raw)) {
+  const { timezone, timeFormat, dateFormat } = region;
+  const vaultUploadRecipient = clean(raw?.vaultUploadRecipient, 100).replace(/^@+/, "");
   return { timezone, timeFormat, dateFormat, vaultUploadRecipient };
+}
+
+function invalidWorkspaceField(field, code, message) {
+  return Object.assign(new Error(message), { field, code, status: 400 });
 }
 
 function sessionPublic(row, currentSessionId) {
@@ -387,15 +369,32 @@ async function canManageWorkspaceSettings(member, db = null) {
 
 async function getWorkspaceSettings({ agencyId, member, db = null }) {
   const client = db || prisma;
-  const [agency, rows] = await Promise.all([
-    client.agency.findUnique({ where: { id: agencyId }, select: { id: true, name: true, plan: true, status: true, billingSupportHold: true, deletedAt: true, trialEndsAt: true, currentPeriodEnd: true } }),
-    client.workspaceSetting.findMany({ where: { agencyId, key: { in: ["timezone", "timeFormat", "dateFormat", "vaultUploadRecipient"] } } }),
-  ]);
-  const raw = settingsObject(rows);
+  // One PostgreSQL statement takes one MVCC snapshot, also inside a command
+  // transaction. Two independent reads could issue a digest for a version
+  // that never existed (old agency name, new preferences).
+  const [snapshot] = await client.$queryRawUnsafe(
+    `SELECT a."id", a."name", a."plan", a."status", a."billingSupportHold",
+            a."deletedAt", a."trialEndsAt", a."currentPeriodEnd",
+            (SELECT jsonb_object_agg(w."key", w."value")
+               FROM "WorkspaceSetting" w
+              WHERE w."agencyId" = a."id"
+                AND w."key" IN ('timezone', 'timeFormat', 'dateFormat', 'vaultUploadRecipient')) AS prefs
+       FROM "Agency" a WHERE a."id" = $1::text`,
+    agencyId,
+  );
+  const { prefs, ...fields } = snapshot || {};
+  const agency = snapshot ? fields : null;
+  const region = parseWorkspaceRegion(prefs);
+  const preferences = normalizeWorkspacePreferences(prefs, region);
+  const identity = [agency?.name || null, preferences];
+  // Preserve existing valid revisions. An invalid stored value must not have
+  // the same CAS token as a deliberate repair to the displayed default.
+  if (region.invalidFields.length) identity.push(region.invalidFields.map(key => [key, prefs[key]]));
   return {
     agency,
-    preferences: normalizeWorkspacePreferences(raw),
-    revision: digest([agency?.name || null, normalizeWorkspacePreferences(raw)]),
+    preferences,
+    ...(region.invalidFields.length ? { invalidFields: region.invalidFields } : {}),
+    revision: digest(identity),
     canManage: await canManageWorkspaceSettings(member, client),
   };
 }
@@ -415,48 +414,31 @@ async function updateWorkspaceSettings({ agencyId, actorUserId, member, patch, e
   const values = {};
   let nextName;
   if (Object.prototype.hasOwnProperty.call(input, "name")) {
-    const name = clean(input.name, 120);
-    if (!name) {
-      const err = new Error("Workspace name is required");
-      err.code = "SETTINGS_WORKSPACE_NAME_REQUIRED";
-      throw err;
-    }
+    const name = typeof input.name === "string" ? input.name.trim() : "";
+    if (!name) throw invalidWorkspaceField("name", "SETTINGS_WORKSPACE_NAME_REQUIRED", "Workspace name is required");
+    if (name.length > 120) throw invalidWorkspaceField("name", "SETTINGS_WORKSPACE_NAME_TOO_LONG", "Workspace name must be at most 120 characters");
     nextName = name;
   }
-  if (Object.prototype.hasOwnProperty.call(input, "timezone")) {
-    const timezone = clean(input.timezone, 100);
-    if (!isValidTimezone(timezone)) {
-      const err = new Error("Timezone must be a valid IANA timezone");
-      err.code = "SETTINGS_TIMEZONE_INVALID";
-      throw err;
-    }
-    values.timezone = timezone;
+  if (Object.hasOwn(input, "timezone")) {
+    if (!isValidTimezone(input.timezone))
+      throw invalidWorkspaceField("timezone", "SETTINGS_TIMEZONE_INVALID", "Timezone must be a valid IANA timezone");
+    values.timezone = input.timezone.trim();
   }
-  if (Object.prototype.hasOwnProperty.call(input, "timeFormat")) {
-    const value = String(input.timeFormat || "");
-    if (!TIME_FORMATS.has(value)) {
-      const err = new Error("Unsupported time format");
-      err.code = "SETTINGS_TIME_FORMAT_INVALID";
-      throw err;
-    }
-    values.timeFormat = value;
+  if (Object.hasOwn(input, "timeFormat")) {
+    if (!TIME_FORMATS.has(input.timeFormat))
+      throw invalidWorkspaceField("timeFormat", "SETTINGS_TIME_FORMAT_INVALID", "Unsupported time format");
+    values.timeFormat = input.timeFormat;
   }
-  if (Object.prototype.hasOwnProperty.call(input, "dateFormat")) {
-    const value = String(input.dateFormat || "");
-    if (!DATE_FORMATS.has(value)) {
-      const err = new Error("Unsupported date format");
-      err.code = "SETTINGS_DATE_FORMAT_INVALID";
-      throw err;
-    }
-    values.dateFormat = value;
+  if (Object.hasOwn(input, "dateFormat")) {
+    if (!DATE_FORMATS.has(input.dateFormat))
+      throw invalidWorkspaceField("dateFormat", "SETTINGS_DATE_FORMAT_INVALID", "Unsupported date format");
+    values.dateFormat = input.dateFormat;
   }
-  if (Object.prototype.hasOwnProperty.call(input, "vaultUploadRecipient")) {
-    const value = clean(input.vaultUploadRecipient, 100).replace(/^@+/, "");
-    if (value && !/^(?:[A-Za-z0-9_]{3,64}|[1-9]\d{0,39})$/.test(value)) {
-      const err = new Error("Vault upload recipient must be an OnlyFans username or numeric user ID");
-      err.code = "SETTINGS_VAULT_UPLOAD_RECIPIENT_INVALID";
-      throw err;
-    }
+  if (Object.hasOwn(input, "vaultUploadRecipient")) {
+    const raw = typeof input.vaultUploadRecipient === "string" ? input.vaultUploadRecipient.trim() : null;
+    const value = raw?.replace(/^@+/, "") ?? "";
+    if (raw === null || input.vaultUploadRecipient.length > 100 || (raw && !/^(?:[A-Za-z0-9_]{3,64}|[1-9]\d{0,39})$/.test(value)))
+      throw invalidWorkspaceField("vaultUploadRecipient", "SETTINGS_VAULT_UPLOAD_RECIPIENT_INVALID", "Vault upload recipient must be an OnlyFans username or numeric user ID");
     values.vaultUploadRecipient = value;
   }
 

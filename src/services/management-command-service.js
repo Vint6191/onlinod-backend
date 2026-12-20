@@ -1,7 +1,7 @@
 "use strict";
 const { parseManagementCommand, fail } = require("./management-command-contract");
 const { digest } = require("./team-command-contract");
-const { runRootCommit, deferCommitHint } = require("./db-commit-kernel");
+const { runRootCommit, deferCommitHint, discardCommitHints } = require("./db-commit-kernel");
 const { lockDbAdvisoryXact } = require("./db-transaction-service");
 const { assertManagementCommitAuthority, lockAgencyLifecycle } = require("./management-commit-authority-service");
 const { createCreatorDraft, beginCreatorConnection } = require("./creator-enrollment-authority-service");
@@ -21,7 +21,8 @@ const { updateCreatorTelegramContact } = require("./creator-telegram-contact-aut
 const { publishDesktopControlEvent } = require("./desktop-control-events");
 
 const human = require("./human-control-command-service");
-const { applyAvatar } = require("./avatar-asset-service");
+const avatar = require("./avatar-asset-service");
+const { canDecline, businessFailure, ManagementRefusal } = require("./management-command-refusals");
 const stable = (value) => JSON.parse(JSON.stringify(value));
 const boundedResult = (value) => value !== null && Buffer.byteLength(JSON.stringify(value)) <= 256 * 1024;
 async function creatorScope(tx, agencyId, c, ref) {
@@ -93,10 +94,10 @@ async function currentResult(tx, agencyId, userId, member, c, ref) {
       : { unchanged: ref.unchanged, runtimeChanged: ref.runtimeChanged }),
   };
 }
-async function apply(tx, agencyId, userId, member, deviceId, c, context) {
+async function apply(tx, agencyId, userId, member, deviceId, c, context, preparedAvatar) {
   if(human.has(c)) return human.apply(tx,agencyId,userId,member,c,context,deviceId);
   const p = c.payload;
-  if(c.action.endsWith(".avatar")) return {ok:true,...await applyAvatar(tx,{agencyId,userId,creatorId:c.action === "creator.avatar" ? c.targetId : null,payload:p})};
+  if(c.action.endsWith(".avatar")) return {ok:true,...await avatar.applyAvatar(tx,{preparedAvatar,agencyId,userId,creatorId:c.action === "creator.avatar" ? c.targetId : null,payload:p})};
   if (c.action.startsWith("billing.")) return billingControl.applyBillingControl(tx, agencyId, userId, member, c);
   if (c.action === "creator.beginConnection")
     return {
@@ -185,7 +186,15 @@ function commandResultDigest(command, result) {
 async function executeManagementCommand({ db, agencyId, userId, actorMember, deviceId = null, input, cancel = false }) {
   if (!agencyId || !userId || actorMember?.userId !== userId || !actorMember?.id)
     throw fail("MANAGEMENT_COMMAND_ACTOR_REQUIRED", "Current membership is required", 403);
-  const c = parseManagementCommand(input, { cancel });
+  const c = parseManagementCommand(input, { cancel, deferFieldErrors: true });
+  const protectedMutation = !cancel && canDecline(c.action);
+  // Decode outside DB locks. A previous receipt takes priority even when
+  // image preparation failed or the decoding worker is temporarily unavailable.
+  let preparedAvatar, preparationError;
+  if (!cancel && c.action.endsWith(".avatar")) {
+    try { preparedAvatar = await avatar.prepareAvatar(c.payload); }
+    catch (error) { preparationError = error; }
+  }
   // These owners only plan/pause child jobs and publish a transactional control
   // receipt. They never change CreatorAccount. Keep the ordinary SHARE fence
   // from assertManagementCommitAuthority instead of blocking the KEY SHARE
@@ -219,7 +228,13 @@ async function executeManagementCommand({ db, agencyId, userId, actorMember, dev
       403
     );
   const id = "management_v1_" + digest([agencyId, userId, c.commandId]);
-  return runRootCommit(
+  // A saturated decoder cannot start new work. A miss is NOT a receipt:
+  // never mark it final, even when an earlier request is still committing.
+  // A hit must pass through the usual locked, authorized replay below.
+  if (preparationError?.code === "AVATAR_BUSY" && preparationError.status === 503 &&
+      !(await db.managementCommandReceipt.findUnique({ where: { id }, select: { id: true } })))
+    throw preparationError;
+  const outcome = await runRootCommit(
     db,
     async (context) => {
       const tx = context.tx;
@@ -289,7 +304,12 @@ async function executeManagementCommand({ db, agencyId, userId, actorMember, dev
           abandoned: !prior || prior.status === "ABANDONED",
         };
       }
-      if (prior?.status === "ABANDONED") throw fail("MANAGEMENT_COMMAND_ABANDONED", "This command was cancelled");
+      if (prior?.status === "ABANDONED") {
+        const ref = prior.reference;
+        const rejection = ref?.rejection === 1 && businessFailure(c, ref.code, ref.field);
+        if (rejection) return { rejection };
+        throw fail("MANAGEMENT_COMMAND_ABANDONED", "This command was cancelled");
+      }
       if (prior) {
         const current = await currentResult(tx, agencyId, userId, authority.member, c, prior.reference);
         const available = boundedResult(current) && commandResultDigest(c,stable(current)) === prior.reference.resultDigest;
@@ -303,9 +323,22 @@ async function executeManagementCommand({ db, agencyId, userId, actorMember, dev
         };
       }
       let value;
+      if (protectedMutation) await tx.$executeRawUnsafe("SAVEPOINT settings_command");
       try {
-        value = await apply(tx, agencyId, userId, authority.member, deviceId, c, context);
+        if (c.refusal) throw c.refusal;
+        if (preparationError) throw preparationError;
+        value = await apply(tx, agencyId, userId, authority.member, deviceId, c, context, preparedAvatar);
       } catch (error) {
+        const rejection = protectedMutation && businessFailure(c, error?.code, error?.field);
+        if (rejection && error.status === rejection.status) {
+          // Retain the principal, command and workspace locks. No domain
+          // effects or deferred publications may accompany a refusal.
+          await tx.$executeRawUnsafe("ROLLBACK TO SAVEPOINT settings_command");
+          await tx.$executeRawUnsafe("RELEASE SAVEPOINT settings_command");
+          discardCommitHints(context);
+          await store("ABANDONED", { rejection: 1, code: rejection.code, field: rejection.field });
+          return { rejection, range: c.action === "automation.control" ? error.range : undefined };
+        }
         // A definitive business refusal is meaningful only after checking the
         // receipt for this principal and command. Never infer it from HTTP alone.
         if (c.action === "media.delete" && c.payload.deleteFence && error?.status === 409 &&
@@ -321,6 +354,7 @@ async function executeManagementCommand({ db, agencyId, userId, actorMember, dev
         }
         throw error;
       }
+      if (protectedMutation) await tx.$executeRawUnsafe("RELEASE SAVEPOINT settings_command");
       // No snapshots of notes, names or ciphertext in the receipt. These belong to
       // their canonical rows. Recovery compares a digest under fresh authority.
       const reference = {
@@ -382,5 +416,9 @@ async function executeManagementCommand({ db, agencyId, userId, actorMember, dev
     // lifecycle checks, audit and receipt. Hints wait for a successful commit.
     { profile: "SECRET_WRITE", authority: { kind: "MANAGEMENT_COMMAND", agencyId, userId }, maxAttempts: replayablePlanningControl || mediaControl || (!cancel && c.action === "creator.retire") ? 3 : 1 }
   );
+  // Only the completed root commit is proof. Exceptions during commit and
+  // conflicts on a concurrent receipt cannot reach this branch.
+  if (outcome.rejection) throw new ManagementRefusal(c, outcome.rejection, outcome.range);
+  return outcome;
 }
 module.exports = { executeManagementCommand };

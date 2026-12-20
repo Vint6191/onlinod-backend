@@ -17,7 +17,8 @@ const ACTIVE_DELIVERY_STATUSES = ["QUEUED", "CLAIMED", "RUNNING", "RETRY_SCHEDUL
 const QUEUED_DELIVERY_STATUSES = ["QUEUED", "RETRY_SCHEDULED"];
 
 const { automationDefaults, validateAutomationPatch } = require("./automation-settings-contract");
-const { readAutomationSettings } = require("./automation-settings-read");
+const { dbAuthorityNow } = require("./db-time-authority-service");
+const { readAutomationSettings, editorDiagnostics } = require("./automation-settings-read");
 const DEFAULT_WORKSPACE_SETTINGS = Object.freeze(automationDefaults("workspace"));
 const DEFAULT_FOLLOW_BACK_SETTINGS = Object.freeze(automationDefaults("follow_back"));
 const DEFAULT_BUMP_SETTINGS = Object.freeze(automationDefaults("bumps"));
@@ -77,7 +78,7 @@ function moduleSnapshot(row, settings, workspaceEnabled, creatorEnabled) {
   };
 }
 
-async function getAutomationControlSnapshot({ agencyId, creatorId, db = prisma }) {
+async function getAutomationControlSnapshot({ agencyId, creatorId, db = prisma, forEditor = false }) {
   const creator = await requireCreator(agencyId, creatorId, db);
   const rows = await getRows({ agencyId, creatorId, db });
   const workspace = rows.get(workspaceScopeKey());
@@ -100,10 +101,19 @@ async function getAutomationControlSnapshot({ agencyId, creatorId, db = prisma }
   const likes = moduleSnapshot(likesRow, likesSettings, workspaceEnabled, creatorEnabled);
   const follow = moduleSnapshot(followRow, followSettings, workspaceEnabled, creatorEnabled);
   const sfs = moduleSnapshot(sfsRow, sfsSettings, workspaceEnabled, creatorEnabled);
+  if (forEditor) {
+    for (const [key, row, snapshot] of [
+      ["bumps", bumpsRow, bumps], ["follow_back", followBackRow, followBack],
+      ["likes", likesRow, likes], ["follow", followRow, follow], ["sfs", sfsRow, sfs],
+    ]) {
+      if (row) Object.assign(snapshot, editorDiagnostics(key, row.settings, snapshot.settings));
+    }
+  }
   return {
     creator,
     transition: await currentTransition(db,agencyId,{creatorId}),
-    workspace: { enabled: workspaceEnabled, settings: workspaceSettings, updatedAt: workspace?.updatedAt || null },
+    workspace: { enabled: workspaceEnabled, settings: workspaceSettings, updatedAt: workspace?.updatedAt || null,
+      ...(forEditor && workspace ? editorDiagnostics("workspace", workspace.settings, workspaceSettings) : {}) },
     creatorControl: { enabled: creatorEnabled, settings: object(creatorRow?.settings), updatedAt: creatorRow?.updatedAt || null },
     modules: {
       [FOLLOW_BACK_MODULE_KEY]: followBack,
@@ -281,13 +291,25 @@ async function setAutomationControl({ agencyId, userId, scope, creatorId = null,
         });
       }
     }
+    // Validation and withdrawal use the full effective object. A repair must
+    // not persist defaults for unrelated absent fields in the old record.
+    if (existing && settings !== undefined) {
+      for (const key of Object.keys(automationDefaults(section))) {
+        if (!Object.hasOwn(stored, key) && !Object.hasOwn(patch, key)
+            && !(key === "enabled" && enabled !== undefined)) delete nextSettings[key];
+      }
+    }
   }
 
+  const now = await dbAuthorityNow({ db });
+  const updatedAt = existing?.updatedAt
+    ? new Date(Math.max(+now, +new Date(existing.updatedAt) + 1)) : now;
   const row = await db.automationControlState.upsert({
     where: { agencyId_scopeKey: { agencyId, scopeKey } },
     create: {
       agencyId,
       scopeKey,
+      updatedAt,
       creatorId: normalizedScope === "workspace" ? null : creatorId,
       moduleKey: normalizedScope === "module" ? moduleKey : null,
       enabled: nextEnabled,
@@ -296,7 +318,7 @@ async function setAutomationControl({ agencyId, userId, scope, creatorId = null,
     },
     update: {
       // Keep the optimistic token advancing even for writes within one ms.
-      ...(existing?.updatedAt ? {updatedAt: new Date(Math.max(Date.now(), +new Date(existing.updatedAt) + 1))} : {}),
+      updatedAt,
       enabled: nextEnabled,
       settings: nextSettings,
       updatedByUserId: userId || null,
@@ -315,7 +337,7 @@ async function setAutomationControl({ agencyId, userId, scope, creatorId = null,
     ...(withdrawal ? {withdrawal} : {}),
     changedDeliveries: 0,
     changedJobs: 0,
-    snapshot: creatorId ? await getAutomationControlSnapshot({ agencyId, creatorId, db }) : null,
+    snapshot: creatorId ? await getAutomationControlSnapshot({ agencyId, creatorId, db, forEditor: true }) : null,
   };
 }
 

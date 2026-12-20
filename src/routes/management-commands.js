@@ -3,6 +3,7 @@ const express = require("express");
 const prisma = require("../prisma");
 const { authRequired, requireAuthDevice } = require("../middleware/auth");
 const { executeManagementCommand } = require("../services/management-command-service");
+const { ManagementRefusal } = require("../services/management-command-refusals");
 const router = express.Router();
 router.use(authRequired);
 function handler(cancel) {
@@ -32,6 +33,13 @@ function handler(cancel) {
       res.setHeader("Cache-Control", "no-store, private");
       return res.json(result);
     } catch (error) {
+      if (error instanceof ManagementRefusal) {
+        res.setHeader("Cache-Control", "no-store, private");
+        return res.status(error.status).json({
+          ok: false, code: error.code, error: error.message, commandId: error.commandId, action: error.action,
+          field: error.field, range: error.range, final: true, retryable: false,
+        });
+      }
       // Never echo a malformed payload (it may contain credential fields).
       return res.status(error?.issues ? 400 : Number(error?.status) || 500).json({
         ok: false,

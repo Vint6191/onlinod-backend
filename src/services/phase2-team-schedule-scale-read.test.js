@@ -13,7 +13,7 @@ function rawDb() {
   let visibleShiftSql = null;
   const db = {
     systemSetting: { async findUnique() { return null; } },
-    workspaceSetting: { async findUnique() { return null; } },
+    workspaceSetting: { async findMany() { return []; } },
     teamProjectionCoverage: { async findUnique() { return { agencyId:"a", responseCoverageFrom:new Date("2026-01-01T00:00:00Z"), dialogCoverageFrom:new Date("2026-01-01T00:00:00Z") }; } },
     creatorAccount: { async findMany() { return [{ id:"c", displayName:"Creator", username:"creator", avatarUrl:null }]; } },
     agencyMember: { async findMany() { return [{ id:"m", displayName:"Member", roleKey:"chatter", assignedCreators:"all", user:{name:"Member",email:"m@test"}, teamFunctions:[] }]; } },

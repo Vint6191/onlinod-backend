@@ -114,6 +114,7 @@ function sendError(res, err, fallbackCode) {
 }
 
 router.get("/account", async (req, res) => {
+  res.setHeader("Cache-Control", "no-store, private");
   try {
     const result = await getAccountSettings({ userId: req.auth.userId, currentDeviceId: authDeviceId(req) });
     if (!result) return res.status(404).json({ ok: false, code: "SETTINGS_USER_NOT_FOUND", error: "User not found" });
@@ -214,6 +215,7 @@ router.post("/account/sessions/revoke-others", async (req, res) => {
 });
 
 router.get("/workspace", async (req, res) => {
+  res.setHeader("Cache-Control", "no-store, private");
   try {
     const result = await getWorkspaceSettings({ agencyId: req.auth.agencyId, member: req.auth.membership });
     return res.json({ ok: true, ...result });

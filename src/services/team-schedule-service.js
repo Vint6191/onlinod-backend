@@ -23,6 +23,7 @@ function scheduleMutation(work) {
 }
 const { isOwner, normalizeAssignedCreators } = require("./team-access-control");
 const { assertManagementCommitAuthority, lockAgencyLifecycle } = require("./management-commit-authority-service");
+const { parseWorkspaceRegion } = require("./workspace-region");
 const { getRetentionSettings } = require("./retention-service");
 const { dbAuthorityNow } = require("./db-time-authority-service");
 const { retainedDetailFrom, latestAvailableFrom, clampRangeToAvailableFrom, coverageState } = require("./team-historical-range-authority-service");
@@ -206,18 +207,29 @@ function intersectScope(a, b) {
   return a.filter((id) => set.has(String(id)));
 }
 
-async function loadWorkspaceTimezone(agencyId, db = prisma) {
-  const row = await db.workspaceSetting.findUnique({ where: { agencyId_key: { agencyId, key: "timezone" } } }).catch(() => null);
-  const raw = row?.value;
-  const candidate = typeof raw === "string" ? raw : (raw && typeof raw === "object" ? raw.timezone || raw.value : null);
-  try { return validTimezone(candidate || "UTC"); } catch { return "UTC"; }
+async function loadScheduleRegion(agencyId, db) {
+  let rows;
+  try {
+    rows = await db.workspaceSetting.findMany({
+      where: { agencyId, key: { in: ["timezone", "timeFormat", "dateFormat"] } },
+      select: { key: true, value: true },
+    });
+    if (!Array.isArray(rows)) throw error("TEAM_SCHEDULE_REGION_UNAVAILABLE", "Invalid regional settings response");
+  } catch {
+    throw error("TEAM_SCHEDULE_REGION_UNAVAILABLE", "Workspace regional settings could not be loaded. Retry before scheduling.", 503);
+  }
+  const { timezone, timeFormat, dateFormat, invalidFields } = parseWorkspaceRegion(rows);
+  if (invalidFields.length) {
+    throw error("TEAM_SCHEDULE_REGION_INVALID", "Invalid " + invalidFields.join(", ") + ". Correct regional settings in Settings → Workspace.", 422);
+  }
+  return { workspaceTimezone: timezone, dateFormat, timeFormat };
 }
 
 async function loadScheduleContext({ agencyId, allowedCreatorIds = null, canManageSchedule = false, db = prisma }) {
   const creatorWhere = { agencyId, deletedAt: null,
     ...(Array.isArray(allowedCreatorIds) ? { id: { in: uniqueIds(allowedCreatorIds, Infinity) } } : {}) };
-  const [timezone, creators, members] = await Promise.all([
-    loadWorkspaceTimezone(agencyId, db),
+  const [region, creators, members] = await Promise.all([
+    loadScheduleRegion(agencyId, db),
     findAllById(db.creatorAccount, {
       where: creatorWhere,
       select: { id: true, displayName: true, username: true, avatarUrl: true },
@@ -247,7 +259,7 @@ async function loadScheduleContext({ agencyId, allowedCreatorIds = null, canMana
   });
   return {
     canManageSchedule: Boolean(canManageSchedule),
-    workspaceTimezone: timezone,
+    ...region,
     creators: creators.map((row) => ({
       id: String(row.id),
       name: creatorName(row, row.id),

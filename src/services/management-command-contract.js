@@ -136,7 +136,7 @@ const envelope = z
   })
   .strict();
 const fail = (code, message, status = 409) => Object.assign(new Error(message), { code, status });
-function parseManagementCommand(input, { cancel = false } = {}) {
+function parseManagementCommand(input, { cancel = false, deferFieldErrors = false } = {}) {
   const c = envelope.parse(input);
   if (Buffer.byteLength(JSON.stringify(c.payload)) > (c.action.endsWith(".avatar") ? 4300 * 1024 : 1400 * 1024))
     throw fail("MANAGEMENT_COMMAND_TOO_LARGE", "Command exceeds payload limit", 413);
@@ -146,7 +146,15 @@ function parseManagementCommand(input, { cancel = false } = {}) {
   if (!cancel) {
     if ((["account.profile", "account.avatar", "workspace.update", "creator.create"].includes(c.action) || (c.action === "operation.control" && c.payload.family === "dialog_module") || (c.action === "automation.control" && c.payload.scope === "workspace")) ? c.targetId !== "" : !c.targetId)
       throw fail("MANAGEMENT_COMMAND_TARGET_INVALID", "Invalid command target", 400);
-    return { ...c, payload: payloads[c.action].parse(c.payload), fingerprint };
+    const parsed = payloads[c.action].safeParse(c.payload);
+    if (!parsed.success) {
+      const refusal = deferFieldErrors && require("./management-command-refusals").schemaFailure(c, parsed.error.issues);
+      if (!refusal) throw parsed.error;
+      // Never apply this payload. Verify the immutable command and authority
+      // before recording a business rejection against its original identity.
+      return { ...c, fingerprint, refusal };
+    }
+    return { ...c, payload: parsed.data, fingerprint };
   }
   return { ...c, fingerprint };
 }

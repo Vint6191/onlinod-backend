@@ -2,6 +2,7 @@
 const { createHash } = require("node:crypto");
 const { fail } = require("./management-command-contract");
 const { authorizeCreatorAccountWrite } = require("./database-write-contract-service");
+const decoder = require("./avatar-image-decode");
 function avatarBytes(payload) {
   if (payload.dataBase64 === null) return null;
   const text = payload.dataBase64;
@@ -22,6 +23,13 @@ function avatarBytes(payload) {
   if (!valid) throw fail("AVATAR_INVALID", "Avatar content does not match its image type", 400);
   return bytes;
 }
+async function prepareAvatar(payload) {
+  if (payload.dataBase64 === null) return null;
+  decoder.assertAvailable();
+  const bytes = avatarBytes(payload);
+  await decoder.validate(bytes, payload.mimeType);
+  return bytes;
+}
 function assetUrl(id) {
   const base = (
     process.env.PUBLIC_BASE_URL ||
@@ -32,13 +40,16 @@ function assetUrl(id) {
   if (!/^https?:\/\//.test(base)) throw fail("AVATAR_PUBLIC_BASE_REQUIRED", "Public API URL must be configured", 503);
   return `${base}/api/assets/avatars/${id}`;
 }
-async function applyAvatar(tx, { agencyId, userId, creatorId, payload }) {
+async function applyAvatar(tx, { agencyId, userId, creatorId, payload, preparedAvatar }) {
   const owner = creatorId
     ? await tx.creatorAccount.findFirst({ where: { id: creatorId, agencyId, deletedAt: null } })
     : await tx.user.findUnique({ where: { id: userId } });
   if (!owner || owner.avatarRevision !== payload.expectedRevision)
     throw fail("AVATAR_REVISION_CHANGED", "Profile photo changed; refresh before editing");
-  const bytes = avatarBytes(payload);
+  const bytes = preparedAvatar;
+  if (payload.dataBase64 === null ? bytes !== null :
+      !Buffer.isBuffer(bytes) || !bytes.equals(avatarBytes(payload)))
+    throw fail("AVATAR_UNAVAILABLE", "Photo verification could not be confirmed", 503);
   let avatarUrl = null;
   if (bytes) {
     const id = createHash("sha256").update(payload.mimeType).update("\0").update(bytes).digest("hex");
@@ -59,4 +70,4 @@ async function applyAvatar(tx, { agencyId, userId, creatorId, payload }) {
   }
   return { user: await tx.user.update({ where: { id: userId }, data }) };
 }
-module.exports = { avatarBytes, assetUrl, applyAvatar };
+module.exports = { avatarBytes, prepareAvatar, assetUrl, applyAvatar };

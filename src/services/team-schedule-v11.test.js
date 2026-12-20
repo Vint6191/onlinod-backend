@@ -45,7 +45,7 @@ function dbForRead({ shiftMemberScope = "all" } = {}) {
       { creatorId: "creator-1", memberId: "member-a", replyAt: new Date("2026-08-12T10:00:00Z"), slaEligible: true, sla15Pass: true, wallClockSeconds: 120 },
       { creatorId: "creator-1", memberId: "member-a", replyAt: new Date("2026-08-12T11:00:00Z"), slaEligible: true, sla15Pass: false, wallClockSeconds: 1200 },
     ]; } },
-    workspaceSetting: { async findUnique() { return { value: "Europe/Kyiv" }; } },
+    workspaceSetting: { async findMany() { return [{ key: "timezone", value: "Europe/Kyiv" }]; } },
     creatorAccount: { async findMany({ where = {} } = {}) {
       const rows = [
         { id: "creator-1", displayName: "Vilgelmina", username: "vilgelmina", avatarUrl: null },
