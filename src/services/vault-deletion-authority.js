@@ -1,4 +1,5 @@
 "use strict";
+const { unsorted, sorted } = require("./vault-unsorted-page");
 
 // Serializable management commands may wait on an advisory lock after
 // their snapshot is fixed. Every catalog/usage writer advances this row
@@ -57,8 +58,8 @@ async function recordDeletion(tx, scope, ids) {
         "itemsCount"=kept.items, "unsortedCount"=kept.unsorted, "sortedCount"=kept.sorted,
         "updatedAt"=statement_timestamp() AT TIME ZONE 'UTC'
     FROM (SELECT COUNT(*)::integer AS items,
-        COUNT(*) FILTER (WHERE "sortingStatus"='UNSORTED' AND "folderMembershipKnown" IS DISTINCT FROM false)::integer AS unsorted,
-        COUNT(*) FILTER (WHERE "sortingStatus"='SORTED')::integer AS sorted
+        COUNT(*) FILTER (WHERE ${unsorted})::integer AS unsorted,
+        COUNT(*) FILTER (WHERE ${sorted})::integer AS sorted
       FROM "CreatorMediaAsset" WHERE "agencyId"=$1::text AND "creatorId"=$2::text
         AND "catalogActive" AND NOT ("mediaId"=ANY($3::text[]))) kept
     WHERE "agencyId"=$1::text AND "creatorId"=$2::text`, ...args);

@@ -178,3 +178,96 @@ test("VC-05 | unresolved grant never turns an unknown folder field into a negati
     AND "mediaId"='41' AND "folderId"='7'`,i.agencyId,i.creatorId);
   assert.equal(pending.present,null);
 });
+
+// NOD_276: exercise the actual routers and Core transaction boundary. Only
+// authentication is supplied by the local fixture, no OF endpoint is used.
+async function localRoutes(t, i) {
+  const express = require("express");
+  const membership = await db.agencyMember.findFirstOrThrow({ where: { agencyId:i.agencyId,userId:i.userId } });
+  await db.agency.update({where:{id:i.agencyId},data:{trialEndsAt:new Date(Date.now()+86400000)}});
+  const devices = [randomUUID(),randomUUID()];
+  for(const id of devices) await db.workerDevice.create({data:{id,agencyId:i.agencyId,userId:i.userId,lastSeenAt:new Date()}});
+  const app = express();
+  app.use(express.json(), (req,res,next)=>{
+    req.auth={userId:i.userId,agencyId:i.agencyId,deviceId:devices[Number(req.get("X-PC"))],membership};
+    next();
+  });
+  app.use("/media",require("../../src/routes/media-library"));
+  app.use("/writes",require("../../src/routes/programmatic-of-writes"));
+  const server=app.listen(0,"127.0.0.1");
+  await require("node:events").once(server,"listening");
+  t.after(()=>new Promise(resolve=>server.close(resolve)));
+  return async (route,body,pc=0)=>{
+    const response=await fetch("http://127.0.0.1:"+server.address().port+route,{
+      method:"POST",headers:{"Content-Type":"application/json","X-PC":String(pc)},
+      body:JSON.stringify({...body,deviceId:devices[pc]})});
+    const data=await response.json();
+    assert.equal(response.status,200,data.code+" "+data.error);
+    return data;
+  };
+}
+
+for(const intent of [true,false])for(const present of [true,false]){
+  test("VW-03 | committed HTTP readback lost, PC2 recovers "+(intent?"intent":"observation")+" "+present,async t=>{
+    const i=await fixture(intent), post=await localRoutes(t,i);
+    const base="/media/"+i.creatorId+"/folders/authority-v1/";
+    const identity={protocol:PROTOCOL,intentId:i.intentId,folderId:i.folderId,mediaId:i.mediaId,revision:i.revision};
+    const {resolutionFence}=await post(base+"resolution-fence",{...identity,readbackVersion:2});
+    const evidence={version:2,creatorId:i.creatorId,folderId:i.folderId,mediaId:i.mediaId,revision:i.revision,
+      kind:present?"FOUND":"COMPLETE",foundId:present?"41":null,pages:1,rows:2,pageSizes:[2],
+      startOffset:0,endOffset:2,droppedCount:0,terminalConfirmed:true};
+    await post(base+"resolve",{...identity,resolutionFence,present,resolution:"READBACK",evidence});
+    const restored=await post(base+"resolution-fence",{...identity,readbackVersion:2},1);
+    assert.equal(restored.resolved,true);
+    assert.equal(restored.resolutionFence,undefined);
+    assert.equal(restored.resolution.method,"READBACK");
+    assert.equal(restored.resolution.present,present);
+    assert.equal((await state(i)).revision,4);
+  });
+}
+
+async function listLease(t){
+  const i=await fixture(), post=await localRoutes(t,i);
+  const params={creatorId:i.creatorId,kind:"VAULT_CREATE_LIST"};
+  const reserve=pc=>post("/writes/reserve",{...params,leaseMs:600000,
+    payloadFingerprint:"sha256:123456789",idempotencyKey:"vault-create-list:"+i.creatorId+":request"},pc);
+  const issued=await reserve(0),id=issued.delivery.id;
+  const step=(name,result=issued,body={},pc=0)=>post("/writes/"+id+"/"+name,{...params,
+    leaseToken:result.lease.token,leaseRevision:result.lease.revision,...body},pc);
+  return {issued,reserve,id,step,i};
+}
+
+test("VW-01 | DB clock drives HTTP start, renewal and maintenance despite host skew",async t=>{
+  const {issued,id,step,i}=await listLease(t);
+  const real=Date.now();
+  t.mock.timers.enable({apis:["Date"],now:real+660000});
+  assert.equal((await step("start")).delivery.status,"RUNNING");
+  const {sweepExpiredProgrammaticWriteLeases}=load("programmatic-of-write-authority-service");
+  assert.equal(await sweepExpiredProgrammaticWriteLeases({db,agencyId:i.agencyId,now:new Date()}),0);
+  await step("checkpoint",issued,{result:{vaultListPreflight:{ids:[]}}});
+  await step("prepare-exact-write",issued,{protocol:"EXACT_OF_RECEIPT_V1"});
+  const failed=await step("fail",issued,{failureCode:"write_outcome_unknown"});
+  const waited=await step("reconcile",failed,{outcome:"WAIT_FOR_READBACK"});
+  for(const [item,ttl] of [[issued,600000],[failed,180000],[waited,180000]]) {
+    assert.equal(Date.parse(item.lease.until)-Date.parse(item.lease.serverNow),ttl);
+  }
+  assert.equal((await db.automationDelivery.findUnique({where:{id}})).writeCommitRevision,1);
+});
+
+test("VW-01 | PC2 never extends 30 minute readback limit across takeover or maintenance",async t=>{
+  const {issued,reserve,id,step,i}=await listLease(t);
+  await step("start");
+  await step("prepare-exact-write",issued,{protocol:"EXACT_OF_RECEIPT_V1"});
+  await step("fail",issued,{failureCode:"write_outcome_unknown"});
+  const original=new Date(Date.now()-29*60000);
+  await db.automationDelivery.update({where:{id},data:{writeCommitAt:original,claimUntil:new Date(Date.now()-1000)}});
+  const claimed=await reserve(1);
+  const waited=await step("reconcile",claimed,{outcome:"WAIT_FOR_READBACK"},1);
+  for(const result of [claimed,waited])assert.equal(Date.parse(result.lease.until),original.getTime()+1800000);
+  const {sweepExpiredProgrammaticWriteLeases}=load("programmatic-of-write-authority-service");
+  await db.automationDelivery.update({where:{id},data:{writeCommitAt:new Date(Date.now()-31*60000)}});
+  await sweepExpiredProgrammaticWriteLeases({db,agencyId:i.agencyId,now:new Date(1)});
+  const final=await reserve(0);
+  assert.equal(final.delivery.result.outcomeState,"UNRESOLVED_DO_NOT_RETRY");
+  assert.equal(final.lease,null);
+});

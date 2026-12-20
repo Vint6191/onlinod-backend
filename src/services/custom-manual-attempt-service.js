@@ -19,6 +19,8 @@ function permissionIdentity(input) {
     priceCents: Math.max(0, Math.round(Number(input.priceCents) || 0)),
     overrideReason: clean(input.overrideReason, 500) || null,
     duplicateOverride: input.duplicateOverride === true, priceMismatchOverride: input.priceMismatchOverride === true,
+    // Preserve the R2 identity byte-for-byte for already issued permits.
+    ...(input.folderProof && { folderProof: require("./realtime-receipt-hash").hashCanonicalJson(input.folderProof) }),
   };
   return {
     permissionRequestId: explicit || `legacy:${hash(JSON.stringify([request.creatorId, request.dialogId, request.networkRequestId]))}`,

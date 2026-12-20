@@ -300,7 +300,7 @@ test("incremental page refreshes exact published counts in the snapshot UPDATE",
   const snapshotCall = rawCalls.find((entry) => /UPDATE "VaultUnsortedSnapshot"/.test(entry.sql));
   assert.ok(snapshotCall);
   assert.match(snapshotCall.sql, /WITH catalog_counts AS/);
-  assert.match(snapshotCall.sql, /COUNT\(\*\) FILTER \(WHERE "sortingStatus" = 'UNSORTED' AND "folderMembershipKnown" IS DISTINCT FROM false\)/);
+  assert.match(snapshotCall.sql, /COUNT\(\*\) FILTER \(WHERE "sortingStatus"='UNSORTED' AND "folderMembershipKnown" IS DISTINCT FROM false\s+AND "folderIds"='\[\]'::jsonb\)/);
   assert.match(snapshotCall.sql, /"itemsCount" = catalog_counts\."itemsCount"/);
   assert.equal(snapshotCall.params.length, 11);
 });

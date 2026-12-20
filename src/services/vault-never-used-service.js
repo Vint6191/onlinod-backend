@@ -4,6 +4,7 @@ const { mediaOffset, exactMediaCount, readMediaPage, readMediaSnapshot } = requi
 const prisma = require("../prisma");
 const { dbAuthorityNow } = require("./db-time-authority-service");
 const { deriveJobPhase } = require("./job-phase");
+const { liveCounts } = require("./vault-unsorted-page");
 const { publicSnapshot, getVaultUnsortedState } = require("./vault-unsorted-service");
 const { currentProof } = require("./vault-catalog-authority");
 const { readUsageDelivery, terminalSql, terminalReasons, coverageFields, windowNegative, windowRows } = require("./vault-usage-coverage");
@@ -806,6 +807,7 @@ async function readPipelineInSnapshot({ agencyId, creatorId, db, now, staleAfter
   ]);
   const proof = currentProof(snapshot);
   const view = publicSnapshot(snapshot);
+  if (view) Object.assign(view, await liveCounts(db, agencyId, creatorId));
   const messages = { snapshot: view, activeJob: job ? { ...job, ...deriveJobPhase(job, now) } : null };
   const terminalUnavailable = Object.values(dialogs.terminalReasons).reduce((n, v) => n + v, 0);
   const temporaryUnavailable = dialogs.unavailable - terminalUnavailable;

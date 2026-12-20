@@ -170,7 +170,26 @@ function leaseDuration(value) {
   if (!Number.isFinite(parsed)) return DEFAULT_LEASE_MS;
   return Math.max(MIN_LEASE_MS, Math.min(MAX_LEASE_MS, Math.floor(parsed)));
 }
-function mintLease(now = new Date(), leaseMs = DEFAULT_LEASE_MS) {
+const VAULT_OPERATIONS = ["VAULT_CREATE_LIST", "VAULT_RELAY_SEND", "CUSTOM_RELAY_SEND"];
+// writeCommitAt is the authoritative start. Old reconciliations without a
+// commit stamp retain their first durable observation, never the latest poll.
+function verificationStart(row, now) {
+  for (const value of [row.writeCommitAt, object(row.result).reconciliationStartedAt, row.updatedAt]) {
+    if (value && Number.isFinite(+new Date(value))) return new Date(value);
+  }
+  return now;
+}
+function verificationLimit(row, now) {
+  return +verificationStart(row, now) + MAX_RECONCILIATION_WAIT_MS;
+}
+function boundedUntil(row, now, until) {
+  return VAULT_OPERATIONS.includes(row?.actionType)
+    ? new Date(Math.min(+until, verificationLimit(row, now))) : until;
+}
+function writeClock(db, fallbackNow = new Date()) {
+  return dbAuthorityNow({ db, fallbackNow });
+}
+function mintLease(now, leaseMs = DEFAULT_LEASE_MS) {
   const token = crypto.randomBytes(32).toString("base64url");
   return { token, hash: hashToken(token), until: new Date(now.getTime() + leaseDuration(leaseMs)) };
 }
@@ -340,7 +359,8 @@ function sanitizeClientResult(delivery, value, phase) {
   return sanitized;
 }
 
-async function sweepExpiredProgrammaticWriteLeases({ db = prisma, agencyId, creatorId = null, creatorIds = null, now = new Date() } = {}) {
+async function sweepExpiredProgrammaticWriteLeases({ db = prisma, agencyId, creatorId = null, creatorIds = null, now: fallbackNow = new Date() } = {}) {
+  const now = await writeClock(db, fallbackNow);
   const scopedCreatorIds = Array.isArray(creatorIds) ? [...new Set(creatorIds.map(String).filter(Boolean))] : null;
   const creatorWhere = creatorId ? { creatorId } : (scopedCreatorIds ? { creatorId: { in: scopedCreatorIds.length ? scopedCreatorIds : ["__none__"] } } : {});
   const scopeWhere = { ...(agencyId ? { agencyId } : {}), originKind: { not: "AUTOMATION" }, ...creatorWhere };
@@ -351,7 +371,7 @@ async function sweepExpiredProgrammaticWriteLeases({ db = prisma, agencyId, crea
   };
   const closeIfBoundExpired = async (row, where) => {
     const result = object(row.result);
-    const startedAt = new Date(row.writeCommitAt || result.reconciliationStartedAt || row.updatedAt || now);
+    const startedAt = verificationStart(row, now);
     if (!Number.isFinite(startedAt.getTime()) || now.getTime() - startedAt.getTime() < MAX_RECONCILIATION_WAIT_MS) return false;
     const closed = await db.automationDelivery.updateMany({
       where,
@@ -374,7 +394,7 @@ async function sweepExpiredProgrammaticWriteLeases({ db = prisma, agencyId, crea
       status: { in: ["CLAIMED", "RUNNING", "COMMITTING", "RECONCILE_REQUIRED"] },
       claimUntil: { lte: now },
     },
-    select: { id: true, status: true, leaseRevision: true, result: true, writeCommitRevision: true, failureCode: true, writeCommitAt: true },
+    select: { id: true, status: true, leaseRevision: true, result: true, writeCommitRevision: true, failureCode: true, writeCommitAt: true, updatedAt: true },
   }, async (row) => {
     const precommit = row.status === "CLAIMED" || row.status === "RUNNING";
     const reconciling = row.status === "RECONCILE_REQUIRED";
@@ -387,7 +407,7 @@ async function sweepExpiredProgrammaticWriteLeases({ db = prisma, agencyId, crea
         result: { ...object(row.result), outcomeState: "PROVEN_NO_EFFECT", leaseExpiredAt: now.toISOString() },
       } : {
         failureCode: row.failureCode || "write_outcome_unknown", failureCategory: FAILURE_CATEGORIES.OUTCOME_UNKNOWN_RECONCILE,
-        result: { ...object(row.result), outcomeState: "RECONCILE_REQUIRED", reconciliationStartedAt: object(row.result).reconciliationStartedAt || row.writeCommitAt?.toISOString?.() || now.toISOString(), reconciliationLeaseExpiredAt: now.toISOString() },
+        result: { ...object(row.result), outcomeState: "RECONCILE_REQUIRED", reconciliationStartedAt: verificationStart(row, now).toISOString(), reconciliationLeaseExpiredAt: now.toISOString() },
       }),
     };
     const result = await db.automationDelivery.updateMany({ where: { id: row.id, status: row.status, leaseRevision: row.leaseRevision, claimUntil: { lte: now } }, data });
@@ -397,11 +417,18 @@ async function sweepExpiredProgrammaticWriteLeases({ db = prisma, agencyId, crea
   // row. It still owns the global creator write lane, so maintenance must eventually
   // close it no-retry once the original bounded verification window expires.
   await scanPage({
-    where: { ...scopeWhere, status: "RECONCILE_REQUIRED", claimUntil: null,
-      OR: [{ writeCommitAt: { lte: new Date(now.getTime() - MAX_RECONCILIATION_WAIT_MS) } }, { writeCommitAt: null, updatedAt: { lte: new Date(now.getTime() - MAX_RECONCILIATION_WAIT_MS) } }] },
-    select: { id: true, status: true, leaseRevision: true, result: true, failureCode: true, writeCommitAt: true, updatedAt: true },
+    where: { ...scopeWhere, OR: [
+      { status: "RECONCILE_REQUIRED", claimUntil: null, OR: [
+        { writeCommitAt: { lte: new Date(now.getTime() - MAX_RECONCILIATION_WAIT_MS) } },
+        { writeCommitAt: null, updatedAt: { lte: new Date(now.getTime() - MAX_RECONCILIATION_WAIT_MS) } },
+      ] },
+      // Pre-upgrade leases may outlive the absolute verification window.
+      { status: "RECONCILE_REQUIRED", actionType: { in: VAULT_OPERATIONS },
+        writeCommitAt: { lte: new Date(now.getTime() - MAX_RECONCILIATION_WAIT_MS) } },
+    ] },
+    select: { id: true, status: true, leaseRevision: true, result: true, failureCode: true, writeCommitAt: true, updatedAt: true, claimUntil: true },
   }, async (row) => {
-    await closeIfBoundExpired(row, { id: row.id, status: "RECONCILE_REQUIRED", leaseRevision: row.leaseRevision, claimUntil: null });
+    await closeIfBoundExpired(row, { id: row.id, status: "RECONCILE_REQUIRED", leaseRevision: row.leaseRevision, claimUntil: row.claimUntil });
   });
   return changed;
 }
@@ -1123,7 +1150,6 @@ async function reserveProgrammaticWrite(input, { db = prisma } = {}) {
   const leaseMs = leaseDuration(input.leaseMs);
   return runDbTransaction(db, async (tx) => {
     await lockBillingWriteAdmission({ db: tx, agencyId });
-    let now = await dbAuthorityNow({ db: tx, fallbackNow: new Date() });
     // CUSTOM_MANUAL_SEND is part of the durable Custom pipeline lifecycle.
     // Serialize NEW manual-write creation against agency/creator retirement so a
     // retire transaction cannot pass its blocker query and have a durable external
@@ -1148,9 +1174,11 @@ async function reserveProgrammaticWrite(input, { db = prisma } = {}) {
     // with Automation semantics, then clear/transition expired programmatic
     // leases with programmatic semantics. Neither policy may process the other.
     const { sweepExpiredAutomationLeases } = require("./automation-action-delivery-service");
+    let now = await writeClock(tx);
     await sweepExpiredAutomationLeases({ db: tx, now, agencyId, creatorIds: [creatorId] });
-    await sweepExpiredProgrammaticWriteLeases({ db: tx, agencyId, creatorId, now });
+    await sweepExpiredProgrammaticWriteLeases({ db: tx, agencyId, creatorId });
     let delivery = await tx.automationDelivery.findUnique({ where: { idempotencyKey } });
+    now = await writeClock(tx);
     const replay = Boolean(delivery);
     if (kind === "VAULT_CREATE_LIST" && (!delivery || ["QUEUED", "RETRY_SCHEDULED", "CLAIMED", "RUNNING"].includes(delivery.status))) {
       await require("./vault-list-resolution-service").assertCustomVaultReserveContext({ db: tx, agencyId, creatorId, payload: input.payload, deliveryId: delivery?.id });
@@ -1248,7 +1276,10 @@ async function reserveProgrammaticWrite(input, { db = prisma } = {}) {
 
     const minted = mintLease(now, leaseMs);
     const leaseToken = minted.token;
-    const claimUntil = minted.until;
+    const claimUntil = delivery?.status === "RECONCILE_REQUIRED" ? boundedUntil(delivery, now, minted.until) : minted.until;
+    if (claimUntil <= now) {
+      return closeElapsedVerification(tx, delivery, now);
+    }
     if (!delivery) {
       try {
         delivery = await tx.automationDelivery.create({
@@ -1307,7 +1338,7 @@ async function reserveProgrammaticWrite(input, { db = prisma } = {}) {
           leaseAccessEpoch: accessEpoch,
           sourceDeviceId: delivery.sourceDeviceId || deviceId,
           lastCheckedAt: now,
-          result: { ...object(delivery.result), ...(reconciliation ? { outcomeState: "RECONCILE_REQUIRED" } : {}), reReservedAt: now.toISOString() },
+          result: { ...object(delivery.result), ...(reconciliation ? { outcomeState: "RECONCILE_REQUIRED", reconciliationStartedAt: verificationStart(delivery, now).toISOString() } : {}), reReservedAt: now.toISOString() },
         },
       });
       if (!changed.count) throw new ProgrammaticOfWriteAuthorityError("PROGRAMMATIC_WRITE_RESERVE_RACE", "Programmatic write changed while reserving", 409);
@@ -1317,7 +1348,7 @@ async function reserveProgrammaticWrite(input, { db = prisma } = {}) {
     return {
       ok: true,
       replay,
-      lease: { token: leaseToken, revision: delivery.leaseRevision, until: claimUntil },
+      lease: { token: leaseToken, revision: delivery.leaseRevision, until: claimUntil, serverNow: now },
       reconciliationRequired: delivery.status === "RECONCILE_REQUIRED",
       delivery: publicDelivery(delivery),
     };
@@ -1365,9 +1396,6 @@ async function requireProgrammaticLease(input, { db = prisma, allowTerminal = fa
     throw new ProgrammaticOfWriteAuthorityError("PROGRAMMATIC_WRITE_LEASE_STALE", "Programmatic write lease is stale", 409);
   }
   const committedSettlement = allowCommittedSettlement && delivery.status === "COMMITTING" && delivery.writeCommitAt;
-  if (!committedSettlement && (!delivery.claimUntil || delivery.claimUntil <= new Date())) {
-    throw new ProgrammaticOfWriteAuthorityError("PROGRAMMATIC_WRITE_LEASE_EXPIRED", "Programmatic write lease expired", 409);
-  }
   if (!committedSettlement) {
     await assertLiveActor({
       db,
@@ -1381,6 +1409,9 @@ async function requireProgrammaticLease(input, { db = prisma, allowTerminal = fa
     });
   }
   if (lock) await assertDevice({ db, agencyId: delivery.agencyId, userId: input.userId, deviceId: input.deviceId });
+  if (!committedSettlement && (!delivery.claimUntil || delivery.claimUntil <= await writeClock(db))) {
+    throw new ProgrammaticOfWriteAuthorityError("PROGRAMMATIC_WRITE_LEASE_EXPIRED", "Programmatic write lease expired", 409);
+  }
   return delivery;
 }
 
@@ -1396,9 +1427,10 @@ async function startProgrammaticWrite(input) {
     if (delivery.status === "RUNNING") return { ok: true, duplicate: true, delivery: publicDelivery(delivery) };
     if (delivery.status === "COMMITTING") throw new ProgrammaticOfWriteAuthorityError("PROGRAMMATIC_WRITE_ALREADY_COMMITTING", "Write already crossed the commit boundary", 409);
     if (delivery.status !== "CLAIMED") throw new ProgrammaticOfWriteAuthorityError("PROGRAMMATIC_WRITE_NOT_CLAIMED", `Programmatic write status is ${delivery.status}`, 409);
+    const now = await writeClock(tx);
     const changed = await tx.automationDelivery.updateMany({
-      where: { id: delivery.id, status: "CLAIMED", leaseRevision: delivery.leaseRevision, claimedByDeviceId: input.deviceId },
-      data: { status: "RUNNING", lastCheckedAt: new Date(), result: { ...object(delivery.result), attemptStartedAt: new Date().toISOString() } },
+      where: { id: delivery.id, status: "CLAIMED", leaseRevision: delivery.leaseRevision, claimedByDeviceId: input.deviceId, claimUntil: { gt: now } },
+      data: { status: "RUNNING", lastCheckedAt: now, result: { ...object(delivery.result), attemptStartedAt: now.toISOString() } },
     });
     if (!changed.count) throw new ProgrammaticOfWriteAuthorityError("PROGRAMMATIC_WRITE_START_RACE", "Programmatic write changed before start", 409);
     return { ok: true, delivery: publicDelivery(await tx.automationDelivery.findUnique({ where: { id: delivery.id } })) };
@@ -1413,9 +1445,10 @@ async function checkpointProgrammaticWrite(input) {
       throw new ProgrammaticOfWriteAuthorityError("PROGRAMMATIC_WRITE_CHECKPOINT_FORBIDDEN", `Programmatic write status is ${delivery.status}`, 409);
     }
     const patch = sanitizeClientResult(delivery, object(input.result), "checkpoint");
+    const now = await writeClock(tx);
     const changed = await tx.automationDelivery.updateMany({
-      where: { id: delivery.id, status: delivery.status, leaseRevision: delivery.leaseRevision, claimedByDeviceId: input.deviceId },
-      data: { result: { ...object(delivery.result), ...patch, checkpointedAt: new Date().toISOString() }, lastCheckedAt: new Date() },
+      where: { id: delivery.id, status: delivery.status, leaseRevision: delivery.leaseRevision, claimedByDeviceId: input.deviceId, claimUntil: { gt: now } },
+      data: { result: { ...object(delivery.result), ...patch, checkpointedAt: now.toISOString() }, lastCheckedAt: now },
     });
     if (!changed.count) throw new ProgrammaticOfWriteAuthorityError("PROGRAMMATIC_WRITE_CHECKPOINT_RACE", "Programmatic write changed before checkpoint", 409);
     return { ok: true, reconciliationRequired: delivery.status === "RECONCILE_REQUIRED", delivery: publicDelivery(await tx.automationDelivery.findUnique({ where: { id: delivery.id } })) };
@@ -1663,7 +1696,7 @@ async function completeProgrammaticWrite(input) {
       throw new ProgrammaticOfWriteAuthorityError("PROGRAMMATIC_WRITE_TERMINAL_RESULT_FORBIDDEN", "Current creator access and product permission are required to replay a terminal programmatic-write result", 403);
     }
     if (delivery.status !== "COMMITTING") throw new ProgrammaticOfWriteAuthorityError("PROGRAMMATIC_WRITE_NOT_COMMITTING", `Programmatic write status is ${delivery.status}`, 409);
-    const now = new Date();
+    const now = await writeClock(tx);
     const result = sanitizeClientResult(delivery, object(input.result), "complete");
     const kind = storedProgrammaticKind(delivery);
     assertCompletionEvidence(delivery, result);
@@ -1716,6 +1749,22 @@ async function completeProgrammaticWrite(input) {
   }, { timeout: 30_000 });
 }
 
+async function closeElapsedVerification(tx, delivery, now) {
+  const closed = await tx.automationDelivery.updateMany({
+    where: { id: delivery.id, status: delivery.status, leaseRevision: delivery.leaseRevision },
+    data: {
+      status: "FAILED", failureCode: "outcome_unresolved_do_not_retry", failureCategory: FAILURE_CATEGORIES.TERMINAL,
+      lastError: "The verification window expired without proof. Check the existing operation manually.",
+      result: { ...object(delivery.result), outcomeState: "UNRESOLVED_DO_NOT_RETRY",
+        unresolvedClosedAt: now.toISOString(), unresolvedCloseReason: "RECONCILIATION_WINDOW_EXPIRED" },
+      finishedAt: now, claimedByDeviceId: null, claimUntil: null, leaseTokenHash: null, leaseRevision: { increment: 1 }, lastCheckedAt: now,
+    },
+  });
+  if (!closed.count) throw new ProgrammaticOfWriteAuthorityError("PROGRAMMATIC_WRITE_RECONCILE_RACE", "Write state changed during verification", 409);
+  return { ok: true, reconciliationRequired: false, unresolved: true, lease: null,
+    delivery: publicDelivery(await tx.automationDelivery.findUnique({ where: { id: delivery.id } })) };
+}
+
 async function failProgrammaticWrite(input) {
   return runDbTransaction(prisma, async (tx) => {
     const delivery = await requireProgrammaticLease(input, { db: tx, allowCommittedSettlement: true, lock: true });
@@ -1740,6 +1789,10 @@ async function failProgrammaticWrite(input) {
     const reconcile = reachedWire && !idempotent;
     const now = await dbAuthorityNow({ db: tx, fallbackNow: new Date() });
     const reconciliationLease = reconcile ? mintLease(now, DEFAULT_LEASE_MS) : null;
+    if (reconciliationLease) {
+      reconciliationLease.until = boundedUntil(delivery, now, reconciliationLease.until);
+      if (reconciliationLease.until <= now) return closeElapsedVerification(tx, delivery, now);
+    }
     const nextStatus = reconcile ? "RECONCILE_REQUIRED" : (category === FAILURE_CATEGORIES.TERMINAL ? "FAILED" : "RETRY_SCHEDULED");
     if (reachedWire) await massAttempts.observeClosed(tx, delivery, { status: nextStatus, outcome: "UNKNOWN", failureCode, providerStatus: Number.isInteger(facts.httpStatus) ? facts.httpStatus : null, observedAt: now.toISOString() });
     const changed = await tx.automationDelivery.updateMany({
@@ -1783,7 +1836,7 @@ async function failProgrammaticWrite(input) {
     return {
       ok: true,
       reconciliationRequired: reconcile,
-      lease: reconciliationLease ? { token: reconciliationLease.token, revision: current.leaseRevision, until: reconciliationLease.until } : null,
+      lease: reconciliationLease ? { token: reconciliationLease.token, revision: current.leaseRevision, until: reconciliationLease.until, serverNow: now } : null,
       delivery: publicDelivery(current),
     };
   }, { timeout: 30_000 });
@@ -1832,9 +1885,9 @@ async function reconcileProgrammaticWrite(input) {
       throw new ProgrammaticOfWriteAuthorityError("PROGRAMMATIC_WRITE_NO_EFFECT_PROOF_REQUIRED", "This write kind has no authoritative negative-proof contract; keep reconciling instead of retrying", 409);
     }
     if (outcome === "WAIT_FOR_READBACK") {
-      const now = new Date();
+      const now = await writeClock(tx);
       const storedResult = object(delivery.result);
-      const startedAt = new Date(storedResult.reconciliationStartedAt || delivery.writeCommitAt || now);
+      const startedAt = verificationStart(delivery, now);
       if (Number.isFinite(startedAt.getTime()) && now.getTime() - startedAt.getTime() >= MAX_RECONCILIATION_WAIT_MS) {
         const closed = await tx.automationDelivery.updateMany({
           where: { id: delivery.id, status: "RECONCILE_REQUIRED", leaseRevision: delivery.leaseRevision, claimedByDeviceId: input.deviceId, leaseTokenHash: hashToken(input.leaseToken) },
@@ -1853,13 +1906,13 @@ async function reconcileProgrammaticWrite(input) {
         } });
         return { ok: true, reconciliationRequired: false, unresolved: true, lease: null, delivery: publicDelivery(await tx.automationDelivery.findUnique({ where: { id: delivery.id } })) };
       }
-      const renewedUntil = new Date(now.getTime() + DEFAULT_LEASE_MS);
+      const renewedUntil = boundedUntil(delivery, now, new Date(now.getTime() + DEFAULT_LEASE_MS));
       const renewed = await tx.automationDelivery.updateMany({
-        where: { id: delivery.id, status: "RECONCILE_REQUIRED", leaseRevision: delivery.leaseRevision, claimedByDeviceId: input.deviceId, leaseTokenHash: hashToken(input.leaseToken) },
+        where: { id: delivery.id, status: "RECONCILE_REQUIRED", leaseRevision: delivery.leaseRevision, claimedByDeviceId: input.deviceId, leaseTokenHash: hashToken(input.leaseToken), claimUntil: { gt: now } },
         data: {
           claimUntil: renewedUntil,
           lastCheckedAt: now,
-          result: { ...object(delivery.result), ...sanitizeClientResult(delivery, object(input.result), "reconcile"), outcomeState: "RECONCILE_REQUIRED", lastReadbackAt: now.toISOString() },
+          result: { ...object(delivery.result), ...sanitizeClientResult(delivery, object(input.result), "reconcile"), outcomeState: "RECONCILE_REQUIRED", reconciliationStartedAt: startedAt.toISOString(), lastReadbackAt: now.toISOString() },
         },
       });
       if (!renewed.count) throw new ProgrammaticOfWriteAuthorityError("PROGRAMMATIC_WRITE_RECONCILE_RACE", "Programmatic write changed while renewing reconciliation lease", 409);
@@ -1867,11 +1920,11 @@ async function reconcileProgrammaticWrite(input) {
       return {
         ok: true,
         reconciliationRequired: true,
-        lease: { token: input.leaseToken, revision: current.leaseRevision, until: renewedUntil },
+        lease: { token: input.leaseToken, revision: current.leaseRevision, until: renewedUntil, serverNow: now },
         delivery: publicDelivery(current),
       };
     }
-    const now = new Date();
+    const now = await writeClock(tx);
     const evidence = sanitizeClientResult(delivery, object(input.result), "reconcile");
     const complete = outcome === "MATCHED";
     if (complete) assertCompletionEvidence(delivery, evidence);
@@ -1919,7 +1972,7 @@ async function closeProgrammaticWriteUnresolved(input, { db = prisma } = {}) {
     if (input.expectedIdempotencyKey && delivery.idempotencyKey !== input.expectedIdempotencyKey) {
       throw new ProgrammaticOfWriteAuthorityError("PROGRAMMATIC_WRITE_IDEMPOTENCY_MISMATCH", "Programmatic write does not belong to the requested product operation", 409);
     }
-    const now = new Date();
+    const now = await writeClock(tx);
     const changed = await tx.automationDelivery.updateMany({
       where: { id: delivery.id, status: "RECONCILE_REQUIRED", leaseRevision: delivery.leaseRevision, claimedByDeviceId: input.deviceId, leaseTokenHash: hashToken(input.leaseToken) },
       data: {
@@ -1971,7 +2024,7 @@ async function resolveProgrammaticWriteUnresolvedMatched(input, { db = prisma } 
       : kind === "VAULT_CREATE_LIST" ? Boolean(clean(evidence.folderId || object(evidence.list).id, 180))
       : Boolean(clean(evidence.mediaId, 180));
     if (!valid) throw new ProgrammaticOfWriteAuthorityError("PROGRAMMATIC_WRITE_MANUAL_MATCH_EVIDENCE_REQUIRED", "A typed remote object identity is required to match the unresolved write", 400);
-    const now = new Date();
+    const now = await writeClock(tx);
     const actualMessageId = new Set(["VAULT_RELAY_SEND", "CUSTOM_RELAY_SEND"]).has(kind) ? clean(evidence.messageId, 180) : null;
     const changed = await tx.automationDelivery.updateMany({
       where: { id: delivery.id, status: "FAILED", failureCode: "outcome_unresolved_do_not_retry" },

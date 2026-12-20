@@ -238,3 +238,50 @@ test("VC-03 | a late usage page must restart, replayed facts stay inactive until
   await runDbTransaction(db,tx=>publish(tx,own,latest,["41"],true));
   assert.deepEqual(await asset(),{catalogActive:true,sentCount:1});
 });
+
+test("ML-02 | late usage, delayed metadata and command replay do not reactivate deleted IDs", async () => {
+  const own = await fixture(true);
+  const {getMediaMetadata,searchMediaLibrary,replaceUsageSources,listStorylines,deleteMediaAssets} = load("media-library-service");
+  const {executeManagementCommand} = load("management-command-service");
+  const actorMember = await db.agencyMember.findFirst({where:{agencyId:own.agencyId}});
+  const metadata = {mediaType:"photo",description:"sunrise",manualTags:["sunrise"],visibleBodyParts:[],
+    minPrice:0,idealPrice:0,accessType:"free",storylineName:"sunrise"};
+  const send = (commandId,mediaId,expected=null) => executeManagementCommand({...own,db,actorMember,userId:actorMember.userId,
+    input:{action:"media.metadata",targetId:own.creatorId,commandId,payload:{mediaId,metadata,
+      expectedAssetId:expected?.id??null,expectedUpdatedAt:expected?.updatedAt??null}}});
+  const query = () => getMediaMetadata({...own,db,mediaIds:["41","42","43"]});
+  const search = () => searchMediaLibrary({...own,db,query:"sunrise",limit:1});
+  const oldId=randomUUID();
+  await send(randomUUID(),"41");
+  const old=(await send(oldId,"42")).result.item;
+  for(let i=0;i<2;i++) await deleteMediaAssets({...own,db,mediaIds:["41","42"]});
+  await assert.rejects(send(randomUUID(),"42"),{code:"MEDIA_METADATA_VERSION_CONFLICT"});
+  assert.deepEqual((await search()).items,[]);
+  assert.deepEqual((await listStorylines({...own,db})).storylines,[]);
+  await send(randomUUID(),"43");
+  const facts=[{messageId:"1",mediaId:"42",sentCount:1,soldCount:0,notOpenedCount:1,freeCount:0,
+    revenueCents:0,uniqueBuyers:0,lastSoldAt:null}];
+  const sourceKey="late42",localRevision="r42",capturedAt="2026-10-21T10:00:00.000Z";
+  const runId = require("node:crypto").createHash("sha256").update(JSON.stringify([sourceKey,localRevision])).digest("hex");
+  await replaceUsageSources({...own,db,sources:[{protocolVersion:2,sourceKey,sourceRevision:localRevision,capturedAt,
+    coverage:{version:1,complete:true,localRevision,messageCount:1,oldestMessageAt:capturedAt,newestMessageAt:capturedAt},
+    facts,factPage:{runId,pageNumber:1,previousHash:null,pageHash:load("realtime-receipt-hash").hashCanonicalJson(facts),done:true,totalFacts:1}}]});
+  assert.equal(await db.creatorMediaAsset.count({where:{...own,mediaId:"42",catalogActive:false,sentCount:1}}),1);
+  assert.equal((await send(oldId,"42")).resultUnavailable,true);
+  assert.deepEqual((await query()).items.map(r=>r.onlyfansMediaId),["43"]);
+  assert.deepEqual((await query()).deletedMediaIds,["41","42"]);
+  // Simulate stale metadata retained in an inactive projection. The SQL count
+  // and first page must both exclude it, while a pre-scan edit is visible.
+  await db.creatorMediaAsset.updateMany({where:{...own,mediaId:"42"},data:{
+    description:"sunrise",metadataUpdatedAt:new Date("2020-01-01"),lastSeenAt:new Date("2099-01-01"),storylineName:"stale"}});
+  const visible=await search();
+  assert.equal(visible.count,1); assert.equal(visible.items[0].mediaId,"43");
+  assert.deepEqual((await listStorylines({...own,db})).storylines,[]);
+  const revision=await load("vault-deletion-authority").deletionRevision(db,own);
+  await runDbTransaction(db,tx=>publish(tx,own,revision,["42"],true));
+  const next=(await query()).items[0];
+  assert.notEqual(next.id,old.id);
+  assert.equal((await send(oldId,"42")).resultUnavailable,true);
+  await assert.rejects(send(randomUUID(),"42",old),{code:"MEDIA_METADATA_VERSION_CONFLICT"});
+  assert.equal((await send(randomUUID(),"42",next)).result.item.id,next.id);
+});

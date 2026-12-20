@@ -14,6 +14,7 @@ const {
   attachCustomManualSettlementCapability,
   recoverCustomManualPermission,
 } = require("./programmatic-of-write-authority-service");
+const { validateProof, assertFolderAtCommit, denyBeforeGrant, checkBeforeReserve } = require("./vault-folder-revision");
 const { permissionIdentity, ATTEMPT_PROTOCOL } = require("./custom-manual-attempt-service");
 
 
@@ -136,6 +137,7 @@ async function assertCustomManualDeliveryCommitCurrent({ db, delivery }) {
   if (actual > currentExpected && clean(payload.overrideReason, 500).length < 3) {
     throw fail("CUSTOM_DELIVERY_OVERRIDE_REASON_REQUIRED", "Paid Custom overcharge override requires a reason", 409);
   }
+  await assertFolderAtCommit(db, delivery, row);
   return { row, order, attemptedMediaIds, currentExpected, actualPriceCents: actual, duplicateIds };
 }
 
@@ -152,6 +154,7 @@ async function prepareCustomManualDeliveryCommit({
   currency,
   networkRequestId,
   permissionRequestId = null,
+  folderProof = null,
   overrideReason = null,
   duplicateOverride = false,
   priceMismatchOverride = false,
@@ -172,19 +175,25 @@ async function prepareCustomManualDeliveryCommit({
   }
   const requestId = clean(networkRequestId, 220);
   if (!requestId) throw fail("CUSTOM_DELIVERY_NETWORK_REQUEST_REQUIRED", "Exact Network request identity is required", 409);
-  const permission = permissionIdentity({ permissionRequestId, creatorId, dialogId, mediaIds, priceCents, networkRequestId: requestId, overrideReason, duplicateOverride, priceMismatchOverride });
+  const permission = permissionIdentity({ permissionRequestId, folderProof, creatorId, dialogId, mediaIds, priceCents, networkRequestId: requestId, overrideReason, duplicateOverride, priceMismatchOverride });
   const ops = authority || { reserveProgrammaticWrite, startProgrammaticWrite, prepareProgrammaticWrite, failProgrammaticWrite, attachCustomManualSettlementCapability, recoverCustomManualPermission };
   if (requestedAuthorityVersion === "CUSTOM_MANUAL_V2" && typeof ops.recoverCustomManualPermission === "function") {
     const recovered = await ops.recoverCustomManualPermission({ ...permission, agencyId, creatorId, userId: actorUserId, memberId: actorMemberId, accessEpoch: epoch, deviceId: boundDeviceId });
     if (recovered) return recovered;
   }
 
+  if (requestedAuthorityVersion !== "CUSTOM_MANUAL_V2" || !folderProof) {
+    throw fail("CUSTOM_DELIVERY_CLIENT_UPGRADE_REQUIRED", "Обновите Desktop для подтверждения состава папки перед отправкой Custom.");
+  }
+  const binding = { ...permission, agencyId, creatorId, actorUserId, deviceId: boundDeviceId };
+  const deny = reason => denyBeforeGrant(client, binding, reason);
+
   // Product exact read is intentionally repeated here after the user has made
   // any price/duplicate override decision. The generic commit authority repeats
   // the business validation once more under its global commit fence.
   const preflight = await preflightCustomManualSend({ agencyId, member, creatorId, dialogId, mediaIds, db: client });
   if (!preflight.matched || !preflight.allow || !preflight.item) {
-    throw fail(preflight.code || "CUSTOM_DELIVERY_NOT_READY", preflight.error || "Custom is no longer ready for manual delivery", 409);
+    return deny("FOLDER_CHANGED");
   }
   const item = preflight.item;
   const payload = commitPayloadFromPreflight({
@@ -200,7 +209,14 @@ async function prepareCustomManualDeliveryCommit({
   });
   const key = `custom-manual:${payload.customOrderId}:${payload.submissionId}:${payload.deliveryPhase}`;
   const fingerprint = payloadFingerprint(payload);
-  if (requestedAuthorityVersion === "CUSTOM_MANUAL_V2") Object.assign(payload, permission);
+  Object.assign(payload, permission);
+  try {
+    payload.folderProof = validateProof(folderProof, item, payload.attemptedMediaIds);
+    await checkBeforeReserve(client, binding, payload.folderProof);
+  } catch (error) {
+    if (error?.deniedBeforeGrant || error?.code !== "CUSTOM_DELIVERY_FOLDER_CONFLICT") throw error;
+    return deny(error.reason);
+  }
 
   let reserved = null;
   let lease = null;
@@ -314,6 +330,10 @@ async function prepareCustomManualDeliveryCommit({
           retryAfterMs: 5_000,
         });
       } catch { /* lease may already have changed; no commit permit means expiry remains safe */ }
+    }
+    if (!commitPrepared && (code === "CUSTOM_DELIVERY_FOLDER_CONFLICT" ||
+        ["CUSTOM_DELIVERY_NOT_READY", "CUSTOM_DELIVERY_STALE_MEDIA"].includes(code))) {
+      return deny(error.reason || "FOLDER_CHANGED");
     }
     throw error;
   }

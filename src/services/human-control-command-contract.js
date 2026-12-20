@@ -87,7 +87,11 @@ const payloads = {
   "media.folder": z
     .object({ mediaIds: z.array(id).min(1).max(5000), folderId: id, action: z.enum(["add", "remove"]) })
     .strict(),
-  "media.delete": z.object({ mediaIds: z.array(id).min(1).max(5000) }).strict(),
+  "media.delete": z.object({
+    mediaIds: z.array(id).min(1).max(5000),
+    deleteFence: z.string().regex(/^[0-9a-f]{64}$/).optional(),
+    batchId: z.string().uuid().optional(),
+  }).strict().refine(p => Boolean(p.batchId) === Boolean(p.deleteFence), "Incomplete media delete binding"),
   "custom.update": z.object({ orderId: id, expectedUpdatedAt: stamp, patch: orderPatch }).strict(),
   "custom.continueInstruction": z.object({ orderId: id, sourceIntentId: id,
     expectedSourceSnapshotHash: z.string().regex(/^[a-f0-9]{64}$/), expectedOrderUpdatedAt: stamp,

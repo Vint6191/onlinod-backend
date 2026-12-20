@@ -108,6 +108,12 @@ const load = file => require(path.join(root, file));
       await assert.rejects(service.getMediaSalesSummary({...scope,agencyId:'wrong-agency'}),{code:'CREATOR_NOT_FOUND'});
     });
     const unsorted=load('src/services/vault-unsorted-service'), directory=load('src/services/vault-directory-service');
+    await check('VC-04 excludes a file with a folder link even when its sorting status is stale',async()=>{
+      // The search fixture above sets folderIds directly, leaving the original UNSORTED status.
+      const page=await unsorted.listVaultUnsortedMedia({...scope,offset:1000001});
+      assert.equal(page.itemsCount,100003);assert.equal(page.total,100002);assert.equal(page.offset,1000001);
+      await db.creatorMediaAsset.update({where:{id:'asset-2'},data:{folderIds:[]}});
+    });
     await check('unsorted preserves deep offsets and counts the complete catalog',async()=>{
       const r=await unsorted.listVaultUnsortedMedia({...scope,offset:1000001});assert.equal(r.offset,1000001);assert.equal(r.total,100003);assert.equal(r.hasMore,false);
     });

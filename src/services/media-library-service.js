@@ -11,6 +11,8 @@ const { unresolvedPipelineSubmissionWhere } = require("./custom-content-pipeline
 const { resolveCustomMediaProvenance } = require("./custom-media-provenance-authority-service");
 const { publishMediaResult } = require("./media-entity-change-service");
 const { normalizeUsageFactSource, mergeUsageFactSourceTx } = require("./media-usage-fact-service");
+const { lockCatalog } = require("./vault-catalog-authority");
+const { recordDeletion, touchCatalogWriter } = require("./vault-deletion-authority");
 const { currentCommitContext } = require("./db-commit-kernel");
 
 const MAX_MEDIA_IDS = 5000;
@@ -166,22 +168,37 @@ function normalizeMetadata(value) {
   };
 }
 
+// The deletion ledger outlives the asset. A new *active* incarnation is
+// visible; replaying usage alone may create an inactive placeholder, which
+// must not reappear as a metadata document or a hit in text/tag search.
+async function inactiveDeletedIds(tx, agencyId, creatorId, requested = null) {
+  const rows = await tx.$queryRawUnsafe(`SELECT d."mediaId"
+    FROM "VaultAssetDeletion" d
+    LEFT JOIN "CreatorMediaAsset" a ON a."agencyId"=d."agencyId" AND a."creatorId"=d."creatorId" AND a."mediaId"=d."mediaId"
+    WHERE d."agencyId"=$1::text AND d."creatorId"=$2::text AND a."catalogActive" IS NOT TRUE
+      AND ${requested ? 'd."mediaId"=ANY($3::text[])' : 'a."metadataUpdatedAt" IS NOT NULL'}`,
+    agencyId, creatorId, ...(requested ? [requested] : []));
+  return new Set(rows.map(row => row.mediaId));
+}
+
 async function getMediaMetadata({ agencyId, creatorId, mediaIds, db = prisma }) {
-  const id = await requireCreator(db, agencyId, creatorId);
   const ids = cleanMediaIds(mediaIds);
-  if (!ids.length) return { ok: true, creatorId: id, items: [] };
-  const assets = await db.creatorMediaAsset.findMany({
-    // Reads include inactive placeholders too: metadata is durable independently
-    // of whether the canonical Messages catalog has activated this media yet.
-    where: { agencyId, creatorId: id, mediaId: { in: ids } },
-    take: ids.length,
+  return readMediaSnapshot(db, async tx => {
+    const id = await requireCreator(tx, agencyId, creatorId);
+    if (!ids.length) return { ok: true, creatorId: id, items: [], deletedMediaIds: [] };
+    const deleted = await inactiveDeletedIds(tx, agencyId, id, ids);
+    const visible = ids.filter(mediaId => !deleted.has(mediaId));
+    const assets = visible.length ? await tx.creatorMediaAsset.findMany({
+      where: { agencyId, creatorId: id, mediaId: { in: visible } },
+      take: visible.length,
+    }) : [];
+    const byId = new Map(assets.map(asset => [String(asset.mediaId), asset]));
+    return {
+      ok: true, creatorId: id,
+      items: visible.map(mediaId => byId.get(mediaId)).filter(Boolean).map(assetToMetadata),
+      deletedMediaIds: ids.filter(mediaId => deleted.has(mediaId)),
+    };
   });
-  const byId = new Map(assets.map((asset) => [String(asset.mediaId), asset]));
-  return {
-    ok: true,
-    creatorId: id,
-    items: ids.map((mediaId) => byId.get(mediaId)).filter(Boolean).map(assetToMetadata),
-  };
 }
 
 function searchTagCandidates(value) {
@@ -262,9 +279,16 @@ async function searchMediaLibrary({
     }
   }
 
-  const where = { AND: and };
-  const { rows: assets, count } = await readMediaPage(db, {
-    where, orderBy: [{ lastSeenAt: "desc" }, { mediaId: "desc" }], offset: skip, limit: take,
+  const { rows: assets, count } = await readMediaSnapshot(db, async tx => {
+    // Only inactive *metadata-bearing* rows can affect this search. Do not
+    // load the entire deletion history or filter a page after LIMIT.
+    if (!catalogOnly) {
+      const deleted = await inactiveDeletedIds(tx, agencyId, id);
+      if (deleted.size) and.push({ mediaId: { notIn: [...deleted] } });
+    }
+    return readMediaPage(tx, {
+      where: { AND: and }, orderBy: [{ lastSeenAt: "desc" }, { mediaId: "desc" }], offset: skip, limit: take,
+    });
   });
   const items = assets.map(assetToSearchItem);
   return {
@@ -278,7 +302,7 @@ async function searchMediaLibrary({
   };
 }
 
-async function upsertMediaMetadata({ agencyId, creatorId, mediaId, input, userId = null, db = prisma }) {
+async function upsertMediaMetadata({ agencyId, creatorId, mediaId, input, expectedAssetId = null, userId = null, db = prisma }) {
   const id = await requireCreator(db, agencyId, creatorId);
   const cleanMediaId = clean(mediaId, 240);
   if (!cleanMediaId) {
@@ -291,9 +315,21 @@ async function upsertMediaMetadata({ agencyId, creatorId, mediaId, input, userId
   // even when the Messages catalog has not discovered this media yet, but keep a
   // newly-created row inactive. The normal catalog scanner later reuses the same
   // (creatorId, mediaId) row, sets catalogActive=true and preserves metadata.
-  const now = new Date();
   const metadata = normalizeMetadata(input);
   return runDbTransaction(db, async (tx) => {
+    await lockCatalog(tx, { agencyId, creatorId: id });
+    await touchCatalogWriter(tx, { agencyId, creatorId: id });
+    // After a delete, only an edit tied to the exact rediscovered asset is
+    // admissible. A legacy PUT has no incarnation proof.
+    const [check] = await tx.$queryRawUnsafe(`SELECT clock_timestamp() AS now, EXISTS(
+      SELECT 1 FROM "VaultAssetDeletion" d
+      WHERE d."agencyId"=$1::text AND d."creatorId"=$2::text AND d."mediaId"=$3::text
+        AND NOT EXISTS (SELECT 1 FROM "CreatorMediaAsset" a
+          WHERE a."agencyId"=d."agencyId" AND a."creatorId"=d."creatorId" AND a."mediaId"=d."mediaId"
+            AND a.id=$4::text AND a."catalogActive")) AS blocked`, agencyId, id, cleanMediaId, expectedAssetId);
+    if (check.blocked) throw Object.assign(new Error("Media was deleted; reload before editing"),
+      { code: "MEDIA_METADATA_VERSION_CONFLICT", status: 409 });
+    const now = check.now;
     const asset = await tx.creatorMediaAsset.upsert({
       where: { creatorId_mediaId: { creatorId: id, mediaId: cleanMediaId } },
       create: {
@@ -364,6 +400,7 @@ async function listStorylines({ agencyId, creatorId, db = prisma }) {
 
 async function lockMediaLibraryUsageTx(db, agencyId, creatorId) {
   await lockDbAdvisoryXact({ db, key: `media_library_usage:${agencyId}:${creatorId}` });
+  await touchCatalogWriter(db, { agencyId, creatorId });
 }
 
 async function replaceUsageSourceTx(tx, { agencyId, creatorId, source }) {
@@ -457,6 +494,8 @@ async function mutateFolderMembership({ agencyId, creatorId, mediaIds, folderId,
   if (!ids.length || !cleanFolderId) return { ok: true, creatorId: id, updated: 0 };
   let updated = 0;
   await runDbTransaction(db, async (tx) => {
+    await lockCatalog(tx, { agencyId, creatorId: id });
+    await touchCatalogWriter(tx, { agencyId, creatorId: id });
     if (normalizedAction === "remove") {
       const ownership = await liveCustomOwnershipByMedia({ agencyId, creatorId: id, mediaIds: ids, db: tx });
       const blockedMediaIds = ids.filter((mediaId) => {
@@ -474,11 +513,11 @@ async function mutateFolderMembership({ agencyId, creatorId, mediaIds, folderId,
     }
     for (const mediaId of [...ids].sort()) await lockDbAdvisoryXact({ db: tx,
       key: JSON.stringify(["vault-folder", agencyId, id, mediaId, cleanFolderId]) });
-    const managed = await tx.$queryRawUnsafe('SELECT 1 FROM "VaultFolderPair" WHERE "agencyId"=$1 AND "creatorId"=$2 AND "folderId"=$3 AND "mediaId"=ANY($4::text[]) LIMIT 1', agencyId, id, cleanFolderId, ids);
+    const managed = await tx.$queryRawUnsafe('SELECT 1 FROM "VaultFolderPair" WHERE "agencyId"=$1 AND "creatorId"=$2 AND "folderId"=$3 AND "mediaId"=ANY($4::text[]) UNION ALL SELECT 1 FROM "VaultAssetDeletion" WHERE "agencyId"=$1 AND "creatorId"=$2 AND "mediaId"=ANY($4::text[]) LIMIT 1', agencyId, id, cleanFolderId, ids);
     if (managed.length) throw Object.assign(new Error("Managed Vault membership requires its original pair receipt"), { code: "VAULT_PAIR_AUTHORITY_REQUIRED", status: 409 });
     const assets = await tx.creatorMediaAsset.findMany({
       where: { agencyId, creatorId: id, catalogActive: true, mediaId: { in: ids } },
-      select: { id: true, mediaId: true, source: true, customSubmissionId: true, folderIds: true },
+      select: { id: true, mediaId: true, source: true, customSubmissionId: true, folderIds: true, folderMembershipKnown: true },
       take: ids.length,
     });
     const changes = [];
@@ -490,7 +529,8 @@ async function mutateFolderMembership({ agencyId, creatorId, mediaIds, folderId,
       if (JSON.stringify(next) === JSON.stringify(asset.folderIds)) continue;
       await tx.creatorMediaAsset.update({
         where: { id: asset.id },
-        data: { folderIds: next, sortingStatus: next.length ? "SORTED" : "UNSORTED" },
+        data: { folderIds: next, ...(next.length ? { folderMembershipKnown: true } : {}),
+          sortingStatus: next.length ? "SORTED" : asset.folderMembershipKnown === false ? "UNKNOWN" : "UNSORTED" },
       });
       changes.push({ mediaId: asset.mediaId, folderIds: next });
       updated += 1;
@@ -500,28 +540,55 @@ async function mutateFolderMembership({ agencyId, creatorId, mediaIds, folderId,
   return { ok: true, creatorId: id, updated };
 }
 
-async function deleteMediaAssets({ agencyId, creatorId, mediaIds, db = prisma }) {
+async function readDeleteFence(db, { agencyId, creatorId, ids, cleanup = false }) {
+  const rows = await db.$queryRawUnsafe(`SELECT input.id, a.id AS asset, a."catalogActive" AS active,
+      COALESCE(d.revision,0)::text AS revision FROM unnest($3::text[]) AS input(id)
+      LEFT JOIN "CreatorMediaAsset" a ON a."agencyId"=$1::text AND a."creatorId"=$2::text AND a."mediaId"=input.id
+      LEFT JOIN "VaultAssetDeletion" d ON d."agencyId"=$1::text AND d."creatorId"=$2::text AND d."mediaId"=input.id
+      ORDER BY input.id COLLATE "C"`, agencyId, creatorId, ids);
+  const batch = rows.filter(row => !cleanup || !row.active).map(row => [row.id, row.asset, row.active, row.revision]);
+  return {
+    deleteFence: crypto.createHash("sha256").update(JSON.stringify([agencyId, creatorId, batch])).digest("hex"),
+    protectedIds: cleanup ? rows.filter(row => row.active).map(row => row.id) : [],
+  };
+}
+
+async function deleteMediaAssets({ agencyId, creatorId, mediaIds, deleteFence, db = prisma }) {
   const id = await requireCreator(db, agencyId, creatorId);
   const ids = cleanMediaIds(mediaIds, 10000);
   if (!ids.length) return { ok: true, creatorId: id, deleted: 0 };
   const mutate = async (tx) => {
+    const scope = { agencyId, creatorId: id };
+    await lockCatalog(tx, scope);
     await lockMediaLibraryUsageTx(tx, agencyId, id);
-    const ownership = await liveCustomOwnershipByMedia({ agencyId, creatorId: id, mediaIds: ids, db: tx });
-    const blockedMediaIds = ids.filter((mediaId) => (ownership.get(mediaId) || []).length > 0);
+    // A historical command is read from its receipt before reaching this path.
+    // A first (possibly delayed) delivery may affect only the observed instance.
+    if (deleteFence !== undefined) {
+      await touchCatalogWriter(tx, scope);
+      const observed = await readDeleteFence(tx, { ...scope, ids });
+      if (deleteFence !== observed.deleteFence) throw Object.assign(
+        new Error("Media changed after the hide was prepared. Refresh the library."), {
+          code: "MEDIA_DELETE_GENERATION_CHANGED", status: 409,
+        });
+    }
+    const blockedMediaIds = [];
+    for (let start = 0; start < ids.length; start += MAX_MEDIA_IDS) {
+      const mediaIds = ids.slice(start, start + MAX_MEDIA_IDS);
+      const ownership = await liveCustomOwnershipByMedia({ ...scope, mediaIds, db: tx });
+      blockedMediaIds.push(...mediaIds.filter(mediaId => ownership.get(mediaId)?.length));
+    }
     if (blockedMediaIds.length) {
       const error = Object.assign(new Error("Live Custom pipeline media cannot be deleted from Media Library"), {
         code: "MEDIA_LIBRARY_CUSTOM_PIPELINE_OWNED", status: 409, mediaIds: blockedMediaIds,
       });
       throw error;
     }
-    const deleted = await tx.creatorMediaAsset.deleteMany({ where: { agencyId, creatorId: id, mediaId: { in: ids } } });
-    if (deleted.count) {
-      // This is the explicit, protected deletion owner. Absence in a Desktop
-      // usage page never removes facts; an accepted asset deletion does.
-      await tx.creatorMediaUsageFact.deleteMany({ where: { agencyId, creatorId: id, mediaId: { in: ids } } });
-      await publishMediaResult({ db: tx, agencyId, creatorId: id, kind: "ASSETS_DELETED",
-        state: { commit: currentCommitContext().rootId, mediaIds: ids, count: deleted.count } });
-    }
+    await recordDeletion(tx, scope, ids);
+    const where = { ...scope, mediaId: { in: ids } };
+    const deleted = await tx.creatorMediaAsset.deleteMany({ where });
+    await tx.creatorMediaUsageFact.deleteMany({ where });
+    await publishMediaResult({ db: tx, ...scope, kind: "ASSETS_DELETED",
+      state: { commit: currentCommitContext().rootId, mediaIds: ids, count: deleted.count } });
     return { ok: true, creatorId: id, deleted: deleted.count };
   };
   return runDbTransaction(db, mutate);
@@ -641,6 +708,7 @@ module.exports = {
   replaceUsageSources,
   mutateFolderMembership,
   deleteMediaAssets,
+  readDeleteFence,
   getMediaSalesSummary,
   listMediaSalesAssets,
 };

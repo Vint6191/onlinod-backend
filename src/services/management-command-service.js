@@ -308,6 +308,10 @@ async function executeManagementCommand({ db, agencyId, userId, actorMember, dev
       } catch (error) {
         // A definitive business refusal is meaningful only after checking the
         // receipt for this principal and command. Never infer it from HTTP alone.
+        if (c.action === "media.delete" && c.payload.deleteFence && error?.status === 409 &&
+            ["MEDIA_DELETE_GENERATION_CHANGED", "MEDIA_LIBRARY_CUSTOM_PIPELINE_OWNED"].includes(error.code)) {
+          error.finalAutomationCommandId = c.commandId;
+        }
         if (c.action === "operation.control" && (error?.code === "OPERATION_VERSION_CONFLICT" ||
             (c.payload.family === "vault" && ["VAULT_CATALOG_STAGING_INCOMPLETE", "VAULT_CATALOG_PAUSED", "VAULT_CATALOG_OWNER_CONFLICT", "VAULT_UNSORTED_JOB_NOT_ACTIVE"].includes(error?.code)) ||
             ["automation_delivery", "automation_candidate", "automation_plan"].includes(c.payload.family))

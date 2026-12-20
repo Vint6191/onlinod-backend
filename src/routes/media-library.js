@@ -236,6 +236,14 @@ function pairRoute(suffix, schema, operation) {
   });
 }
 pairRoute("snapshot", pairSnapshot, pairAuthority.snapshotFolderPairs);
+pairRoute("delivery-refresh", pairBase.omit({submissionId:true}).extend({
+  folderId:pairId, mediaIds:z.array(pairId).min(1).max(5000),
+  proof:z.object({
+    generation:pairId, revision:z.string().regex(/^(0|[1-9]\d{0,18})$/),
+    challenge:z.string().length(64), signature:z.string().regex(/^[a-f0-9]{64}$/),
+    count:z.number().int().positive().safe(),
+  }).strict().optional(),
+}).strict(),pairAuthority.refreshDeliveryFolder);
 pairRoute("prepare", pairPrepare, pairAuthority.prepareFolderIntent);
 pairRoute("settle", pairSettle, pairAuthority.settleFolderIntent);
 pairRoute("resolution-fence", pairResolutionIdentity.extend({ readbackVersion: z.literal(READBACK_VERSION).optional() }).strict(), pairAuthority.fenceFolderReadback);

@@ -67,13 +67,17 @@ const {
   searchTelegramInboundReviewCandidates,
   resolveTelegramInboundReview,
 } = require("../services/telegram-inbound-authority-service");
-const { requireProductDevice, requireProductPermission, currentAccessEpoch } = require("../middleware/product-access");
+const { requireProductDevice, requireProductCreator, requireProductPermission, currentAccessEpoch } = require("../middleware/product-access");
 
 const router = express.Router();
 function bool(value) { return value === true || value === "1" || String(value || "").toLowerCase() === "true"; }
 function sendError(res, err, fallbackCode) {
   const status = Number(err?.status);
   return res.status(Number.isFinite(status) && status >= 400 && status < 600 ? status : 500).json({ ok: false, code: err?.code || fallbackCode, error: err?.message || "Request failed",
+    ...(err?.code === "CUSTOM_DELIVERY_FOLDER_CONFLICT" && err.deniedBeforeGrant === true && {
+      deniedBeforeGrant: true, permissionRequestId: err.permissionRequestId, reason: err.reason,
+      meta: { deniedBeforeGrant: true, permissionRequestId: err.permissionRequestId, reason: err.reason },
+    }),
     ...(err?.code === "TELEGRAM_SEND_PAUSED" && { meta: { sendPause: err.meta.sendPause } }) });
 }
 
@@ -454,6 +458,19 @@ router.post("/ready-deliveries/programmatic-media-preflight", async (req, res) =
   } catch (err) { return sendError(res, err, "CUSTOM_PROGRAMMATIC_MEDIA_PREFLIGHT_FAILED"); }
 });
 
+router.post("/ready-deliveries/folder-state", async (req, res) => {
+  try {
+    requireProductDevice(req, req.body?.deviceId);
+    // All also backs the ordinary Vault picker. Its read scope is the
+    // existing Vault creator access. A physical Custom still needs chats.reply.
+    if (req.body?.folderId !== "all") await requireProductPermission(req, "chats.reply", { db: prisma });
+    const creator = await requireProductCreator(req, req.body?.creatorId, { db: prisma });
+    return res.json(await require("../services/vault-folder-revision").readFolderState(prisma, {
+      agencyId: req.auth.agencyId, creatorId: creator.id, folderId: req.body?.folderId, mediaIds: req.body?.mediaIds,
+    }));
+  } catch (err) { return sendError(res, err, "CUSTOM_DELIVERY_FOLDER_STATE_FAILED"); }
+});
+
 router.post("/ready-deliveries/commit", async (req, res) => {
   try {
     const deviceId = requireProductDevice(req, req.body?.deviceId);
@@ -470,6 +487,7 @@ router.post("/ready-deliveries/commit", async (req, res) => {
       currency: req.body?.currency,
       networkRequestId: req.body?.networkRequestId,
       permissionRequestId: req.body?.permissionRequestId,
+      folderProof: req.body?.folderProof,
       overrideReason: req.body?.overrideReason,
       duplicateOverride: bool(req.body?.duplicateOverride),
       priceMismatchOverride: bool(req.body?.priceMismatchOverride),
@@ -494,8 +512,10 @@ router.post("/ready-deliveries/preflight", async (req, res) => {
     // an allow=true Custom preflight from a backend that now requires a durable
     // server-visible physical-send commit permit.
     const authorityVersion = String(req.body?.commitAuthorityVersion || "");
-    if (result?.matched && !["CUSTOM_MANUAL_V1", "CUSTOM_MANUAL_V2"].includes(authorityVersion)) {
-      return res.status(409).json({ ok: false, matched: true, allow: false, code: "CUSTOM_DELIVERY_CLIENT_UPGRADE_REQUIRED", error: "This backend requires a supported CUSTOM_MANUAL physical-send commit authority" });
+    // CUSTOM_MANUAL_V1 classification is still useful for ordinary media.
+    // Neither a V1 fallback nor an old V2 client may create a new pending grant.
+    if (result?.matched && (authorityVersion !== "CUSTOM_MANUAL_V2" || req.body?.folderProofVersion !== 1)) {
+      return res.status(409).json({ ok: false, matched: true, allow: false, code: "CUSTOM_DELIVERY_CLIENT_UPGRADE_REQUIRED", error: "Обновите Desktop для подтверждения состава папки перед отправкой Custom." });
     }
     return res.json(result);
   } catch (err) { return sendError(res, err, "CUSTOM_DELIVERY_PREFLIGHT_FAILED"); }

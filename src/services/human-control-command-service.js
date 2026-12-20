@@ -207,7 +207,7 @@ async function apply(tx, agencyId, userId, member, c, context, deviceId) {
       userId,
       db: tx,
     });
-    return { ...value, humanReference: {} };
+    return { ...value, humanReference: { assetId: value.item.id } };
   }
   if (c.action === "media.folder" || c.action === "media.delete") {
     value = await (c.action === "media.folder" ? media.mutateFolderMembership : media.deleteMediaAssets)({
@@ -362,10 +362,12 @@ async function current(tx, agencyId, member, c, ref) {
       : null;
   }
   if (c.action === "media.metadata") {
-    const row = await tx.creatorMediaAsset.findUnique({
-      where: { creatorId_mediaId: { creatorId: c.targetId, mediaId: p.mediaId } },
-    });
-    return row ? { ok: true, creatorId: c.targetId, item: media.assetToMetadata(row) } : null;
+    const { items } = await media.getMediaMetadata({ agencyId, creatorId:c.targetId, mediaIds:[p.mediaId], db:tx });
+    const item = items[0];
+    const assetId = ref.humanReference?.assetId || p.expectedAssetId;
+    // Older first edits may have no stored asset ID. The existing receipt
+    // digest still checks the entire projected item (including its ID).
+    return item && (!assetId || assetId === item.id) ? { ok: true, creatorId: c.targetId, item } : null;
   }
   if (c.action === "custom.update")
     return custom.getCustomOrder({

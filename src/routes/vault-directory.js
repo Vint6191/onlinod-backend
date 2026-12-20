@@ -31,6 +31,8 @@ const unsortedStartSchema = z.object({
   priority: z.number().int().min(0).max(200).optional(),
 });
 const unsortedListSchema = z.object({
+  readVersion: z.union([z.literal(1), z.literal(2)]).default(1),
+  cursor: z.string().min(1).max(4096).nullable().optional(),
   offset: z.number().int().min(0).max(MAX_MEDIA_OFFSET).optional(),
   limit: z.number().int().min(1).max(100).optional(),
   type: z.enum(["photo", "video", "audio", "gif", "unknown"]).optional().nullable(),
@@ -172,6 +174,8 @@ router.post("/:creatorId/protection-check", async (req, res) => {
       creatorId: req.params.creatorId,
       mediaIds: req.body?.mediaIds || [],
       operation: req.body?.operation || null,
+      withDeleteFence: req.body?.withDeleteFence === true,
+      cleanup: req.body?.cleanup === true,
       folderId: req.body?.folderId || null,
       includePipeline: req.body?.includePipeline !== false,
     });

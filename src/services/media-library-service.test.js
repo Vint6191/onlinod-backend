@@ -208,6 +208,12 @@ test("Media Library text search includes metadata-only placeholders before catal
     metadataUpdatedAt: new Date(), createdAt: new Date(), updatedAt: new Date(), lastSeenAt: new Date(),
   };
   const db = {
+    async $queryRawUnsafe(sql, agency, creator) {
+      assert.match(sql, /FROM "VaultAssetDeletion"/);
+      assert.equal(agency, AGENCY_ID);
+      assert.equal(creator, CREATOR_ID);
+      return [];
+    },
     creatorAccount: { async findFirst() { return { id: CREATOR_ID }; } },
     creatorMediaAsset: {
       async findMany(input) { calls.push({ kind: "findMany", input }); return [asset]; },

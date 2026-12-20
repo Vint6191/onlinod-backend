@@ -1,5 +1,5 @@
 "use strict";
-const { mediaOffset, readMediaPage } = require("./media-read-page");
+const { liveCounts, totals, readUnsortedPage } = require("./vault-unsorted-page");
 const { runDbTransaction } = require("./db-transaction-service");
 const crypto = require("node:crypto");
 const authority = require("./vault-catalog-authority");
@@ -118,13 +118,7 @@ async function loadActiveJob(db, creatorId) {
   });
 }
 async function counts(db, agencyId, creatorId) {
-  if (typeof db.$queryRawUnsafe === "function") {
-    const [row] = await db.$queryRawUnsafe(`SELECT COUNT(*)::integer AS "itemsCount",
-      COUNT(*) FILTER (WHERE "sortingStatus"='UNSORTED' AND "folderMembershipKnown" IS DISTINCT FROM false)::integer AS "unsortedCount",
-      COUNT(*) FILTER (WHERE "sortingStatus"='SORTED')::integer AS "sortedCount"
-      FROM "CreatorMediaAsset" WHERE "agencyId"=$1::text AND "creatorId"=$2::text AND "catalogActive"`,agencyId,creatorId);
-    return row;
-  }
+  if (typeof db.$queryRawUnsafe === "function") return liveCounts(db, agencyId, creatorId);
   const [itemsCount, unsortedCount, sortedCount] = await Promise.all([
     db.creatorMediaAsset.count({ where: { agencyId, creatorId, catalogActive: true } }),
     db.creatorMediaAsset.count({ where: { agencyId, creatorId, catalogActive: true, sortingStatus: "UNSORTED",
@@ -196,10 +190,7 @@ async function updateRunningSnapshotProgress(db, {
     const recountPublishedCatalog = normalizedMode === "incremental";
     const countCte = recountPublishedCatalog ? `
       WITH catalog_counts AS (
-        SELECT
-          COUNT(*)::integer AS "itemsCount",
-          COUNT(*) FILTER (WHERE "sortingStatus" = 'UNSORTED' AND "folderMembershipKnown" IS DISTINCT FROM false)::integer AS "unsortedCount",
-          COUNT(*) FILTER (WHERE "sortingStatus" = 'SORTED')::integer AS "sortedCount"
+        SELECT ${totals}
         FROM "CreatorMediaAsset"
         WHERE "agencyId" = $1
           AND "creatorId" = $2
@@ -394,6 +385,7 @@ async function readCatalog(db, { agencyId, creatorId }) {
   const final = identity.status === "ACTIVE" && !activeJob ? await authority.catalogIdentity(db, key) : identity;
   // The owner stays ACTIVE until the catalog lifecycle advances. Never
   // persist the read projection or use it as a catalog decision revision.
+  if (state.snapshot) Object.assign(state.snapshot, await liveCounts(db, agencyId, creatorId, true));
   if (state.activeJob && state.snapshot) state.snapshot.scan.status = state.activeJob.status;
   state.catalogStatus = final.status;
   state.operationRevision = require("./operational-command-service").operationViewRevision("vault", creatorId, final);
@@ -414,16 +406,12 @@ async function getVaultUnsortedState({ agencyId, creatorId, db = prisma }) {
   return withCatalog(db, area, tx => readCatalog(tx, area));
 }
 
-async function listVaultUnsortedMedia({ agencyId, creatorId, offset = 0, limit = 40, type = null, db = prisma }) {
-  const safeOffset = mediaOffset(offset);
-  const safeLimit = integer(limit, 40, 1, 100);
-  const mediaType = ["photo", "video", "audio", "gif", "unknown"].includes(clean(type, 20).toLowerCase())
-    ? clean(type, 20).toLowerCase()
-    : null;
-  const where = { agencyId, creatorId, catalogActive: true, sortingStatus: "UNSORTED",
-    OR: [{ folderMembershipKnown: true }, { folderMembershipKnown: null }], ...(mediaType ? { mediaType } : {}) };
-  const { rows, count: total } = await readMediaPage(db, {
-    where, orderBy: [{ lastSeenAt: "desc" }, { mediaId: "desc" }], offset: safeOffset, limit: safeLimit,
+async function listVaultUnsortedMedia({ agencyId, creatorId, offset, limit = 40, type = null,
+  readVersion = 1, cursor, db = prisma }) {
+  const allowed = ["photo", "video", "audio", "gif", "unknown"];
+  const mediaType = allowed.includes(clean(type, 20).toLowerCase()) ? clean(type, 20).toLowerCase() : null;
+  const { rows, ...page } = await readUnsortedPage(db, {
+    agencyId, creatorId, offset, mediaType, limit: integer(limit, 40, 1, 100), readVersion, cursor,
   });
   const items = rows.map((row) => ({
     id: row.mediaId,
@@ -441,10 +429,7 @@ async function listVaultUnsortedMedia({ agencyId, creatorId, offset = 0, limit =
     ok: true,
     creatorId,
     media: items,
-    total,
-    offset: safeOffset,
-    nextOffset: safeOffset + items.length,
-    hasMore: safeOffset + items.length < total,
+    ...page,
   };
 }
 

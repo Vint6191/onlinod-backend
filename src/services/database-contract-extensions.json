@@ -1,5 +1,5 @@
 {
-  "version": "nod_current_v65_vault_catalog_fence",
+  "version": "nod_current_v66_vault_folder_revision",
   "migrations": [
     {
       "migration": "20261014000000_notification_source_ledger",
@@ -296,6 +296,10 @@
     {
       "migration": "20261216010000_vault_catalog_commit_fence",
       "checksum": "d0b518ed4c913ce3dc2ec73fcb71324eb9feb1d070c8a49bc458d8dc6e36826f"
+    },
+    {
+      "migration": "20261220000000_vault_folder_revision",
+      "checksum": "5a456571f7b3b29bfc6140c0e825d622a73f1ea320093f94cc626215574c780c"
     }
   ],
   "extension": {
@@ -590,6 +594,14 @@
       },
       {
         "name": "VaultCatalogCommitFence",
+        "persistence": "p"
+      },
+      {
+        "name": "CustomFolderDecision",
+        "persistence": "p"
+      },
+      {
+        "name": "VaultFolderRevision",
         "persistence": "p"
       }
     ],
@@ -6537,6 +6549,110 @@
         "udt_name": "int8",
         "is_nullable": "NO",
         "column_default": "1"
+      },
+      {
+        "table": "CustomFolderDecision",
+        "name": "agencyId",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "CustomFolderDecision",
+        "name": "deviceId",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "CustomFolderDecision",
+        "name": "permissionRequestId",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "CustomFolderDecision",
+        "name": "creatorId",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "CustomFolderDecision",
+        "name": "actorUserId",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "CustomFolderDecision",
+        "name": "requestDigest",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "CustomFolderDecision",
+        "name": "denialReason",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "YES",
+        "column_default": null
+      },
+      {
+        "table": "CustomFolderDecision",
+        "name": "decidedAt",
+        "data_type": "timestamp without time zone",
+        "udt_name": "timestamp",
+        "is_nullable": "NO",
+        "column_default": "(clock_timestamp() AT TIME ZONE 'UTC'::text)"
+      },
+      {
+        "table": "VaultFolderRevision",
+        "name": "agencyId",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "VaultFolderRevision",
+        "name": "creatorId",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "VaultFolderRevision",
+        "name": "folderId",
+        "data_type": "text",
+        "udt_name": "text",
+        "is_nullable": "NO",
+        "column_default": null
+      },
+      {
+        "table": "VaultFolderRevision",
+        "name": "revision",
+        "data_type": "bigint",
+        "udt_name": "int8",
+        "is_nullable": "NO",
+        "column_default": "0"
+      },
+      {
+        "table": "VaultFolderRevision",
+        "name": "updatedAt",
+        "data_type": "timestamp without time zone",
+        "udt_name": "timestamp",
+        "is_nullable": "NO",
+        "column_default": "(clock_timestamp() AT TIME ZONE 'UTC'::text)"
       }
     ],
     "enums": [],
@@ -6821,6 +6937,26 @@
         "name": "phase3_member_has_broad_creator_access",
         "args": "p_role text, p_role_key text, p_scope jsonb",
         "hash": "efcd7ac9addc92114231ab0acbb0750a000d745959c5192575b8668669a254ff"
+      },
+      {
+        "name": "nod_vault_assets_added_removed",
+        "args": "",
+        "hash": "dd32001620f5ba228dca928410e1a58d0d346dcd309d8ef611fcd7f949cd2b2d"
+      },
+      {
+        "name": "nod_vault_assets_changed",
+        "args": "",
+        "hash": "a7ff2556d5704babb9dfce6b48a6ef7224bbb282e089aa1b62a95bf8954eb4cb"
+      },
+      {
+        "name": "nod_vault_bump_folder",
+        "args": "a text, c text, f text",
+        "hash": "302290e9f0f2f7d062a78b49a890dcb665bdc51d772ad461ab87544f9b03d8d6"
+      },
+      {
+        "name": "nod_vault_pair_changed",
+        "args": "",
+        "hash": "07c3cf65281f31ccc74b74b45f0741da1232e66c4b6ad3f497d724310593d866"
       }
     ],
     "triggers": [
@@ -7527,6 +7663,54 @@
         "definition": "CREATE TRIGGER \"AgencyMember_explicit_creator_scope\" BEFORE INSERT OR UPDATE OF \"assignedCreators\" ON public.\"AgencyMember\" FOR EACH ROW EXECUTE FUNCTION onlinod_fence_member_creator_scope()",
         "args": "",
         "function": "onlinod_fence_member_creator_scope"
+      },
+      {
+        "table": "CreatorMediaAsset",
+        "name": "nod_vault_asset_delete",
+        "type": 8,
+        "definition": "CREATE TRIGGER nod_vault_asset_delete AFTER DELETE ON public.\"CreatorMediaAsset\" REFERENCING OLD TABLE AS changed_rows FOR EACH STATEMENT EXECUTE FUNCTION nod_vault_assets_added_removed()",
+        "args": "",
+        "function": "nod_vault_assets_added_removed"
+      },
+      {
+        "table": "CreatorMediaAsset",
+        "name": "nod_vault_asset_insert",
+        "type": 4,
+        "definition": "CREATE TRIGGER nod_vault_asset_insert AFTER INSERT ON public.\"CreatorMediaAsset\" REFERENCING NEW TABLE AS changed_rows FOR EACH STATEMENT EXECUTE FUNCTION nod_vault_assets_added_removed()",
+        "args": "",
+        "function": "nod_vault_assets_added_removed"
+      },
+      {
+        "table": "CreatorMediaAsset",
+        "name": "nod_vault_asset_update",
+        "type": 16,
+        "definition": "CREATE TRIGGER nod_vault_asset_update AFTER UPDATE ON public.\"CreatorMediaAsset\" REFERENCING OLD TABLE AS prior_rows NEW TABLE AS new_rows FOR EACH STATEMENT EXECUTE FUNCTION nod_vault_assets_changed()",
+        "args": "",
+        "function": "nod_vault_assets_changed"
+      },
+      {
+        "table": "VaultFolderPair",
+        "name": "nod_vault_pair_delete",
+        "type": 8,
+        "definition": "CREATE TRIGGER nod_vault_pair_delete AFTER DELETE ON public.\"VaultFolderPair\" REFERENCING OLD TABLE AS changed_rows FOR EACH STATEMENT EXECUTE FUNCTION nod_vault_pair_changed()",
+        "args": "",
+        "function": "nod_vault_pair_changed"
+      },
+      {
+        "table": "VaultFolderPair",
+        "name": "nod_vault_pair_insert",
+        "type": 4,
+        "definition": "CREATE TRIGGER nod_vault_pair_insert AFTER INSERT ON public.\"VaultFolderPair\" REFERENCING NEW TABLE AS changed_rows FOR EACH STATEMENT EXECUTE FUNCTION nod_vault_pair_changed()",
+        "args": "",
+        "function": "nod_vault_pair_changed"
+      },
+      {
+        "table": "VaultFolderPair",
+        "name": "nod_vault_pair_update",
+        "type": 16,
+        "definition": "CREATE TRIGGER nod_vault_pair_update AFTER UPDATE ON public.\"VaultFolderPair\" REFERENCING NEW TABLE AS changed_rows FOR EACH STATEMENT EXECUTE FUNCTION nod_vault_pair_changed()",
+        "args": "",
+        "function": "nod_vault_pair_changed"
       }
     ],
     "constraints": [
@@ -9369,6 +9553,46 @@
         "deferrable": false,
         "deferred": false,
         "definition": "PRIMARY KEY (\"agencyId\", \"creatorId\")"
+      },
+      {
+        "table": "CustomFolderDecision",
+        "name": "CustomFolderDecision_agencyId_fkey",
+        "type": "f",
+        "deferrable": false,
+        "deferred": false,
+        "definition": "FOREIGN KEY (\"agencyId\") REFERENCES \"Agency\"(id) ON UPDATE CASCADE ON DELETE CASCADE"
+      },
+      {
+        "table": "CustomFolderDecision",
+        "name": "CustomFolderDecision_pkey",
+        "type": "p",
+        "deferrable": false,
+        "deferred": false,
+        "definition": "PRIMARY KEY (\"agencyId\", \"deviceId\", \"permissionRequestId\")"
+      },
+      {
+        "table": "VaultFolderRevision",
+        "name": "VaultFolderRevision_agencyId_creatorId_fkey",
+        "type": "f",
+        "deferrable": false,
+        "deferred": false,
+        "definition": "FOREIGN KEY (\"agencyId\", \"creatorId\") REFERENCES \"CreatorAccount\"(\"agencyId\", id) ON UPDATE CASCADE ON DELETE CASCADE"
+      },
+      {
+        "table": "VaultFolderRevision",
+        "name": "VaultFolderRevision_pkey",
+        "type": "p",
+        "deferrable": false,
+        "deferred": false,
+        "definition": "PRIMARY KEY (\"agencyId\", \"creatorId\", \"folderId\")"
+      },
+      {
+        "table": "VaultFolderRevision",
+        "name": "VaultFolderRevision_revision_check",
+        "type": "c",
+        "deferrable": false,
+        "deferred": false,
+        "definition": "CHECK ((revision >= 0))"
       }
     ],
     "indexes": [
@@ -11358,6 +11582,24 @@
         "unique": true,
         "keys": "1 2",
         "options": "0 0",
+        "expressions": null,
+        "predicate": null
+      },
+      {
+        "table": "CustomFolderDecision",
+        "name": "CustomFolderDecision_pkey",
+        "unique": true,
+        "keys": "1 2 3",
+        "options": "0 0 0",
+        "expressions": null,
+        "predicate": null
+      },
+      {
+        "table": "VaultFolderRevision",
+        "name": "VaultFolderRevision_pkey",
+        "unique": true,
+        "keys": "1 2 3",
+        "options": "0 0 0",
         "expressions": null,
         "predicate": null
       }

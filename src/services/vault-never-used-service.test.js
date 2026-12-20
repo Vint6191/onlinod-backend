@@ -88,6 +88,15 @@ function dbFixture({
     },
     async $queryRawUnsafe(sql, ...params) {
       if (sql === 'SELECT clock_timestamp() AS "authorityNow"') return [{ authorityNow: date() }];
+      if (sql.includes('AS "unsortedCount"')) {
+        assert.deepEqual(params, ["agency-1", "creator-1"]);
+        assert.match(sql, /"folderMembershipKnown" IS DISTINCT FROM false/);
+        assert.match(sql, /"folderIds"='\[\]'::jsonb/);
+        const live = visibleCatalog.filter(row => row.catalogActive);
+        return [{ itemsCount: live.length,
+          unsortedCount: live.filter(row => row.sortingStatus === "UNSORTED" && row.folderMembershipKnown !== false && !row.folderIds?.length).length,
+          sortedCount: live.filter(row => row.sortingStatus === "SORTED" && row.folderMembershipKnown !== false && row.folderIds?.length).length }];
+      }
       if (sql.includes("vault_usage_coverage_v2")) return [{reason:null,fromAt:null}];
       if (sql.includes('FROM "VaultCatalogOwner"')) {
         assert.match(sql, /WHERE "agencyId"=\$1 AND "creatorId"=\$2/);

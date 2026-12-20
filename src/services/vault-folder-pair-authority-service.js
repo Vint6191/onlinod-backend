@@ -214,4 +214,50 @@ async function listBlockedFolderPairs(i){return transaction(i,async tx=>{
   const hasMore=rows.length>500,pairs=rows.slice(0,500),last=pairs[pairs.length-1];
   return envelope(i,{serverNow:iso(await now(tx)),pairs:pairs.map(x=>({...x,creatorId:i.creatorId,status:"UNKNOWN"})),nextCursor:hasMore?Buffer.from(JSON.stringify([last.mediaId,last.folderId])).toString("base64url"):null});
 }, { readOnly: true });}
-module.exports={PROTOCOL,GRANT_MS,snapshotFolderPairs,prepareFolderIntent,settleFolderIntent,fenceFolderReadback,resolveFolderIntent,listBlockedFolderPairs};
+// Positive observations only. They can complete membership for live items in
+// the CURRENT R2 catalog, never create an asset or infer absence from a gap.
+async function refreshDeliveryFolder(i) {
+  return transaction(i, async tx => {
+    const { readFolderState } = require("./vault-folder-revision");
+    const s = await readFolderState(tx, i, !!i.proof);
+    const { agencyId, creatorId, userId, deviceId, folderId, mediaIds } = i;
+    const generation = s.generation;
+    const live = generation ? await tx.creatorMediaAsset.count({where:{
+      agencyId,creatorId,mediaId:{in:mediaIds},catalogGeneration:generation,catalogActive:true,
+    }}) : 0;
+    const needsCatalog = !generation || live !== mediaIds.length;
+    const challenge = digest({agencyId,creatorId,userId,deviceId,folderId,mediaIds,
+      generation,revision:s.revision,protocol:"VAULT_FOLDER_REFRESH_V1"});
+    if (!i.proof) return envelope(i,{...s,needsCatalog,challenge});
+    const { proof } = i;
+    if (needsCatalog || folderId === "all" || proof.revision !== s.revision ||
+        proof.generation !== generation || proof.challenge !== challenge ||
+        proof.count < mediaIds.length || ["MEDIA_DELETED","FOLDER_BUSY"].includes(s.reason)) {
+      throw fail("VAULT_REFRESH_SUPERSEDED");
+    }
+    await pairLocks(tx,i,mediaIds);
+    // A catalog scan must never settle a disputed/removed pair. Only the
+    // original readback protocol can close those conflicts.
+    const conflict = await tx.$queryRawUnsafe(`SELECT 1 FROM "VaultFolderPair" p
+      LEFT JOIN "VaultFolderObservation" o USING ("agencyId","creatorId","mediaId","folderId",revision)
+      WHERE p."agencyId"=$1::text AND p."creatorId"=$2::text AND p."folderId"=$3::text
+        AND (p."activeIntentId" IS NOT NULL OR (o."mediaId" IS NOT NULL AND o.resolution IS NULL
+          AND o."observedPresent" IS DISTINCT FROM p.present)
+          OR (p."mediaId"=ANY($4::text[]) AND p.present IS FALSE)) LIMIT 1`,agencyId,creatorId,folderId,mediaIds);
+    if(conflict.length) throw fail("VAULT_MEMBERSHIP_RESOLUTION_REQUIRED");
+    const changed = await tx.$queryRawUnsafe(`UPDATE "CreatorMediaAsset" SET
+      "folderIds"=CASE WHEN "folderIds" ? $3::text THEN "folderIds"
+        ELSE COALESCE("folderIds",'[]'::jsonb) || jsonb_build_array($3::text) END,
+      "sortingStatus"='SORTED', "folderMembershipKnown"=true, "updatedAt"=clock_timestamp()
+      WHERE "agencyId"=$1::text AND "creatorId"=$2::text AND "mediaId"=ANY($4::text[])
+        AND "catalogGeneration"=$5::text AND "catalogActive"
+        AND ("folderMembershipKnown" IS DISTINCT FROM true OR NOT COALESCE("folderIds" ? $3::text,false))
+      RETURNING "mediaId","folderIds"`,agencyId,creatorId,folderId,mediaIds,generation);
+    const after = await readFolderState(tx,i);
+    if(!after.projected || after.generation!==generation) throw fail("VAULT_REFRESH_INCOMPLETE");
+    if(changed.length) await publishMediaResult({db:tx,agencyId,creatorId,kind:"FOLDER_MEMBERSHIP",
+      state:{folderId,revision:after.revision,generation,signature:proof.signature,changed}});
+    return envelope(i,{...after,needsCatalog:false,refreshed:changed.length});
+  },{readOnly:!i.proof});
+}
+module.exports={refreshDeliveryFolder,PROTOCOL,GRANT_MS,snapshotFolderPairs,prepareFolderIntent,settleFolderIntent,fenceFolderReadback,resolveFolderIntent,listBlockedFolderPairs};
