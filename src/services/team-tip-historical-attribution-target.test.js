@@ -30,6 +30,10 @@ function loadService({ targetState = "deactivated" } = {}) {
     history: [],
   };
   const tx = {
+    async $queryRawUnsafe(sql) {
+      assert.equal(sql, 'SELECT clock_timestamp() AS "authorityNow"');
+      return [{ authorityNow: new Date() }];
+    },
     async $transaction(fn) { return fn(tx); },
     agencyMember: {
       async findFirst({ where }) {

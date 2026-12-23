@@ -8,6 +8,32 @@ const FROM_VERSION = "notification-source-v2";
 const TO_VERSION = "notification-source-v3";
 const REASON = "NOTIFICATION_NORMALIZER_UPGRADE";
 
+function markerId(stream, creatorId, sessionId, seq) {
+  return "notifupgrade_" + stream + "_" + hashCanonicalJson([creatorId, sessionId, seq, FROM_VERSION, TO_VERSION]);
+}
+
+function confirmation(sessionId, sequences, rows) {
+  const pending = rows.filter(row => row.status !== "COMPLETE");
+  const notificationJob = pending.find(row => row.stream === "notifications" && row.jobId);
+  return { fromVersion: FROM_VERSION, toVersion: TO_VERSION,
+    status: pending.length ? "REPAIR_QUEUED" : "REPAIR_COVERED",
+    receiptId: hashCanonicalJson([TO_VERSION, sessionId, sequences]),
+    ...(notificationJob ? { jobId: notificationJob.jobId } : {}) };
+}
+
+// Status can replay a quarantine receipt, but cannot create a repair obligation.
+async function readLegacyDeliveryProof({ db, agencyId, creatorId, sessionId, entries }) {
+  const ids = seq => ["notifications", "financial"].map(stream => markerId(stream, creatorId, sessionId, seq));
+  const rows = await db.creatorRecoveryIntent.findMany({
+    where: { agencyId, creatorId, id: { in: entries.flatMap(entry => ids(entry.seq)) } },
+  });
+  const byId = new Map(rows.map(row => [row.id, row]));
+  return {
+    proven: seq => ids(seq).every(id => byId.has(id)),
+    confirmation: sequences => confirmation(sessionId, sequences, sequences.flatMap(ids).map(id => byId.get(id))),
+  };
+}
+
 // Called only after acceptDelivery validates immutable sequence digests, inside
 // the same authorized root commit. Old observations remain in Desktop's durable
 // quarantine; their ACK represents an explicit repair obligation, never facts.
@@ -25,7 +51,7 @@ async function reconcileLegacyNotificationDelivery({ db, creator, device, sessio
       targetAt: new Date(now),
     }));
     const markers = observations.flatMap(entry => ["notifications", "financial"].map(stream => ({
-      id: `notifupgrade_${stream}_${hashCanonicalJson([creator.id, session.id, entry.seq, FROM_VERSION, TO_VERSION])}`,
+      id: markerId(stream, creator.id, session.id, entry.seq),
       stream, targetAt: entry.targetAt,
       reason: stream === "notifications" ? REASON : "FINANCIAL_PROOF_ADOPTION_FULL",
     })));
@@ -58,12 +84,8 @@ async function reconcileLegacyNotificationDelivery({ db, creator, device, sessio
         db: tx, agencyId: creator.agencyId, creatorId: creator.id, kind: "DERIVED_PLANNING", reason: REASON,
       });
     }
-    const notificationJob = pending.find(row => row.stream === "notifications" && row.jobId);
-    return { fromVersion: FROM_VERSION, toVersion: TO_VERSION,
-      status: pending.length ? "REPAIR_QUEUED" : "REPAIR_COVERED",
-      receiptId: hashCanonicalJson([TO_VERSION, session.id, observations.map(row => row.seq)]),
-      ...(notificationJob ? { jobId: notificationJob.jobId } : {}) };
+    return confirmation(session.id, observations.map(row => row.seq), markers.map(row => byId.get(row.id)));
   } });
 }
 
-module.exports = { FROM_VERSION, TO_VERSION, REASON, reconcileLegacyNotificationDelivery };
+module.exports = { FROM_VERSION, TO_VERSION, REASON, reconcileLegacyNotificationDelivery, readLegacyDeliveryProof };

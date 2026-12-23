@@ -410,11 +410,12 @@ async function executeManagementCommand({ db, agencyId, userId, actorMember, dev
       }
       return { ok: true, commandId: c.commandId, action: c.action, replayed: false, resultUnavailable: false, result };
     },
-    // Planning controls and creator retirement are database-only. If the
-    // refresh writer fence rejects a stale Serializable snapshot, rerun the
-    // complete command, including the original expectedUpdatedAt, permissions,
-    // lifecycle checks, audit and receipt. Hints wait for a successful commit.
-    { profile: "SECRET_WRITE", authority: { kind: "MANAGEMENT_COMMAND", agencyId, userId }, maxAttempts: replayablePlanningControl || mediaControl || (!cancel && c.action === "creator.retire") ? 3 : 1 }
+    // Database-only owners may retry a confirmed serialization rollback.
+    // Two claims can have the same expectedUpdatedAt before either obtains
+    // the lock. A fresh attempt checks the receipt, authority, original CAS
+    // and claim window again. Unknown commit outcomes are never retried.
+    { profile: "SECRET_WRITE", authority: { kind: "MANAGEMENT_COMMAND", agencyId, userId },
+      maxAttempts: replayablePlanningControl || mediaControl || (!cancel && (c.action === "creator.retire" || c.action === "claims.tip")) ? 3 : 1 }
   );
   // Only the completed root commit is proof. Exceptions during commit and
   // conflicts on a concurrent receipt cannot reach this branch.

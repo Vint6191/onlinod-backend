@@ -56,7 +56,10 @@ router.post("/creators/:creatorId/call", async (req, res) => {
     const supplied = first?.scope || first?.input?.scope || first;
     if (supplied?.creatorId) c.check(supplied.creatorId === ctx.creatorId, "CONVERSATION_CREATOR_MISMATCH", 403);
     if (supplied?.agencyId) c.check(supplied.agencyId === ctx.agencyId, "CONVERSATION_AGENCY_MISMATCH", 403);
-    if (!READS.has(method)) c.commandId(commandId, { receiptReplay: RECEIPT_OPERATIONS.has(`${target}.${method}`) });
+    if (!READS.has(method)) {
+      if (RECEIPT_OPERATIONS.has(`${target}.${method}`)) c.commandSyntax(commandId);
+      else c.commandId(commandId);
+    }
     const value = await runtime().call(ctx, target, method, args, commandId);
     if (Date.now() - started > 1500)
       console.warn(

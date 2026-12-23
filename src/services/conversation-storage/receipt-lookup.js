@@ -50,7 +50,7 @@ function receiptRequest(ctx, body) {
 
 async function lookupReceipt(runtime, ctx, input) {
   c.bounded(input, 600000);
-  c.commandId(input.commandId, { receiptReplay: true });
+  c.commandSyntax(input.commandId);
   const request = receiptRequest(ctx, input.body);
   await runtime.check(request.domain);
   const db = runtime.db[request.domain];
@@ -60,10 +60,15 @@ async function lookupReceipt(runtime, ctx, input) {
   const row = await c.one(db, `SELECT r.request_hash,r.result FROM ${table} r JOIN ${scope} s ON s.scope_id=r.scope_id
     WHERE r.scope_id=$1 AND r.command_id=$2 AND s.agency_id=$3 AND s.platform_creator_id=$4`,
     ctx.scopeId, input.commandId, ctx.agencyId, ctx.platformCreatorId);
-  if (!row) return { status: "UNKNOWN", commandId: input.commandId };
+  const identity = {
+    commandId: input.commandId,
+    ...(crm ? { creatorId: ctx.creatorId } : {}),
+    ...(input.body.target === "crmProfiles" ? { dialogId: input.body.args[0].dialogId } : {}),
+  };
+  if (!row) return { status: "UNKNOWN", ...identity };
   c.check(row.request_hash === request.hash, "CONVERSATION_RECEIPT_IDENTITY_CONFLICT", 409);
   if (input.body.target === "crmProfiles" && input.body.method === "updateProfile" && row.result?.rejected?.code === "CRM_EDIT_CONFLICT")
-    return { status: "REJECTED", commandId: input.commandId, code: "CRM_EDIT_CONFLICT" };
-  return { status: "COMMITTED", commandId: input.commandId, result: row.result };
+    return { status: "REJECTED", ...identity, code: "CRM_EDIT_CONFLICT" };
+  return { status: "COMMITTED", ...identity, result: row.result };
 }
 module.exports = { lookupReceipt, receiptRequest };

@@ -376,7 +376,7 @@ class DialogRepository {
   async commitPurchase(ctx, input, command, receiptInput) {
     const dialogId = c.platformId(input.dialogId), messageId = c.platformId(input.messageId);
     const requestHash = c.hash(receiptInput);
-    if (command) c.commandId(command, { receiptReplay: true });
+    if (command) c.commandSyntax(command);
     try {
       return await c.transaction(this.db, async (tx) => {
         await this.scope(ctx, tx);
@@ -395,7 +395,7 @@ class DialogRepository {
           "SELECT * FROM dialog_archive_message WHERE scope_id=$1 AND dialog_id=$2 AND message_id=$3",
           ctx.scopeId, dialogId, messageId);
         if (!old) return null;
-        if (command) c.commandId(command);
+        if (command) await c.admitCommand(tx, command);
         await this.admitGrowth();
         await pruneDialogHistory(tx, ctx.scopeId, 32);
         const thread = await this.thread(ctx, dialogId, tx);
@@ -466,7 +466,7 @@ class DialogRepository {
     const partial = input.presentFields && !input.presentFields.includes("createdAt");
     const normalized = input.messages.map((m) => normalize(ctx, dialogId, m, partial)),
       requestHash = c.hash(receiptInput);
-    if (command) c.commandId(command, { receiptReplay: true });
+    if (command) c.commandSyntax(command);
     try {
       return await c.transaction(this.db, async (tx) => {
         let scope = await this.scope(ctx, tx);
@@ -484,7 +484,7 @@ class DialogRepository {
           }
           // An old command may retrieve its receipt, but can never execute again
           // after receipt retention or an independent database restore.
-          c.commandId(command);
+          await c.admitCommand(tx, command);
         }
         if (direct) input.messages.forEach(obs.assertDirectPrice);
         if (partial && !(await c.one(tx,

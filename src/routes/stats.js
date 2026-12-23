@@ -530,10 +530,19 @@ router.get("/creators/:creatorId/notifications/outcomes", async (req, res) => {
 
 // A versioned write path fails before mutation on an older server. Both paths
 // share the same canonical decision; existing Desktop versions keep delivering.
+const liveRecoverySchema = liveNotificationSchema.extend({
+  recoveryVersion: z.literal(1),
+  requestId: z.string().uuid(),
+  delivery: liveNotificationSchema.shape.delivery.unwrap(),
+  events: z.array(z.record(z.unknown())).min(1).max(50),
+});
+
 let handleLiveNotifications;
 router.post("/creators/:creatorId/notifications/live", handleLiveNotifications = async (req, res) => {
   try {
-    const input = liveNotificationSchema.parse(req.body || {});
+    const recoveryMode = req.route?.path === "/creators/:creatorId/notifications/live-status" ? "status"
+      : req.route?.path === "/creators/:creatorId/notifications/live-v3" ? "write" : null;
+    const input = (recoveryMode ? liveRecoverySchema : liveNotificationSchema).parse(req.body || {});
     if (req.route?.path === "/creators/:creatorId/notifications/live-v2" && input.subscriptionOutcomeVersion !== 1) {
       return res.status(426).json({ ok: false, code: "SUBSCRIPTION_OUTCOME_PROTOCOL_REQUIRED" });
     }
@@ -596,21 +605,30 @@ router.post("/creators/:creatorId/notifications/live", handleLiveNotifications =
       accessEpoch: memberAccessEpoch, creatorId: ctx.creator.id,
       work: async ({ tx }) => {
         await assertLiveBinding(tx);
-        return require("../services/data-change-processor-service").processLiveNotificationBatch({
-          db:tx,creator:ctx.creator,member:ctx.member,device,input,
+        const result = await require("../services/data-change-processor-service").processLiveNotificationBatch({
+          db:tx,creator:ctx.creator,member:ctx.member,device,input, ...(recoveryMode ? { recoveryMode } : {}),
         });
+        if (!recoveryMode) return result;
+        return { ...result, recoveryVersion: 1, requestId: input.requestId,
+          dbNowMs: result.dbNowMs ?? +(await dbAuthorityNow({db: tx})) };
       },
     });
     return res.json({ ok:true, creatorId:ctx.creator.id, batchId:input.batchId, ...committed });
 
   } catch (error) {
     if (error?.issues) return validationError(res, error);
+    if (error?.reconciliation && error.status === 409) {
+      return res.status(409).json({ ok: false, code: error.code, ...error.reconciliation,
+        recoveryVersion: 1, requestId: req.body.requestId });
+    }
     console.error("[stats/notifications-live] failed:", error);
     return res.status(Number(error?.status) || 500).json({ ok: false, code: error?.code || "LIVE_NOTIFICATION_INGEST_FAILED", error: error?.message || "Failed" });
   }
 });
 
 router.post("/creators/:creatorId/notifications/live-v2", handleLiveNotifications);
+router.post("/creators/:creatorId/notifications/live-status", handleLiveNotifications);
+router.post("/creators/:creatorId/notifications/live-v3", handleLiveNotifications);
 
 
 module.exports = router;

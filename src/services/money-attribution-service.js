@@ -2,11 +2,7 @@
 
 const prisma = require("../prisma");
 
-// --------------------------------------------------------------------
-// Constants — these MUST match electron/team-claims/claim-rules.js or
-// auto/manual attribution will diverge between client and server.
-// --------------------------------------------------------------------
-const GRACE_PERIOD_MS = 48 * 60 * 60 * 1000;      // 48 hours after the money event
+const { GRACE_PERIOD_MS, claimClock, claimExpiryMs, claimClosed } = require("./tip-claim-window");
 const LEGACY_ATTRIBUTION_RETENTION_DAYS = 180;
 
 // PPV attribution moved to TeamPpvPurchaseLedger / TeamPpvResolveJob.
@@ -40,11 +36,14 @@ function creatorScopeWhere(allowedCreatorIds) {
   return { creatorId: { in: ids.length ? ids : ["__none__"] } };
 }
 
-function isLocked(row) {
-  if (!row) return false;
-  if (row.locked) return true;
-  const elapsed = Date.now() - new Date(row.occurredAt).getTime();
-  return elapsed >= GRACE_PERIOD_MS;
+function isLocked(row, authorityNow) {
+  return Boolean(row?.locked) || claimClosed(claimExpiryMs(row?.occurredAt), authorityNow);
+}
+
+function withLegacyWindow(row, authorityNow) {
+  const expiry = claimExpiryMs(row.occurredAt);
+  return { ...row, locked: Boolean(row.locked) || claimClosed(expiry, authorityNow),
+    expiresAt: expiry === null ? null : new Date(expiry) };
 }
 
 // --------------------------------------------------------------------
@@ -58,13 +57,14 @@ function isLocked(row) {
 // full visibility).
 // --------------------------------------------------------------------
 
-async function listDisputable({ agencyId, range = "24h", limit = 200, actorMemberId = null, senior = false, allowedCreatorIds = null }) {
-  const cutoff = new Date(Date.now() - GRACE_PERIOD_MS);
+async function listDisputable({ agencyId, range = "24h", limit = 200, actorMemberId = null, senior = false, allowedCreatorIds = null, authorityNow }) {
+  const at = authorityNow ?? await claimClock(prisma);
+  const cutoff = new Date(at.getTime() - GRACE_PERIOD_MS);
   const where = {
     agencyId,
     ...creatorScopeWhere(allowedCreatorIds),
     eventType: { in: Array.from(LEGACY_CLAIMABLE_EVENT_TYPES) },
-    occurredAt: { gte: cutoff },
+    occurredAt: { gt: cutoff },
     locked: false,
   };
 
@@ -83,13 +83,7 @@ async function listDisputable({ agencyId, range = "24h", limit = 200, actorMembe
     take: Math.min(500, Math.max(1, Number(limit) || 200)),
   });
 
-  // Decorate with locked status (some may have crossed 48h since query).
-  const now = Date.now();
-  return rows.map((row) => ({
-    ...row,
-    locked: row.locked || (now - new Date(row.occurredAt).getTime() >= GRACE_PERIOD_MS),
-    expiresAt: new Date(new Date(row.occurredAt).getTime() + GRACE_PERIOD_MS),
-  }));
+  return rows.map(row => withLegacyWindow(row, at));
 }
 
 // --------------------------------------------------------------------
@@ -97,8 +91,9 @@ async function listDisputable({ agencyId, range = "24h", limit = 200, actorMembe
 // schedule from the backend.
 // --------------------------------------------------------------------
 
-async function sweepLocks({ agencyId = null } = {}) {
-  const cutoff = new Date(Date.now() - GRACE_PERIOD_MS);
+async function sweepLocks({ agencyId = null, authorityNow } = {}) {
+  const at = authorityNow ?? await claimClock(prisma);
+  const cutoff = new Date(at.getTime() - GRACE_PERIOD_MS);
   const cleanAgency = cleanString(agencyId, 160);
   const result = await prisma.moneyAttribution.updateMany({
     where: {
@@ -106,7 +101,7 @@ async function sweepLocks({ agencyId = null } = {}) {
       occurredAt: { lte: cutoff },
       ...(cleanAgency ? { agencyId: cleanAgency } : {}),
     },
-    data: { locked: true, lockedAt: new Date() },
+    data: { locked: true, lockedAt: at },
   });
   return { locked: result.count };
 }
@@ -150,4 +145,5 @@ module.exports = {
   sweepLocks,
   purgeExpiredLegacyAttributions,
   isLocked,
+  withLegacyWindow,
 };

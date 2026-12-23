@@ -14,6 +14,10 @@ const tipPath = require.resolve("./team-tip-ledger-service");
 
 function source(rel) { return fs.readFileSync(path.join(ROOT, rel), "utf8"); }
 function loadWithPrisma(fake) {
+  fake.$queryRawUnsafe ??= async sql => {
+    assert.equal(sql, 'SELECT clock_timestamp() AS "authorityNow"');
+    return [{ authorityNow: new Date() }];
+  };
   attachManagementAuthority(fake, { actor: phase2ManagerActor({ id: "manager-1", userId: "user-manager", creatorIds: ["creator-1"] }) });
   delete require.cache[tipPath];
   delete require.cache[prismaPath];
@@ -197,7 +201,10 @@ test("Closure6 senior manager can resolve historical quarantine beyond 48h with 
     },
     teamActivityEvent: { async create() { return {}; } },
   };
-  const tips = loadWithPrisma(fake);
+  // Keep the claim clock on this adapter. The reconciliation fixture below
+  // intentionally models the in-memory (no raw alias tables) storage port.
+  const claimsDb = { ...fake, async $transaction(work) { return work({ ...claimsDb, $transaction: undefined }); } };
+  const tips = loadWithPrisma(claimsDb);
   const result = await tips.applyTipOverride({
     agencyId: "agency-1", byUserId: "user-manager", byMemberId: "manager-1", eventHash: "H-review",
     action: "manager_override", targetMemberId: "member-B", reason: "Reviewed historical migration ambiguity",

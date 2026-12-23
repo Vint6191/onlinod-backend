@@ -14,9 +14,16 @@ const ingestSchema = z.object({
   events: z.array(z.any()).max(1000),
 });
 
-async function ingestCurrentAuthorized(req, res) {
+const recoveryIngestSchema = ingestSchema.extend({
+  recoveryVersion: z.literal(1),
+  requestId: z.string().uuid(),
+  events: z.array(z.object({ localId: z.string().min(1).max(160).refine(id => id === id.trim()) }).passthrough())
+    .min(1).max(100).refine(events => new Set(events.map(e => e.localId)).size === events.length),
+});
+
+async function ingestCurrentAuthorized(req, res, recoveryMode = null) {
   try {
-    const input = ingestSchema.parse(req.body || {});
+    const input = (recoveryMode ? recoveryIngestSchema : ingestSchema).parse(req.body || {});
     const agencyId = req.auth.agencyId;
     const deviceId = requireAuthDevice(req, input.deviceId, {
       requiredCode: "TELEMETRY_DEVICE_BOUND_TOKEN_REQUIRED",
@@ -31,9 +38,10 @@ async function ingestCurrentAuthorized(req, res) {
       admittedAccessEpoch: Number(req.auth.membership?.accessEpoch || 1),
       admittedAuthorizationSessionId: req.auth.authorizationSessionId || null,
       events: input.events,
+      ...(recoveryMode ? { recoveryMode } : {}),
     });
 
-    return res.json({ ok: true, ...result });
+    return res.json({ ok: true, ...result, ...(recoveryMode ? { recoveryVersion: 1, requestId: input.requestId } : {}) });
   } catch (err) {
     if (err?.issues) return res.status(400).json({ ok: false, code: "VALIDATION_ERROR", error: err.issues[0]?.message || "Validation error", issues: err.issues });
     const status = Number(err?.status) || 500;
@@ -67,6 +75,15 @@ router.post("/events/ingest/current-authorized", (req, res) => {
   }
   return ingestCurrentAuthorized(req, res);
 });
+
+for (const [path, mode] of [["status", "status"], ["v2", "write"]]) {
+  router.post("/events/ingest/current-authorized/" + path, (req, res) => {
+    if (!req.auth?.authorizationSessionId) {
+      return res.status(401).json({ ok: false, code: "AUTHORIZATION_SESSION_REQUIRED", error: "Current authorization session lineage is required" });
+    }
+    return ingestCurrentAuthorized(req, res, mode);
+  });
+}
 
 function telemetryCreatorScope(member) {
   const isOwner = String(member?.role || "").toUpperCase() === "OWNER" || String(member?.roleKey || "").toLowerCase() === "owner";

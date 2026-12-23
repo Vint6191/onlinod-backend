@@ -12,6 +12,10 @@ const tipPath = require.resolve("./team-tip-ledger-service");
 
 function source(rel) { return fs.readFileSync(path.join(ROOT, rel), "utf8"); }
 function loadWithPrisma(fake) {
+  fake.$queryRawUnsafe ??= async sql => {
+    assert.equal(sql, 'SELECT clock_timestamp() AS "authorityNow"');
+    return [{ authorityNow: new Date() }];
+  };
   attachManagementAuthority(fake, { actor: phase2ManagerActor({ id: "manager", userId: "user-manager", creatorIds: ["creator-1"] }) });
   delete require.cache[tipPath];
   delete require.cache[prismaPath];

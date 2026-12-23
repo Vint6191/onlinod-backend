@@ -4,6 +4,7 @@ const express = require("express");
 const { z } = require("zod");
 const {
   listDisputable,
+  withLegacyWindow,
   sweepLocks,
   purgeExpiredLegacyAttributions,
   LEGACY_CLAIMABLE_EVENT_TYPES,
@@ -18,6 +19,7 @@ const {
 const prisma = require("../prisma");
 const { TEAM_CAPABILITIES, canUseTeamCapability } = require("../services/team-capabilities");
 const { getRetentionSettings } = require("../services/retention-service");
+const { claimClock, teamClaimsDataUnavailable } = require("../services/tip-claim-window");
 const { dbAuthorityNow } = require("../services/db-time-authority-service");
 const {
   FAMILY: PHASE2_COVERAGE_FAMILY,
@@ -351,7 +353,9 @@ router.get("/disputable", async (req, res) => {
     if (!senior && !canClaimOwn && !canReleaseOwn) {
       return res.status(403).json({ ok: false, code: "CLAIMS_VIEW_FORBIDDEN", error: "Claims permission is required" });
     }
+    const authorityNow = await claimClock(prisma);
     const tipRows = await listTipClaims({
+      authorityNow,
       agencyId: req.auth.agencyId,
       limit,
       actorMemberId: actor.id,
@@ -363,6 +367,7 @@ router.get("/disputable", async (req, res) => {
     // canonical TeamTipLedger read succeeded. UNKNOWN must never become an
     // old-generation fallback authority.
     const legacyRows = await listDisputable({
+      authorityNow,
       agencyId: req.auth.agencyId,
       limit,
       actorMemberId: actor.id,
@@ -398,7 +403,6 @@ router.get("/audit", async (req, res) => {
     const eventHash = req.query.eventHash ? String(req.query.eventHash) : null;
     const memberId = req.query.memberId ? String(req.query.memberId) : null;
     const days = Math.min(90, Math.max(1, Number(req.query.days || 7)));
-    const from = new Date(Date.now() - days * 24 * 60 * 60 * 1000);
     const actor = await loadActorMember(req);
     if (!actor) {
       return res.status(403).json({ ok: false, code: "NOT_AGENCY_MEMBER", error: "No agency membership" });
@@ -406,8 +410,10 @@ router.get("/audit", async (req, res) => {
     const senior = await canUseTeamCapability({ member: actor, key: TEAM_CAPABILITIES.VIEW_AUDIT });
     const allowedCreatorIds = await memberCreatorScope(actor);
 
+    const authorityNow = await claimClock(prisma);
+    const from = new Date(authorityNow.getTime() - days * 24 * 60 * 60 * 1000);
     if (eventHash) {
-      const tipRow = await getTipClaimByHash({ agencyId: req.auth.agencyId, eventHash, allowedCreatorIds });
+      const tipRow = await getTipClaimByHash({ agencyId: req.auth.agencyId, eventHash, allowedCreatorIds, authorityNow });
       if (tipRow) {
         if (!senior && !isOwnClaimRow(tipRow, actor.id)) {
           return res.status(403).json({ ok: false, code: "CLAIMS_AUDIT_FORBIDDEN" });
@@ -422,7 +428,7 @@ router.get("/audit", async (req, res) => {
       if (!senior && !isOwnClaimRow(row, actor.id)) {
         return res.status(403).json({ ok: false, code: "CLAIMS_AUDIT_FORBIDDEN" });
       }
-      return res.json({ ok: true, attribution: row });
+      return res.json({ ok: true, attribution: withLegacyWindow(row, authorityNow) });
     }
 
     if (memberId) {
@@ -431,6 +437,7 @@ router.get("/audit", async (req, res) => {
         return res.status(403).json({ ok: false, code: "CLAIMS_AUDIT_FORBIDDEN" });
       }
       const tipRows = await listTipAudit({
+        authorityNow,
         agencyId: req.auth.agencyId,
         memberId: requestedMemberId,
         from,
@@ -453,7 +460,7 @@ router.get("/audit", async (req, res) => {
         orderBy: { occurredAt: "desc" },
         take: 500,
       });
-      const rows = [...tipRows, ...hideMigratedLegacyRows(tipRows, legacyRows)].sort((a, b) => new Date(b.occurredAt || b.receivedAt || 0).getTime() - new Date(a.occurredAt || a.receivedAt || 0).getTime());
+      const rows = [...tipRows, ...hideMigratedLegacyRows(tipRows, legacyRows).map(row => withLegacyWindow(row, authorityNow))].sort((a, b) => new Date(b.occurredAt || b.receivedAt || 0).getTime() - new Date(a.occurredAt || a.receivedAt || 0).getTime());
       return res.json({ ok: true, count: rows.length, attributions: rows });
     }
 
@@ -470,6 +477,7 @@ router.get("/audit", async (req, res) => {
       ];
     }
     const tipRows = await listTipAudit({
+      authorityNow,
       agencyId: req.auth.agencyId,
       from,
       limit: 500,
@@ -482,7 +490,7 @@ router.get("/audit", async (req, res) => {
       orderBy: { occurredAt: "desc" },
       take: 500,
     });
-    const rows = [...tipRows, ...hideMigratedLegacyRows(tipRows, legacyRows)].sort((a, b) => new Date(b.occurredAt || b.receivedAt || 0).getTime() - new Date(a.occurredAt || a.receivedAt || 0).getTime()).slice(0, 500);
+    const rows = [...tipRows, ...hideMigratedLegacyRows(tipRows, legacyRows).map(row => withLegacyWindow(row, authorityNow))].sort((a, b) => new Date(b.occurredAt || b.receivedAt || 0).getTime() - new Date(a.occurredAt || a.receivedAt || 0).getTime()).slice(0, 500);
     return res.json({ ok: true, count: rows.length, attributions: rows });
   } catch (err) {
     console.error("[claims/audit] failed:", err);
@@ -543,7 +551,7 @@ router.post("/sweep", async (req, res) => {
       alreadyComplete: Boolean(historicalMoneyCoverage?.alreadyComplete || historicalMoneyCoverage?.ready),
       coverageState: historicalMoneyCoverage?.coverage?.enumerationState || historicalMoneyCoverage?.state || null,
     };
-    const legacyLocks = await sweepLocks({ agencyId: req.auth.agencyId });
+    const legacyLocks = await sweepLocks({ agencyId: req.auth.agencyId, authorityNow: retentionAuthorityNow });
 
     const [tipLedgerPurge, legacyAttributionPurge] = await Promise.all([
       purgeExpiredTipLedger({
@@ -575,6 +583,9 @@ router.post("/sweep", async (req, res) => {
       legacyAttributionPurge,
     });
   } catch (err) {
+    if (err?.code?.startsWith("DB_TIME_AUTHORITY_")) {
+      return sendClaimsReadError(res, teamClaimsDataUnavailable("tip_claim_clock", err), "CLAIMS_SWEEP_FAILED");
+    }
     return res.status(500).json({
       ok: false,
       code: "CLAIMS_SWEEP_FAILED",

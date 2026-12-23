@@ -228,7 +228,7 @@ class CrmRepository {
     return c.one(db, "SELECT * FROM crm_profile WHERE scope_id=$1 AND fan_id=$2", ctx.scopeId, fanId);
   }
   async receipt(ctx, id, payload) {
-    c.commandId(id, { receiptReplay: true });
+    c.commandSyntax(id);
     const row = await c.one(
       this.db,
       "SELECT * FROM crm_command_receipt WHERE scope_id=$1 AND command_id=$2",
@@ -236,14 +236,14 @@ class CrmRepository {
       id
     );
     if (!row) {
-      c.commandId(id);
+      await c.admitCommand(this.db, id);
       return null;
     }
     c.check(row.request_hash === c.hash([ctx.actorId, ctx.deviceId, payload]), "CRM_COMMAND_CONFLICT");
     return row.result;
   }
   async command(ctx, id, payload, fn) {
-    c.commandId(id, { receiptReplay: true });
+    c.commandSyntax(id);
     const digest = c.hash([ctx.actorId, ctx.deviceId, payload]);
     return c.transaction(this.db, async (tx) => {
       await this.scope(ctx, tx);
@@ -258,7 +258,7 @@ class CrmRepository {
         c.check(existing.request_hash === digest, "CRM_COMMAND_CONFLICT");
         return existing.result;
       }
-      c.commandId(id);
+      await c.admitCommand(tx, id);
       // A retained receipt is a read of a committed outcome. Capacity only
       // admits new growth, after the scope and command fingerprint are checked.
       await this.admitGrowth();

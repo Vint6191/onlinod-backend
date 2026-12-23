@@ -113,10 +113,17 @@ function normalizeObservation(input) {
     const explicitEvidenceCurrency = evidence.currency !== undefined
       && !normalizeUsdCurrency(evidence.currency);
     const amountEvidence = [evidence.amount, evidence.price, evidence.replacePairs?.["{AMOUNT}"], evidence.replacePairs?.["{PRICE}"]];
-    const foreignAmountEvidence = amountEvidence.some(value => typeof value === "string" && (
-      /[€£¥₽₹₩₺₴₿]/u.test(value)
-      || (value.match(/[A-Za-z]+/g) || []).some(token => !["USD", "US"].includes(token.toUpperCase()))
-    ));
+    // "free" is a complete major-unit subscription token, never a currency
+    // or a substitute for missing cents. Page admission also compares the fact
+    // to this exact observation (identity, event type, amount and currency).
+    const explicitFree = row.category === "subscriptions" && row.eventType === "free_subscribed"
+      && row.amountCents === 0 && row.currency === "USD";
+    const foreignAmountEvidence = amountEvidence.some(value => {
+      if (typeof value !== "string") return false;
+      if (explicitFree && /^free$/i.test(value.trim())) return false;
+      return /[€£¥₽₹₩₺₴₿]/u.test(value)
+        || (value.match(/[A-Za-z]+/g) || []).some(token => !["USD", "US"].includes(token.toUpperCase()));
+    });
     if (!currency || explicitEvidenceCurrency || foreignAmountEvidence) {
       // Keep the original observation for diagnosis, but do not let a stale or
       // forged normalizer result promote unsupported money into canonical facts.
@@ -132,6 +139,25 @@ function normalizeObservation(input) {
     sourceEvidence: evidence,
     sourceChecksum: hash(input)
   };
+}
+
+// Old v3 producers could strip a single ambiguous separator or the dollar
+// sign on a cents field. Diagnostics are a reason to *withhold* a conflicting
+// rewrite only. Never derive a price or correct historical rows from them.
+function disputedLegacyMoney(row) {
+  const evidence = row.sourceEvidence;
+  if (!evidence || evidence.truncated) return false;
+  const present = value => value != null && String(value).trim() !== "";
+  if (present(evidence.amountCents)) {
+    return typeof evidence.amountCents === "string" && !/^[+-]?\d+$/.test(evidence.amountCents.trim());
+  }
+  const ambiguous = value => typeof value === "string" && /^\$?\s*\d{1,3}[.,]\d{3}$/.test(value.trim());
+  const amounts = [evidence.amount, evidence.price].filter(present);
+  if (amounts.length) return amounts.some(ambiguous);
+  const tokens = [evidence.replacePairs?.["{AMOUNT}"], evidence.replacePairs?.["{PRICE}"]].filter(present);
+  if (tokens.length) return tokens.some(ambiguous);
+  return [evidence.title, evidence.text, evidence.body].some(value => typeof value === "string"
+    && /\$\s*\d{1,3}[.,]\d{3}(?!\d|[.,]\d)/.test(value));
 }
 
 // Reclassify only an exact creator + notification identity with notification-only
@@ -417,6 +443,15 @@ async function ingestNotificationSourcePage({
     }) : [];
     const previousByIdentity = new Map(previousEvents.map(row => [row.identityKey, row]));
     for (const row of rows) {
+      const prior = previousByIdentity.get(row.identityKey);
+      // One creator + source identity, under the same facts lock. A numeric
+      // follow-up to a REJECTED observation still proceeds normally.
+      if (row.disposition === "FACT" && ["tips", "purchases"].includes(row.category)
+        && prior?.persistenceStatus === "FACT_COMMITTED" && prior.category === row.category
+        && row.amountCents !== prior.amountCents && (disputedLegacyMoney(row) || disputedLegacyMoney(prior))) {
+        outcomes.set(row.identityKey, { status: "REJECTED", reasonCode: "AMBIGUOUS_AMOUNT" });
+        continue;
+      }
       const reason = await repairFormerFacts(tx, job, row, now, false, formerFacts);
       if (reason) outcomes.set(row.identityKey, {
         status: "REJECTED",
@@ -516,6 +551,7 @@ async function ingestNotificationSourcePage({
       }
       auditItems.push({
         ...row,
+        amountCents: reasonCode === "AMBIGUOUS_AMOUNT" ? null : row.amountCents,
         sourcePhase: chunk.sourcePhase || "live",
         page: chunk.page,
         ordinal,

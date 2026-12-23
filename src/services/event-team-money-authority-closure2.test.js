@@ -109,6 +109,10 @@ test("Closure2 auto-first then manual Tip resolution ends MANUAL", async () => {
   };
   const fake = {
     async $transaction(work) { return work({ ...(fake), $transaction: undefined }); },
+    async $queryRawUnsafe(sql) {
+      assert.equal(sql, 'SELECT clock_timestamp() AS "authorityNow"');
+      return [{ authorityNow: new Date() }];
+    },
     async $queryRaw() { return [{ ...row }]; },
     agencyMember: {
       async findFirst({ where }) { return { id: where.id || "manager", userId: where.id === "member-B" ? "user-B" : "user-manager", displayName: "x" }; },

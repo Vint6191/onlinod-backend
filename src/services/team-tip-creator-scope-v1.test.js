@@ -9,6 +9,10 @@ const servicePath = require.resolve("./team-tip-ledger-service");
 function loadService() {
   const seen = [];
   const prisma = {
+    async $queryRawUnsafe(sql) {
+      assert.equal(sql, 'SELECT clock_timestamp() AS "authorityNow"');
+      return [{ authorityNow: new Date() }];
+    },
     teamTipLedger: {
       async findMany(args) { seen.push(args.where); return []; },
     },

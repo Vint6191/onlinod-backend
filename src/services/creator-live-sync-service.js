@@ -271,19 +271,7 @@ async function recordCaptureSamples({db,agencyId,deviceId,memberId,accessEpoch,b
   return output;
 }
 
-async function acceptDelivery({
-  db,
-  agencyId,
-  creatorId,
-  deviceId,
-  memberId,
-  accessEpoch,
-  delivery,
-  events,
-  now,
-  ingest,
-  beforeAcknowledge = null,
-}) {
+function validateDelivery(delivery, events, now) {
   if (
     delivery?.version !== 1 ||
     !Array.isArray(delivery.entries) ||
@@ -303,6 +291,92 @@ async function acceptDelivery({
     )
   )
     throw error("LIVE_DELIVERY_SEQUENCE_INVALID");
+  return entries;
+}
+
+// AC-01: never call ensureState/session while probing. For recovery writes take
+// the same locks in the same order as acceptDelivery and keep them through the
+// caller's root commit. The missing-session case cannot prove a first delivery.
+async function inspectDelivery({ db, agencyId, creatorId, deviceId, memberId, accessEpoch, delivery, events,
+  now, writing, legacy, subscriptionIdentity }) {
+  const entries = validateDelivery(delivery, events, now);
+  if (!/^[a-f0-9-]{16,80}$/i.test(delivery.sessionId || "")) throw error("LIVE_CAPTURE_PROTOCOL_INVALID");
+  const id = key(creatorId, deviceId, delivery.sessionId);
+  const unknown = reason => ({ items: entries.map(({seq}) => ({seq, status: "UNKNOWN", reason})) });
+  const [state] = await db.$queryRawUnsafe(writing
+    ? 'SELECT "creatorId" FROM "CreatorLiveSync" WHERE "creatorId"=$1 AND "agencyId"=$2 FOR UPDATE'
+    : 'SELECT "creatorId" FROM "CreatorLiveSync" WHERE "creatorId"=$1 AND "agencyId"=$2 FOR SHARE', creatorId, agencyId);
+  if (!state) return unknown("LIVE_RECOVERY_SESSION_MISSING");
+  const [session] = await db.$queryRawUnsafe(writing
+    ? 'SELECT * FROM "CreatorRealtimeSession" WHERE id=$1 FOR UPDATE'
+    : 'SELECT * FROM "CreatorRealtimeSession" WHERE id=$1 FOR SHARE', id);
+  if (!session || session.retiredAt) return unknown("LIVE_RECOVERY_SESSION_MISSING");
+  if (session.creatorId !== creatorId || session.agencyId !== agencyId || session.deviceId !== deviceId
+    || session.memberId !== memberId || session.incarnation !== delivery.sessionId || session.accessEpoch !== accessEpoch) {
+    return unknown("LIVE_CAPTURE_SESSION_STALE");
+  }
+  const through = Number(session.ackedSeq);
+  if (!validSequence(through)) return unknown("LIVE_RECOVERY_WATERMARK_INVALID");
+  const rows = await db.creatorRealtimeReceipt.findMany({
+    where: { sessionId: id, seq: { gte: BigInt(entries[0].seq), lte: BigInt(entries.at(-1).seq) } },
+  });
+  const receipts = new Map(rows.map(row => [Number(row.seq), row]));
+  const upgrade = legacy ? await require("./notification-normalizer-upgrade-service")
+    .readLegacyDeliveryProof({ db, agencyId, creatorId, sessionId: id, entries }) : null;
+  const prefix = [], outcomes = [];
+  let blocked = false;
+  const items = entries.map(({seq, capturedAt}, i) => {
+    const stop = (reason, status = "UNKNOWN") => {
+      blocked = true;
+      return {seq, status, reason};
+    };
+    if (blocked) return stop("LIVE_RECOVERY_PREFIX_UNRESOLVED");
+    const row = receipts.get(seq);
+    if (!row) {
+      if (seq <= through) return stop("LIVE_RECOVERY_RECEIPT_RETIRED");
+      if (entries[0].seq > through + 1) return stop("LIVE_DELIVERY_GAP");
+      if (process.env.ONLINOD_ANALYTICS_HISTORY_UNCERTAIN === "1") return stop("LIVE_HISTORY_UNPROVEN");
+      return {seq, status: "ABSENT"};
+    }
+    if (seq > through) return stop("LIVE_RECOVERY_WATERMARK_INVALID");
+    if (row.digest !== key(events[i], new Date(capturedAt).toISOString())) {
+      return stop("LIVE_DELIVERY_PAYLOAD_CONFLICT", "REJECTED");
+    }
+    if (upgrade && !upgrade.proven(seq)) return stop("NOTIFICATION_UPGRADE_RECEIPT_REQUIRED");
+    const { required, identityKey } = subscriptionIdentity(events[i]);
+    const outcome = row.subscriptionOutcome;
+    if ((required && !outcome) || (outcome && (!identityKey || outcome.deliverySeq !== seq || outcome.identityKey !== identityKey
+      || !outcome.observationId || !["APPLIED","ENRICHED","DUPLICATE","CONFLICT_RETAINED","REJECTED"].includes(outcome.status)))) {
+      return stop("SUBSCRIPTION_OUTCOME_UNAVAILABLE");
+    }
+    if (outcome) outcomes.push(outcome);
+    prefix.push(seq);
+    return {seq, status: "ACKED"};
+  });
+  return {
+    items,
+    ...(prefix.length ? {
+      deliveryAck: {version: 1, sessionId: delivery.sessionId, throughSeq: prefix.at(-1)},
+      subscriptionOutcomes: {version: 1, items: outcomes},
+      ...(upgrade ? {normalizerUpgrade: upgrade.confirmation(prefix)} : {}),
+    } : {}),
+  };
+}
+
+async function acceptDelivery({
+  db,
+  agencyId,
+  creatorId,
+  deviceId,
+  memberId,
+  accessEpoch,
+  delivery,
+  events,
+  now,
+  ingest,
+  beforeAcknowledge = null,
+}) {
+  const entries = validateDelivery(delivery, events, now);
   await ensureState(db, agencyId, creatorId);
   const s = await session(db, {
     agencyId,
@@ -532,6 +606,7 @@ module.exports = {
   recordCaptureSample,
   recordCaptureSamples,
   acceptDelivery,
+  inspectDelivery,
   pendingRecovery,
   recoveryParams,
   independentRecoveryAfterStop,

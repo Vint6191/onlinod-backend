@@ -1,6 +1,7 @@
 "use strict";
 
 const crypto = require("node:crypto");
+const { hashCanonicalJson } = require("./realtime-receipt-hash");
 const prisma = require("../prisma");
 const { applyLedgerSideEffects } = require("./team-ppv-ledger-service");
 const { applyTeamResponseProjection } = require("./team-response-projection-service");
@@ -706,54 +707,94 @@ function canonicalTeamEventIdentity(row) {
   ]);
 }
 
-async function persistCanonicalTeamEventRow({ db, row }) {
+// Only these canonical types have no primary-row retirement path. Do not infer
+// a historical retention guarantee from today's configuration or from a client
+// timestamp. Quiesce absence-based recovery across a restore or truncated history.
+const RETAINED_TEAM_RECEIPTS = new Set([
+  "FAN_MESSAGE_RECEIVED", "MESSAGE_SEND_ATTEMPTED", "MESSAGE_SEND_CONFIRMED",
+  "BROADCAST_QUEUE_CANCELED_CONFIRMED", "DIALOG_SELECTED", "DIALOG_SEEN",
+  "COVERAGE_STARTED", "COVERAGE_ENDED", "USER_ACTIVITY",
+]);
+
+function legacyPayloadDigest(row) {
+  // The old schema retained normalized facts, not the input bytes. Exclude DB
+  // receipt time, derived session boundaries, creator display name and projections.
+  const fields = ["agencyId","deviceId","userId","memberId","accountId","creatorId","fanId",
+    "type","eventKind","actionSource","lifecycle","dialogId","messageId","contentId",
+    "correlationId","coverageId","durationSeconds","automationDeliveryId","broadcastDispatchId",
+    "priceCents","currency","isPpv","mediaCount","source","localId"];
+  return hashCanonicalJson([
+    fields.map(field => row[field] ?? null),
+    HUMAN_ACTIVITY_KINDS.has(row.eventKind) ? null : [row.startedAt ?? null, row.endedAt ?? null],
+    ["telemetryVersion","sourceDetail","reportedOccurredAt","mediaIds","metadata"].map(field => row.extra?.[field] ?? null),
+  ]);
+}
+
+async function projectTeamRow(db, row) {
+  await applyLedgerSideEffects(row, db);
+  await dispatchTeamProjectionForDurableEvent(row, db);
+  await projectCustomDeliveryFromTeamEvent(row, { db });
+  await projectNativeMassWriteFromTeamEvent(row, { db });
+}
+
+async function replayCanonicalReceipt({ db, row, event, digest, existing }) {
+  if (canonicalTeamEventIdentity(existing) !== canonicalTeamEventIdentity(row)) {
+    return { rejected: "local_id_identity_conflict" };
+  }
+  if (event) {
+    const samePayload = existing.extra?.deliveryDigest
+      ? existing.extra.deliveryDigest === digest
+      : legacyPayloadDigest(existing) === legacyPayloadDigest(row);
+    if (!samePayload) return { rejected: "local_id_payload_conflict" };
+  } else {
+    // Keep the internal durable-row repair entry point. HTTP always passes
+    // the original event, including the pre-284 ordinary ingest route.
+    await projectTeamRow(db, existing);
+  }
+  return { row: existing, duplicated: true, inserted: false };
+}
+
+async function persistCanonicalTeamEventRow({ db, row, event = null, recoveryMode = null, receipts = null }) {
   if (!db || !row) throw new Error("Canonical Team event persistence requires db and row");
+  const where = { agencyId: row.agencyId, deviceId: row.deviceId, localId: row.localId };
+  const digest = event && hashCanonicalJson(event);
+  const replay = existing => replayCanonicalReceipt({ db, row, event, digest, existing });
   if (row.localId) {
-    const exists = await db.teamActivityEvent.findFirst({
-      where: { agencyId: row.agencyId, deviceId: row.deviceId, localId: row.localId },
-    });
-    if (exists) {
-      if (canonicalTeamEventIdentity(exists) !== canonicalTeamEventIdentity(row)) {
-        return { rejected: 'local_id_identity_conflict' };
-      }
-      const durableRow = exists;
-      await applyLedgerSideEffects(durableRow, db);
-      await dispatchTeamProjectionForDurableEvent(durableRow, db);
-      await projectCustomDeliveryFromTeamEvent(durableRow, { db });
-      await projectNativeMassWriteFromTeamEvent(durableRow, { db });
-      return { row: durableRow, duplicated: true, inserted: false };
-    }
+    const existing = receipts ? receipts.get(row.localId) : await db.teamActivityEvent.findFirst({ where });
+    if (existing) return replay(existing);
   }
-  try {
-    const created = await db.teamActivityEvent.create({ data: row });
-    const durableRow = { ...row, id: created.id };
-    await applyLedgerSideEffects(durableRow, db);
-    await dispatchTeamProjectionForDurableEvent(durableRow, db);
-    await projectCustomDeliveryFromTeamEvent(durableRow, { db });
-    await projectNativeMassWriteFromTeamEvent(durableRow, { db });
-    return { row: durableRow, duplicated: false, inserted: true };
-  } catch (err) {
-    if (err?.code !== "P2002" || !row.localId) throw err;
-    const exists = await db.teamActivityEvent.findFirst({
-      where: { agencyId: row.agencyId, deviceId: row.deviceId, localId: row.localId },
-    });
-    if (!exists) throw err;
-    if (canonicalTeamEventIdentity(exists) !== canonicalTeamEventIdentity(row)) {
-      return { rejected: 'local_id_identity_conflict' };
+  if (recoveryMode) {
+    const absent = row.localId && RETAINED_TEAM_RECEIPTS.has(row.eventKind)
+      && process.env.ONLINOD_ANALYTICS_HISTORY_UNCERTAIN !== "1";
+    if (recoveryMode === "status") {
+      return absent ? { status: "ABSENT" } : { status: "UNKNOWN", reason: "primary_history_unproven" };
     }
-    const durableRow = exists;
-    await applyLedgerSideEffects(durableRow, db);
-    await dispatchTeamProjectionForDurableEvent(durableRow, db);
-    await projectCustomDeliveryFromTeamEvent(durableRow, { db });
-    await projectNativeMassWriteFromTeamEvent(durableRow, { db });
-    return { row: durableRow, duplicated: true, inserted: false };
+    if (!absent) throw telemetryAdmissionError("TELEMETRY_RECOVERY_UNPROVEN", "Primary event history is not continuous", 409);
   }
+  if (digest) row.extra = { ...row.extra, deliveryDigest: digest };
+  let created;
+  if (row.localId && typeof db.teamActivityEvent.createManyAndReturn === "function") {
+    // ON CONFLICT DO NOTHING keeps the transaction usable. A serialization
+    // failure re-enters the bounded root retry and all authority checks.
+    [created] = await db.teamActivityEvent.createManyAndReturn({ data: [row], skipDuplicates: true, select: { id: true } });
+    if (!created) {
+      const winner = await db.teamActivityEvent.findFirst({ where });
+      if (winner) return replay(winner);
+      throw telemetryAdmissionError("TELEMETRY_RECEIPT_UNAVAILABLE", "Concurrent receipt unavailable", 409);
+    }
+  } else {
+    created = await db.teamActivityEvent.create({ data: row });
+  }
+  const durableRow = { ...row, id: created.id };
+  await projectTeamRow(db, durableRow);
+  return { row: durableRow, duplicated: false, inserted: true };
 }
 
 const TEAM_TELEMETRY_TX_CHUNK_SIZE = 16;
 
 async function ingestCanonicalTeamEventInTx({
   tx, agencyId, deviceId, event, liveMember, admittedAuthorizationSessionId, currentCreatorCatalogGeneration,
+  recoveryMode, receipts, chunkNow,
 }) {
   const eventKind = cleanString(event.eventKind, 80)?.toUpperCase() || "";
   const actionSource = cleanString(event.actionSource, 40)?.toUpperCase() || "";
@@ -816,30 +857,36 @@ async function ingestCanonicalTeamEventInTx({
     }
   }
 
-  const authorityNow = await dbAuthorityNow({ db: tx });
-  const result = normalizeCanonicalCore({
-    agencyId,
-    deviceId,
-    event,
-    creator,
-    authenticatedMember: liveMember,
-    authorityNow,
-    terminalClosureProof,
-  });
+  const context = { agencyId, deviceId, event, creator, authenticatedMember: liveMember, terminalClosureProof };
+  const result = normalizeCanonicalCore({ ...context, authorityNow: chunkNow });
+  if (result.reason === "provider_event_outside_admission_horizon" && event.localId) {
+    // Age closes admission, not a positive receipt. Reconstruct only the
+    // comparison fields against the durable timestamp, never call persistence.
+    const where = { agencyId, deviceId, localId: cleanString(event.localId, 160) };
+    const existing = receipts ? receipts.get(where.localId) : await tx.teamActivityEvent.findFirst({ where });
+    if (existing && where.localId) {
+      const prior = normalizeCanonicalCore({ ...context, authorityNow: existing.ts });
+      if (prior.row) return replayCanonicalReceipt({
+        db: tx, row: prior.row, event, digest: hashCanonicalJson(event), existing,
+      });
+    }
+  }
   if (!result.row) return { rejected: result.reason || "invalid_contract" };
   const row = result.row;
 
-  return persistCanonicalTeamEventRow({ db: tx, row });
+  return persistCanonicalTeamEventRow({ db: tx, row, event, recoveryMode, receipts });
 }
 
 async function ingestTeamEvents({
-  agencyId, deviceId, userId, memberId = null, admittedAccessEpoch = 1, admittedAuthorizationSessionId = null, events = [],
+  agencyId, deviceId, userId, memberId = null, admittedAccessEpoch = 1, admittedAuthorizationSessionId = null, events = [], recoveryMode = null,
 }) {
   const input = Array.isArray(events) ? events : [];
   let inserted = 0;
   let duplicated = 0;
   let skipped = 0;
   const acknowledgedLocalIds = [];
+  const statuses = new Map();
+  let dbNowMs;
   const rejectedByReason = {};
   const rejectedEvents = [];
 
@@ -850,7 +897,9 @@ async function ingestTeamEvents({
   const reject = (event, reason) => {
     skipped += 1;
     rejectedByReason[reason] = (rejectedByReason[reason] || 0) + 1;
-    rejectedEvents.push({ localId: cleanString(event?.localId, 160), reason });
+    const localId = cleanString(event?.localId, 160);
+    rejectedEvents.push({ localId, reason });
+    if (recoveryMode === "status") statuses.set(localId, { localId, status: "REJECTED", reason });
   };
   const candidates = [];
 
@@ -887,7 +936,7 @@ async function ingestTeamEvents({
           admittedAccessEpoch,
         });
         const chunkHasHumanPerformance = chunk.some((event) => eventRequiresHumanAuthorizationCapture(event));
-        if (chunkHasHumanPerformance) {
+        if (chunkHasHumanPerformance || recoveryMode) {
           await lockLiveAuthorizationSession({
             db: tx, agencyId, userId, deviceId, authorizationSessionId: admittedAuthorizationSessionId,
           });
@@ -895,12 +944,20 @@ async function ingestTeamEvents({
         const currentCreatorCatalogGeneration = chunkHasHumanPerformance
           ? await lockCreatorCatalogGeneration({ db: tx, agencyId })
           : null;
+        // One DB receipt clock per authorized transaction. Provider dates are
+        // still per event. Response/pending projections break ties by durable id.
+        const chunkNow = await dbAuthorityNow({ db: tx });
+        const receipts = recoveryMode && typeof tx.teamActivityEvent.findMany === "function"
+          ? new Map((await tx.teamActivityEvent.findMany({
+            where: { agencyId, deviceId, localId: { in: chunk.map(event => event.localId) } },
+          })).map(row => [row.localId, row])) : null;
         const results = [];
         for (const event of chunk) {
           const durable = await ingestCanonicalTeamEventInTx({
             tx, agencyId, deviceId, event, liveMember, admittedAuthorizationSessionId, currentCreatorCatalogGeneration,
+            recoveryMode, receipts, chunkNow,
           });
-          results.push({ event, durable });
+          results.push({ event, durable, chunkNow });
         }
         return results;
       // Replay the whole bounded DB-only chunk. Authority is rechecked on
@@ -915,9 +972,16 @@ async function ingestTeamEvents({
       throw err;
     }
 
-    for (const { event, durable } of outcomes || []) {
+    for (const { event, durable, chunkNow } of outcomes || []) {
+      if (chunkNow) dbNowMs = +chunkNow;
       if (durable?.rejected) {
         reject(event, durable.rejected);
+        continue;
+      }
+      if (recoveryMode === "status") {
+        const localId = event.localId;
+        statuses.set(localId, { localId, status: durable?.row ? "ACKED" : durable.status,
+          ...(durable.reason ? { reason: durable.reason } : {}) });
         continue;
       }
       if (!durable?.row) {
@@ -930,7 +994,10 @@ async function ingestTeamEvents({
     }
   }
 
+  if (recoveryMode && !dbNowMs) dbNowMs = +(await dbAuthorityNow({ db: prisma }));
+  if (recoveryMode === "status") return { dbNowMs, items: input.map(event => statuses.get(event.localId)) };
   return {
+    ...(recoveryMode ? { dbNowMs } : {}),
     received: input.length,
     accepted: inserted + duplicated,
     inserted,

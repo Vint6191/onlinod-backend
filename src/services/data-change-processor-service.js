@@ -10,7 +10,7 @@ const { recordNotificationSocketEvent } = require("./notification-sync-state-ser
 const { dbAuthorityNow } = require("./db-time-authority-service");
 const { currentCommitContext } = require("./db-commit-kernel");
 
-async function processLiveNotificationBatch({db: tx, creator, member, device, input}) {
+async function processLiveNotificationBatch({db: tx, creator, member, device, input, recoveryMode = null}) {
     if (currentCommitContext()?.tx !== tx) throw Object.assign(new Error("DATA_CHANGE_OWNER_TRANSACTION_REQUIRED"), {code:"DATA_CHANGE_OWNER_TRANSACTION_REQUIRED"});
     const sourceLedger = require("./notification-source-ledger-service");
     const sourceEnvelopes = input.events.filter(event => event.normalizerVersion != null || event.notificationObservation != null);
@@ -29,6 +29,32 @@ async function processLiveNotificationBatch({db: tx, creator, member, device, in
       if (!input.delivery) throw Object.assign(new Error("Legacy notification quarantine requires a contiguous delivery receipt"), {
         code: "NOTIFICATION_UPGRADE_DELIVERY_REQUIRED", status: 409,
       });
+    }
+    if (recoveryMode) {
+      const now = await dbAuthorityNow({ db: tx });
+      const status = await require("./creator-live-sync-service").inspectDelivery({
+        db: tx, agencyId: creator.agencyId, creatorId: creator.id, deviceId: device.id,
+        memberId: member.id, accessEpoch: member.accessEpoch, delivery: input.delivery, events: input.events,
+        now, writing: recoveryMode === "write", legacy: legacy.length > 0,
+        subscriptionIdentity(event) {
+          const observation = event.notificationObservation;
+          const id = event.notificationId ?? event.externalEventId;
+          return {
+            required: observation ? observation.category === "subscriptions" : normalizeNotificationFact(event, creator.id).sourceType === "subscriptions",
+            identityKey: observation?.identityKey || (id ? "notification:" + id : event.transactionId ? "transaction:" + event.transactionId : null),
+          };
+        },
+      });
+      const reconciliation = { ...status, dbNowMs: +now };
+      if (recoveryMode === "status" || status.items.every(item => item.status === "ACKED")) return reconciliation;
+      if (!status.items.every(item => item.status === "ABSENT")) {
+        const code = status.deliveryAck ? "LIVE_DELIVERY_REPLAY_BOUNDARY" : status.items[0]?.reason || "LIVE_RECOVERY_UNPROVEN";
+        throw Object.assign(new Error(code), { code, status: 409, reconciliation });
+      }
+      // Every row is new and both locks are held until the surrounding root
+      // commit. Fall through to the sole existing fact owner.
+    }
+    if (legacy.length) {
       let normalizerUpgrade;
       const now = await dbAuthorityNow({ db: tx });
       const accepted = await require("./creator-live-sync-service").acceptDelivery({

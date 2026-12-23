@@ -79,11 +79,11 @@ class ConversationRuntime {
     this.gcProgress = null;
   }
   async check(domain) {
-    const now = Date.now();
-    if (now - (this.health.get(domain) || 0) < 30000) return;
+    const checked = this.health.get(domain);
+    if (checked !== undefined && performance.now() - checked < 30000) return;
     let pending = this.healthReads.get(domain);
     if (!pending) {
-      pending = ready(this.db[domain], domain).then(() => { this.health.set(domain, Date.now()); });
+      pending = ready(this.db[domain], domain).then(() => { this.health.set(domain, performance.now()); });
       this.healthReads.set(domain, pending);
       void pending.finally(() => { if (this.healthReads.get(domain) === pending) this.healthReads.delete(domain); }).catch(() => undefined);
     }
@@ -93,14 +93,14 @@ class ConversationRuntime {
     const max = Number(process.env.CONVERSATION_BRANCH_MAX_BYTES || 850000000);
     c.check(Number.isSafeInteger(max) && max > 0, "CONVERSATION_CAPACITY_CONFIG_INVALID", 503);
     const previous = this.capacities.get(domain);
-    if (previous && previous.maxBytes === max && Date.now() - previous.at < 10000) return assertCapacity(previous);
+    if (previous && previous.maxBytes === max && performance.now() - previous.observedMono < 10000) return assertCapacity(previous);
     // All databases in this branch share disk. This is a physical size guard,
     // distinct from the per-model accounted quota. Other Neon branches/projects
     // must be budgeted by the operator; PostgreSQL cannot see them here.
     let pending = this.capacityReads.get(domain);
     if (!pending) {
       pending = readCapacity(this.db[domain], domain, max).then(snapshot => {
-        this.capacities.set(domain, snapshot); return snapshot;
+        this.capacities.set(domain, { ...snapshot, observedMono: performance.now() }); return snapshot;
       });
       this.capacityReads.set(domain, pending);
       void pending.finally(() => { if (this.capacityReads.get(domain) === pending) this.capacityReads.delete(domain); }).catch(() => undefined);
@@ -221,7 +221,7 @@ class ConversationRuntime {
     if (target === "receipts" && method === "lookupReceipt") return require("./receipt-lookup").lookupReceipt(this, ctx, a);
     if (target === "scope" && method === "getIdentity") {
       const { ms } = await c.one(this.core, 'SELECT floor(extract(epoch FROM clock_timestamp())*1000)::bigint AS ms');
-      return { platformCreatorId: ctx.platformCreatorId, dbNowMs: Number(ms) };
+      return { platformCreatorId: ctx.platformCreatorId, dbNowMs: Number(ms), crmCommandProtocol: 2 };
     }
     const domain = ["crmProfiles", "campaignProfiles", "persona", "analysis"].includes(target) ? "crm" : "dialogs";
     await this.check(domain);

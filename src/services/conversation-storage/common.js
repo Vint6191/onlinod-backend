@@ -71,14 +71,26 @@ function transaction(db, fn) {
 function jsonResult(value) {
   return JSON.parse(JSON.stringify(value, (_k, v) => (typeof v === "bigint" ? String(v) : v)));
 }
-function commandId(value, { receiptReplay = false } = {}) {
+// Receipt reads are bound to the original scope, device and request hash.
+// Age restricts only the first effect. The store checks it after locking the scope.
+function commandSyntax(value) {
   text(value, 160);
-  const match = /^(?:cs1|ac1):(\d{13}):[a-f0-9-]{36}$/.exec(value);
-  check(
-    match && Number(match[1]) <= Date.now() + 300000 && (receiptReplay || Number(match[1]) >= Date.now() - 86400000),
-    "CONVERSATION_COMMAND_EXPIRED",
-    409
-  );
+  check(/^(?:cs1|ac1):\d{13}:[a-f0-9-]{36}$/.test(value), "CONVERSATION_COMMAND_EXPIRED", 409);
+  return value;
+}
+async function admitCommand(db, value) {
+  const stamp = Number(commandSyntax(value).split(":")[1]);
+  const row = await one(db, "SELECT floor(extract(epoch FROM clock_timestamp())*1000)::bigint AS ms");
+  const now = Number(row?.ms);
+  check(Number.isSafeInteger(now) && now > 0, "CONVERSATION_CLOCK_UNAVAILABLE", 503);
+  check(stamp >= now - 86400000 && stamp <= now + 300000, "CONVERSATION_COMMAND_EXPIRED", 409);
+  return value;
+}
+// Preserve admission of unrelated operations that have no receipt path.
+function commandId(value) {
+  const stamp = Number(commandSyntax(value).split(":")[1]);
+  const now = Date.now();
+  check(stamp >= now - 86400000 && stamp <= now + 300000, "CONVERSATION_COMMAND_EXPIRED", 409);
   return value;
 }
 function newCommandId() {
@@ -100,6 +112,8 @@ module.exports = {
   exec,
   transaction,
   jsonResult,
+  commandSyntax,
+  admitCommand,
   commandId,
   newCommandId,
   randomUUID,

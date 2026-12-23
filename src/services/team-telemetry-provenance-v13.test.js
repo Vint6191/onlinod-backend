@@ -109,7 +109,7 @@ function loadService({ failSideEffects = 0, failSideEffectAt = null, failCreator
     exports: { async applyTeamResponseProjection(row) { projections.push(row); } },
   };
   const service = require(servicePath);
-  return { service, rows, created, sideEffects, projections, sideEffectState, authority };
+  return { service, rows, created, sideEffects, projections, sideEffectState, authority, prisma };
 }
 
 function canonical(overrides = {}) {
@@ -298,18 +298,22 @@ test("v13 localId replay is idempotent", async () => {
   assert.equal(second.inserted, 0);
   assert.equal(second.duplicated, 1);
   assert.equal(rows.length, 1);
-  assert.equal(sideEffects.length, 2, "ledger side effect is deliberately replay-safe");
+  assert.equal(sideEffects.length, 1, "AC-02: ACK is not a projection repair");
 });
 
 
 test("v13 localId replay projects only the stored durable payload, never mutated replay fields", async () => {
-  const { service, rows, sideEffects } = loadService();
+  const { service, rows, sideEffects, prisma } = loadService();
   await ingest(service, [canonical({ localId: "immutable-local", messageId: "message-original", priceCents: 1200 })]);
   const replay = await ingest(service, [canonical({ localId: "immutable-local", messageId: "message-original", priceCents: 9900 })]);
-  assert.equal(replay.duplicated, 1);
+  assert.deepEqual(replay.rejectedEvents, [{localId: "immutable-local", reason: "local_id_payload_conflict"}]);
+  assert.deepEqual(replay.acknowledgedLocalIds, []);
   assert.equal(rows.length, 1);
   assert.equal(rows[0].messageId, "message-original");
   assert.equal(rows[0].priceCents, 1200);
+  assert.equal(sideEffects.length, 1);
+  // The internal repair entry point can still re-project the immutable row.
+  await service.persistCanonicalTeamEventRow({ db: prisma, row: {...rows[0], priceCents:9900} });
   assert.equal(sideEffects.length, 2);
   assert.equal(sideEffects[1].messageId, "message-original");
   assert.equal(sideEffects[1].priceCents, 1200);
@@ -518,4 +522,77 @@ test("A37 provider replay outside admission horizon is rejected instead of re-ti
   assert.equal(result.rejectedByReason.provider_event_outside_admission_horizon, 1);
   assert.deepEqual(result.rejectedEvents, [{ localId: "late-replay-new-local-id", reason: "provider_event_outside_admission_horizon" }]);
   assert.equal(rows.length, 0, "outside-horizon provider evidence must not become a DB-receipt-time current event");
+});
+
+test("AC-02: read-only Team status, partial ACK and fresh recovery vs prior retention", async () => {
+  const { service, rows, sideEffects } = loadService();
+  const first = canonical(), second = canonical({ localId: "local-2", messageId: "msg-2" });
+  const session = canonical({ localId: "old", eventKind: "DIALOG_SESSION" });
+  await ingest(service, [first]);
+  const status = await ingest(service, [first,second,session], { recoveryMode: "status" });
+  assert.deepEqual(status.items.map(row => row.status), ["ACKED","ABSENT","UNKNOWN"]);
+  assert.equal(rows.length, 1);
+  assert.equal(sideEffects.length, 1);
+  const write = await ingest(service, [first,second], { recoveryMode: "write" });
+  assert.deepEqual(write.acknowledgedLocalIds, ["local-1","local-2"]);
+  assert.equal(rows.length, 2);
+  assert.equal(sideEffects.length, 2);
+  await assert.rejects(ingest(service, [session], { recoveryMode: "write" }), { code: "TELEMETRY_RECOVERY_UNPROVEN" });
+  assert.equal(rows.length, 2);
+});
+
+test("AC-02: legacy rows, receipt conflicts, Custom/Mass and finance run once across all HTTP modes", async t => {
+  const custom = require("./custom-content-delivery-tracking-service");
+  const mass = require("./programmatic-of-write-authority-service");
+  const customCall = t.mock.method(custom, "projectCustomDeliveryFromTeamEvent", async () => {});
+  const massCall = t.mock.method(mass, "projectNativeMassWriteFromTeamEvent", async () => {});
+  const { service, rows, sideEffects } = loadService();
+  const first = canonical({ priceCents: 4200 });
+  await ingest(service, [first]);
+  delete rows[0].extra.deliveryDigest; // pre-284 canonical storage
+  for (const recoveryMode of [null, "status", "write"]) {
+    const ack = await ingest(service, [first], {recoveryMode});
+    if (recoveryMode === "status") assert.equal(ack.items[0].status, "ACKED");
+    else assert.deepEqual(ack.acknowledgedLocalIds, [first.localId]);
+    const changed = await ingest(service, [{...first,priceCents:4300}], {recoveryMode});
+    if (recoveryMode === "status") assert.equal(changed.items[0].status, "REJECTED");
+    else assert.deepEqual(changed.acknowledgedLocalIds, []);
+  }
+  assert.equal(rows.length, 1);
+  assert.equal(sideEffects.length, 1);
+  assert.equal(customCall.mock.callCount(), 1);
+  assert.equal(massCall.mock.callCount(), 1);
+});
+
+test("AC-02: uncertain history blocks absence proofs and recovery writes, never a positive receipt", async () => {
+  const { service, rows } = loadService();
+  const A = canonical(), B = canonical({localId: "B",messageId:"msg-B"});
+  await ingest(service,[A]);
+  const prior = process.env.ONLINOD_ANALYTICS_HISTORY_UNCERTAIN;
+  process.env.ONLINOD_ANALYTICS_HISTORY_UNCERTAIN = "1";
+  try {
+    const read = await ingest(service,[A,B],{recoveryMode:"status"});
+    assert.deepEqual(read.items.map(x=>x.status),["ACKED","UNKNOWN"]);
+    await assert.rejects(ingest(service,[B],{recoveryMode:"write"}),{code:"TELEMETRY_RECOVERY_UNPROVEN"});
+    assert.equal(rows.length,1);
+  } finally {
+    if (prior === undefined) delete process.env.ONLINOD_ANALYTICS_HISTORY_UNCERTAIN;
+    else process.env.ONLINOD_ANALYTICS_HISTORY_UNCERTAIN = prior;
+  }
+});
+
+test("AC-02: a durable exact receipt remains readable after the A37 admission horizon closes", async () => {
+  const { service, rows, sideEffects } = loadService();
+  const event = canonical({ occurredAt:"2025-01-01T00:00:00.000Z",sourceDetail:"creator_runtime_cdp" });
+  const { row } = service.normalizeCanonicalCore({
+    agencyId:"agency-1",deviceId:"device-1",event,creator:{id:"creator-1"},
+    authenticatedMember:{id:"member-1",userId:"user-1"},authorityNow:new Date("2025-01-02T00:00:00Z"),
+  });
+  rows.push({id:"historic",...row});
+  assert.deepEqual((await ingest(service,[event])).acknowledgedLocalIds,[event.localId]);
+  assert.equal((await ingest(service,[event],{recoveryMode:"status"})).items[0].status,"ACKED");
+  assert.equal((await ingest(service,[{...event,priceCents:777}])).accepted,0);
+  assert.equal((await ingest(service,[{...event,localId:"new-id"}])).accepted,0);
+  assert.equal(rows.length,1);
+  assert.equal(sideEffects.length,0);
 });

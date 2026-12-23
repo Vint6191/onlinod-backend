@@ -7,22 +7,13 @@ const { assertManagementCommitAuthority, lockAgencyLifecycle } = require("./mana
 const { resolveHistoricalAttributionTarget } = require("./historical-attribution-target-authority-service");
 const { serializableTxOptions } = require("../utils/prisma-transaction");
 const { findRecentTipCandidates, TIP_ATTRIBUTION_WINDOW_MS, TIP_SOFT_REVIEW_WINDOW_MS } = require("./team-sent-message-provenance-service");
-const TIP_CLAIM_GRACE_PERIOD_MS = 48 * 60 * 60 * 1000;
+const { GRACE_PERIOD_MS: TIP_CLAIM_GRACE_PERIOD_MS, teamClaimsDataUnavailable, claimClock, claimExpiryMs, claimClosed } = require("./tip-claim-window");
 const TIP_LEDGER_RETENTION_DAYS = 180;
 const TIP_LEDGER_RETENTION_MS = TIP_LEDGER_RETENTION_DAYS * 24 * 60 * 60 * 1000;
 const ATTRIBUTED_TIP_STATUSES = ["attributed", "claimed", "resolved"];
 const LEGACY_MIGRATION_REVIEW_SOURCE = "manual_legacy_money_attribution_ambiguous_requires_review";
 const CLOSURE6_AUTO_CLASSIFICATION_ACTION = "audit15_closure6_classify_legacy_auto_authority";
 const CLOSURE6_AMBIGUOUS_CLASSIFICATION_ACTION = "audit15_closure6_quarantine_ambiguous_legacy_authority";
-
-function teamClaimsDataUnavailable(section, cause) {
-  const error = new Error(`Team claims canonical data is unavailable (${section})`);
-  error.code = "TEAM_CLAIMS_DATA_UNAVAILABLE";
-  error.status = 503;
-  error.section = section;
-  if (cause) error.cause = cause;
-  return error;
-}
 
 async function readCanonicalTipClaims(section, work) {
   try {
@@ -137,10 +128,6 @@ function historyOf(row) {
   return Array.isArray(row?.history) ? row.history : [];
 }
 
-function appendHistory(row, entry) {
-  return historyOf(row).concat([{ ts: Date.now(), ...entry }]);
-}
-
 function manualResolutionsOf(result) {
   const base = result && typeof result === "object" && !Array.isArray(result) ? result : {};
   return Array.isArray(base.manualResolutions) ? base.manualResolutions : [];
@@ -180,12 +167,6 @@ function finalizeMigrationReviewResult(result, { resolvedAt, resolvedByMemberId,
   return base;
 }
 
-function isLocked(row) {
-  if (!row) return false;
-  const elapsed = Date.now() - new Date(row.receivedAt).getTime();
-  return elapsed >= TIP_CLAIM_GRACE_PERIOD_MS;
-}
-
 function isLegacyMigrationReviewRow(row) {
   if (!row) return false;
   const result = row?.result && typeof row.result === "object" && !Array.isArray(row.result) ? row.result : {};
@@ -196,11 +177,6 @@ function isLegacyMigrationReviewRow(row) {
 
 function isFinancialIdentityReviewRow(row) {
   return row?.status === "conflict" && row?.attributionBasis === "FINANCIAL_IDENTITY_AMBIGUOUS";
-}
-
-function expiresAtMs(row) {
-  const received = new Date(row?.receivedAt || 0).getTime();
-  return Number.isFinite(received) && received > 0 ? received + TIP_CLAIM_GRACE_PERIOD_MS : null;
 }
 
 // Audit15: live client tip ingest was retired; canonical CreatorTip reconciliation
@@ -234,7 +210,7 @@ function statusToState(row) {
   return status;
 }
 
-function tipRowForClaims(row, membersById = new Map()) {
+function tipRowForClaims(row, membersById = new Map(), authorityNow) {
   if (!row) return null;
   const candidates = mergeCandidates(row.candidates, row.result?.candidates).map((c) => ({
     ...c,
@@ -244,7 +220,10 @@ function tipRowForClaims(row, membersById = new Map()) {
     ...c,
     name: memberDisplay(membersById.get(c.memberId)) || c.name || null,
   }));
-  const locked = isLocked(row);
+  const expiresAt = claimExpiryMs(row.receivedAt);
+  const reviewLane = expiresAt === null ? null
+    : isFinancialIdentityReviewRow(row) ? "financial_identity_ambiguity"
+    : isLegacyMigrationReviewRow(row) ? "migration_ambiguity" : null;
   return {
     id: row.id,
     ledgerType: "tip",
@@ -267,10 +246,10 @@ function tipRowForClaims(row, membersById = new Map()) {
     attributionBasis: row.attributionBasis || null,
     state: statusToState(row),
     status: row.status,
-    locked,
-    requiresManualReview: isLegacyMigrationReviewRow(row) || isFinancialIdentityReviewRow(row),
-    reviewLane: isFinancialIdentityReviewRow(row) ? "financial_identity_ambiguity" : isLegacyMigrationReviewRow(row) ? "migration_ambiguity" : null,
-    expiresAt: expiresAtMs(row),
+    locked: claimClosed(expiresAt, authorityNow),
+    requiresManualReview: reviewLane !== null,
+    reviewLane,
+    expiresAt,
     attributedToMemberId: row.attributedMemberId,
     attributedToUserId: row.attributedUserId,
     autoAttributedToMemberId: row.status === "attributed" ? row.attributedMemberId : null,
@@ -286,7 +265,8 @@ function tipRowForClaims(row, membersById = new Map()) {
   };
 }
 
-async function enrichTipRows(rows, agencyId, db = prisma) {
+async function enrichTipRows(rows, agencyId, db = prisma, authorityNow) {
+  const at = authorityNow ?? await claimClock(db);
   const memberIds = Array.from(new Set((rows || []).flatMap((row) => {
     const candidates = mergeCandidates(row.candidates, row.weakCandidates, row.result?.candidates, row.result?.weakCandidates);
     return [row.attributedMemberId, ...candidates.map((c) => c.memberId)].filter(Boolean);
@@ -298,15 +278,16 @@ async function enrichTipRows(rows, agencyId, db = prisma) {
         take: 10000}).catch(() => [])
     : [];
   const membersById = new Map(members.map((m) => [m.id, m]));
-  return rows.map((row) => tipRowForClaims(row, membersById));
+  return rows.map((row) => tipRowForClaims(row, membersById, at));
 }
 
-async function listTipClaims({ agencyId, limit = 200, actorMemberId = null, senior = false, includeMigrationReview = false, allowedCreatorIds = null }) {
-  const cutoff = new Date(Date.now() - TIP_CLAIM_GRACE_PERIOD_MS);
+async function listTipClaims({ agencyId, limit = 200, actorMemberId = null, senior = false, includeMigrationReview = false, allowedCreatorIds = null, authorityNow }) {
+  const at = authorityNow ?? await claimClock(prisma);
+  const cutoff = new Date(at.getTime() - TIP_CLAIM_GRACE_PERIOD_MS);
   const safeLimit = Math.min(1000, Math.max(1, int(limit, 200)));
   const baseWhere = { agencyId, ...creatorScopeWhere(allowedCreatorIds) };
   const normalRows = await readCanonicalTipClaims("tip_claims_disputable", () => prisma.teamTipLedger.findMany({
-    where: { ...baseWhere, AND: [activeFinancialWhere(), { receivedAt: { gte: cutoff } }] },
+    where: { ...baseWhere, AND: [activeFinancialWhere(), { receivedAt: { gt: cutoff } }] },
     orderBy: { receivedAt: "desc" },
     take: safeLimit,
   }));
@@ -314,7 +295,7 @@ async function listTipClaims({ agencyId, limit = 200, actorMemberId = null, seni
     ? await readCanonicalTipClaims("tip_claims_migration_review", () => prisma.teamTipLedger.findMany({
         where: {
           ...baseWhere,
-          AND: [activeFinancialWhere(), { OR: [{ resolvedSource: LEGACY_MIGRATION_REVIEW_SOURCE },
+          AND: [activeFinancialWhere(), { receivedAt: { gt: new Date(0) } }, { OR: [{ resolvedSource: LEGACY_MIGRATION_REVIEW_SOURCE },
             { status: "conflict", attributionBasis: "FINANCIAL_IDENTITY_AMBIGUOUS" }] }],
         },
         orderBy: [{ receivedAt: "asc" }, { id: "asc" }],
@@ -344,19 +325,19 @@ async function listTipClaims({ agencyId, limit = 200, actorMemberId = null, seni
     if (reviewOrder) return reviewOrder;
     return new Date(b.receivedAt || 0).getTime() - new Date(a.receivedAt || 0).getTime();
   });
-  return enrichTipRows(visible.slice(0, safeLimit), agencyId);
+  return enrichTipRows(visible.slice(0, safeLimit), agencyId, prisma, at);
 }
 
-async function getTipClaimByHash({ agencyId, eventHash, allowedCreatorIds = null }) {
+async function getTipClaimByHash({ agencyId, eventHash, allowedCreatorIds = null, authorityNow }) {
   const row = await readCanonicalTipClaims("tip_claim_audit_event", () => prisma.teamTipLedger.findUnique({
     where: { agencyId_eventHash: { agencyId, eventHash: clean(eventHash, 120) } },
   }));
   if (!row || !creatorAllowed(row.creatorId, allowedCreatorIds)) return null;
-  const [enriched] = await enrichTipRows([row], agencyId);
+  const [enriched] = await enrichTipRows([row], agencyId, prisma, authorityNow);
   return enriched || null;
 }
 
-async function listTipAudit({ agencyId, memberId = null, from, limit = 500, senior = false, actorMemberId = null, allowedCreatorIds = null }) {
+async function listTipAudit({ agencyId, memberId = null, from, limit = 500, senior = false, actorMemberId = null, allowedCreatorIds = null, authorityNow }) {
   const where = {
     agencyId,
     ...creatorScopeWhere(allowedCreatorIds),
@@ -375,10 +356,10 @@ async function listTipAudit({ agencyId, memberId = null, from, limit = 500, seni
   if (!senior) {
     filtered = filtered.filter((row) => row.attributedMemberId === actorMemberId);
   }
-  return enrichTipRows(filtered, agencyId);
+  return enrichTipRows(filtered, agencyId, prisma, authorityNow);
 }
 
-async function createTipClaimNoticeEvents(tx, { agencyId, row, action, selectedMemberId, byMemberId, reason }) {
+async function createTipClaimNoticeEvents(tx, { agencyId, row, action, selectedMemberId, byMemberId, reason, resolvedAt }) {
   const candidates = mergeCandidates(row.candidates, row.weakCandidates, row.result?.candidates, row.result?.weakCandidates);
   const losers = candidates
     .map((c) => c.memberId)
@@ -394,8 +375,8 @@ async function createTipClaimNoticeEvents(tx, { agencyId, row, action, selectedM
         creatorRef: row.creatorRef || null,
         fanId: row.fanId || row.dialogId || null,
         type: "tip_claim_resolution_notice",
-        ts: new Date(),
-        localId: `tip-notice:${row.id}:${memberId}:${Date.now()}`,
+        ts: resolvedAt,
+        localId: `tip-notice:${row.id}:${memberId}:${resolvedAt.getTime()}`,
         source: "team_tip_ledger",
         extra: {
           tipLedgerId: row.id,
@@ -458,7 +439,10 @@ async function applyTipOverride({ agencyId, byUserId, byMemberId, actorMember = 
     const migrationReview = isLegacyMigrationReviewRow(row);
     const historicalManagerReview = cleanAction === "manager_override" && migrationReview;
     const financialIdentityReview = cleanAction === "manager_override" && isFinancialIdentityReviewRow(row);
-    if (isLocked(row) && !historicalManagerReview && !financialIdentityReview) return { code: "ATTRIBUTION_LOCKED", error: "48-hour grace period elapsed" };
+    const expiresAt = claimExpiryMs(row.receivedAt);
+    const timeBound = !historicalManagerReview && !financialIdentityReview;
+    const locked = { code: "ATTRIBUTION_LOCKED", error: "48-hour grace period elapsed or event time unavailable" };
+    if (expiresAt === null || (timeBound && claimClosed(expiresAt, await claimClock(tx)))) return locked;
 
     let nextStatus = row.status;
     let nextOwnerMemberId = row.attributedMemberId;
@@ -502,7 +486,12 @@ async function applyTipOverride({ agencyId, byUserId, byMemberId, actorMember = 
       }
     }
 
-    const manualResolvedAt = new Date().toISOString();
+    await require("./product-billing-context-service").assertProductBillingTargets({ db: tx, agencyId, creatorIds: [row.creatorId].filter(Boolean) });
+    // Target lookup, eligibility and billing may wait after the initial lock.
+    // Recheck on this transaction immediately before the decision, even after an early pass.
+    const resolvedAt = await claimClock(tx);
+    if (timeBound && claimClosed(expiresAt, resolvedAt)) return locked;
+    const manualResolvedAt = resolvedAt.toISOString();
     const manualResolution = {
       manualResolution: true,
       action: cleanAction,
@@ -521,7 +510,8 @@ async function applyTipOverride({ agencyId, byUserId, byMemberId, actorMember = 
         })
       : row.result;
     const result = appendManualResolution(resultBase, manualResolution);
-    const history = appendHistory(row, {
+    const history = historyOf(row).concat({
+      ts: resolvedAt.getTime(),
       action: cleanAction,
       byMemberId: actor.id,
       byUserId: actor.userId,
@@ -533,7 +523,7 @@ async function applyTipOverride({ agencyId, byUserId, byMemberId, actorMember = 
     });
     if (historicalManagerReview) {
       history.push({
-        ts: Date.now(),
+        ts: resolvedAt.getTime(),
         action: "audit15_closure7_finalize_migration_review",
         byMemberId: actor.id,
         byUserId: actor.userId,
@@ -545,7 +535,6 @@ async function applyTipOverride({ agencyId, byUserId, byMemberId, actorMember = 
       });
     }
 
-    await require("./product-billing-context-service").assertProductBillingTargets({ db: tx, agencyId, creatorIds: [row.creatorId].filter(Boolean) });
     const updated = await tx.teamTipLedger.update({
       where: { id: row.id },
       data: {
@@ -553,7 +542,7 @@ async function applyTipOverride({ agencyId, byUserId, byMemberId, actorMember = 
         attributedMemberId: nextOwnerMemberId,
         attributedUserId: nextOwnerUserId,
         attributedShiftKey: null,
-        resolvedAt: ["claimed", "resolved", "released", "creator_revenue"].includes(nextStatus) ? new Date() : row.resolvedAt,
+        resolvedAt,
         resolvedByMemberId: actor.id,
         resolvedSource: nextResolvedSource,
         result,
@@ -568,15 +557,15 @@ async function applyTipOverride({ agencyId, byUserId, byMemberId, actorMember = 
         action: cleanAction,
         selectedMemberId: nextOwnerMemberId,
         byMemberId: actor.id,
-        reason,
+        reason, resolvedAt,
       });
     }
 
-    return { ok: true, row: updated };
+    return { ok: true, row: updated, resolvedAt };
   }, serializableTxOptions());
 
   if (!outcome?.ok) return { ok: false, code: outcome?.code || "TIP_OVERRIDE_FAILED", error: outcome?.error || "Failed" };
-  const [attribution] = await enrichTipRows([outcome.row], agencyId, db);
+  const [attribution] = await enrichTipRows([outcome.row], agencyId, db, outcome.resolvedAt);
   return { ok: true, attribution };
 }
 

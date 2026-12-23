@@ -251,6 +251,7 @@ router.post("/heartbeat", async (req, res) => {
 
     return res.json({
       ok: true,
+      dbNowMs: heartbeatAt.getTime(),
       device,
       bindings: {
         accepted: bindings.accepted,
@@ -284,6 +285,26 @@ router.post("/heartbeat", async (req, res) => {
 // used it as a blind keepalive and could erase a creator-wide offline gap even
 // while dialog recovery was paused or fenced. Current desktop builds report
 // truthful WS health only through /heartbeat.
+// Recovery must never use an empty heartbeat to acquire a clock sample.
+router.get("/recovery-clock", async (req, res) => {
+  res.set("Cache-Control", "no-store");
+  try {
+    const deviceId = requireAuthDevice(req, req.auth.deviceId);
+    const current = await prisma.workerDevice.findFirst({
+      where: { id: deviceId, userId: req.auth.userId, agencyId: req.auth.agencyId },
+      select: { id: true },
+    });
+    if (!current) return res.status(403).json({ ok: false, code: "DEVICE_IDENTITY_MISMATCH" });
+    const now = await dbAuthorityNow({ db: prisma });
+    return res.json({ ok: true, dbNowMs: now.getTime() });
+  } catch (err) {
+    if (err?.status === 403 || err?.status === 401) {
+      return res.status(err.status).json({ ok: false, code: err.code });
+    }
+    return res.status(503).json({ ok: false, code: "RECOVERY_CLOCK_UNAVAILABLE" });
+  }
+});
+
 router.post("/realtime-ping", (_req, res) => res.status(410).json({
   ok: false,
   code: "REALTIME_PING_DEPRECATED",
